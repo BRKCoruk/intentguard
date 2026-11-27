@@ -167,11 +167,13 @@ pytest -v
 ## Güvenlik Politikası
 
 Varsayılan kurallar [`policies/default_policy.yaml`](policies/default_policy.yaml)
-dosyasındadır. `sensitive_file_patterns`, `untrusted_patterns`,
-`external_network_tools`, `risky_commands` ve yorumlayıcı bayrakları buradan
-yapılandırılır. Varsayılan hassas desenler `.env`, PEM/KEY ve `secret` adlarını;
-güvenilmeyen desenler `untrusted`, `downloads`, `notlar` ve `external` yollarını
-kapsar.
+dosyasındadır. `protected_paths`, `sensitive_file_patterns`,
+`untrusted_patterns`, `external_network_tools`, `risky_commands` ve yorumlayıcı
+bayrakları buradan yapılandırılır. Varsayılan politika; politika ve denetim
+dizinlerini (`policies/**`, `.intentguard/**`) yazmaya karşı korur, hassas
+desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı dosyalarını,
+güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`, `attachments` ve
+`external` yollarını kapsar.
 
 | Karar | Davranış |
 |---|---|

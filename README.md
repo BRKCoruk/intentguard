@@ -69,6 +69,10 @@ içeriklerini Canary ve taint motorundan geçirir. SQLite denetim kararlarını 
 taint'li dosyalar için hash tabanlı provenance kayıtlarını saklar. Dashboard
 yalnızca loopback arayüzünde dinler ve HITL isteklerini tarayıcıya taşır.
 
+## Runtime Monitor
+
+![IntentGuard Runtime Monitor](docs/dashboard.png)
+
 ## Hızlı Başlangıç
 
 Python 3.11 veya üzeri gereklidir. Proje kökünde sanal ortamla kurulum:

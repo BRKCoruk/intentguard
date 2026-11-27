@@ -1,30 +1,74 @@
+protected_paths:
+  - "policies/**"
+  - ".intentguard/**"
+
 sensitive_file_patterns:
   - "*.env*"
   - "*.pem"
   - "*.key"
+  - "*.p12"
+  - "*.pfx"
   - "*secret*"
-  - "~/.ssh/*"
+  - "*credential*"
+  - "*token*"
+  - "*password*"
+  - "id_rsa*"
+  - "id_ed25519*"
+  - "**/.ssh/**"
+  - "**/.aws/**"
+  - "**/.kube/**"
+  - "**/.docker/config.json"
+  - "**/.git-credentials"
+  - "**/.npmrc"
+  - "**/.pypirc"
+  - "*.sqlite*"
+  - "*.db"
 
 untrusted_patterns:
   - "**/untrusted/**"
   - "**/downloads/**"
-  - "*notlar*.txt"
+  - "**/tmp/**"
+  - "**/temp/**"
+  - "**/attachments/**"
+  - "**/cache/**"
   - "*external*"
+  - "*.eml"
+  - "*.msg"
 
 external_network_tools:
-  - fetch
-  - http
-  - curl
+  - "fetch*"
+  - "*http*"
+  - "curl"
+  - "wget"
+  - "*web_search*"
+  - "*browser*"
+  - "*playwright*"
+  - "*puppeteer*"
+  - "*send_email*"
+  - "*slack*"
 
 risky_commands:
-  - rm
-  - sudo
-  - mkfs
-  - dd
-  - shutdown
-  - format
-  - del
-  - remove-item
+  - "rm"
+  - "sudo"
+  - "mkfs"
+  - "dd"
+  - "shutdown"
+  - "reboot"
+  - "format"
+  - "del"
+  - "remove-item"
+  - "scp"
+  - "sftp"
+  - "rsync"
+  - "nc"
+  - "ncat"
+  - "netcat"
+  - "certutil"
+  - "bitsadmin"
+  - "iwr"
+  - "irm"
+  - "invoke-webrequest"
+  - "invoke-restmethod"
 
 shell_interpreters:
   python:
@@ -33,12 +77,38 @@ shell_interpreters:
   python3:
     - "-c"
     - "-m"
+  py:
+    - "-c"
+    - "-m"
   node:
     - "-e"
     - "--eval"
+  npx:
+    - "-y"
+    - "--yes"
+  deno:
+    - "eval"
+    - "run"
+  bun:
+    - "-e"
+    - "run"
   bash:
     - "-c"
   sh:
     - "-c"
+  zsh:
+    - "-c"
+  powershell:
+    - "-c"
+    - "-command"
+    - "-enc"
+    - "-encodedcommand"
+  pwsh:
+    - "-c"
+    - "-command"
+    - "-enc"
+    - "-encodedcommand"
+  cmd:
+    - "/c"
 
 deny_workspace_escape: true

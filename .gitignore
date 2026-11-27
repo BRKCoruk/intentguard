@@ -15,3 +15,7 @@ venv/
 *.sqlite*
 .DS_Store
 Thumbs.db
+AGENTS.md
+PROGRESS.md
+.github/
+.vscode/

@@ -1,0 +1,319 @@
+import asyncio
+import json
+import socket
+from pathlib import Path
+
+import httpx
+import websockets
+
+from intentguard.engine.policy_engine import PolicyConfig, PolicyEngine
+from intentguard.engine.provenance import ProvenanceTracker
+from intentguard.engine.state import TaintState, TaintStateMachine
+from intentguard.hitl.dashboard import (
+    DashboardApprovalClient,
+    DashboardHub,
+    DashboardServer,
+)
+from intentguard.proxy.interceptor import MCPInterceptor
+from intentguard.storage.audit_db import AuditDB
+
+
+class EventSink:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, object]] = []
+
+    async def send_json(self, payload: dict[str, object]) -> None:
+        self.messages.append(payload)
+
+
+def test_dashboard_http_and_live_websocket_endpoints(tmp_path: Path) -> None:
+    database_path = tmp_path / "audit.sqlite3"
+    with AuditDB(database_path) as database:
+        database.record_decision("session-1", "fetch", "DENY", "Tainted scope.", "UNTRUSTED_INPUT")
+        database.record_decision("session-1", "read_file", "ALLOW", "Approved.", "CLEAN")
+    with socket.socket() as port_socket:
+        port_socket.bind(("127.0.0.1", 0))
+        port = port_socket.getsockname()[1]
+
+    async def scenario() -> None:
+        server = DashboardServer(database_path, port=port)
+        assert server._server.config.host == "127.0.0.1"
+        origin = f"http://127.0.0.1:{port}"
+        await server.hub.publish_event(
+            {"type": "session", "session_id": "session-1", "state": "UNTRUSTED_INPUT"}
+        )
+        await server.start()
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                page = await client.get("/")
+                state = (await client.get("/api/state")).json()
+                events = (await client.get("/api/events")).json()["events"]
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}/ws?token={server.hub.csrf_token}",
+                origin=origin,
+            ) as websocket:
+                snapshot = json.loads(await websocket.recv())
+                await server.hub.publish_event(
+                    {
+                        "type": "state",
+                        "session_id": "session-1",
+                        "state": "SECRET_TAINT",
+                    }
+                )
+                live_event = json.loads(await websocket.recv())
+        finally:
+            await server.stop()
+
+        assert page.status_code == 200
+        assert "/ws" in page.text
+        assert state["sessions"] == [
+            {"session_id": "session-1", "state": "UNTRUSTED_INPUT"}
+        ]
+        assert [event["decision"] for event in events] == ["ALLOW", "DENY"]
+        assert snapshot["type"] == "snapshot"
+        assert snapshot["sessions"] == state["sessions"]
+        assert live_event["state"] == "SECRET_TAINT"
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_hub_broadcasts_live_events() -> None:
+    hub = DashboardHub(":memory:")
+    sink = EventSink()
+    hub._clients.add(sink)  # type: ignore[arg-type]
+
+    asyncio.run(
+        hub.publish_event(
+            {
+                "type": "state",
+                "session_id": "live-session",
+                "state": "SECRET_TAINT",
+            }
+        )
+    )
+
+    assert hub.active_sessions() == [
+        {"session_id": "live-session", "state": "SECRET_TAINT"}
+    ]
+    assert sink.messages[0]["type"] == "state"
+    assert sink.messages[0]["session_id"] == "live-session"
+
+
+def test_authenticated_api_accepts_demo_events_and_logs_decisions(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "demo-events.sqlite3", port=port)
+        await server.start()
+        client = await DashboardApprovalClient.connect(port)
+        try:
+            await client.publish_event(
+                {"type": "session", "session_id": "demo-session", "state": "CLEAN"}
+            )
+            await client.publish_event(
+                {
+                    "type": "decision",
+                    "session_id": "demo-session",
+                    "tool_name": "read_file",
+                    "decision": "ASK_USER",
+                    "reason": "Sensitive file read requires approval.",
+                    "state": "SECRET_TAINT",
+                }
+            )
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
+                state = (await http.get("/api/state")).json()
+                events = (await http.get("/api/events")).json()["events"]
+                rejected = await http.post(
+                    "/api/events",
+                    json={
+                        "type": "state",
+                        "session_id": "demo-session",
+                        "state": "CLEAN",
+                    },
+                )
+            assert state["sessions"] == [
+                {"session_id": "demo-session", "state": "SECRET_TAINT"}
+            ]
+            assert events[0]["decision"] == "ASK_USER"
+            assert rejected.status_code == 403
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_approval_queue_csrf_websocket_resolution_and_timeout(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        database_path = tmp_path / "approval-audit.sqlite3"
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(database_path, port=port)
+        await server.start()
+        token = server.hub.csrf_token
+        origin = f"http://127.0.0.1:{port}"
+        headers = {"X-IntentGuard-Token": token}
+        try:
+            async with httpx.AsyncClient(base_url=origin) as client:
+                page = await client.get("/")
+                assert f'content="{token}"' in page.text
+                assert "Pending Approvals (HITL)" in page.text
+                assert "X-IntentGuard-Token" in page.text
+
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{port}/ws?token={server.hub.csrf_token}",
+                    origin=f"http://127.0.0.1:{port}",
+                ) as websocket:
+                    await websocket.recv()
+                    approval = {
+                        "approval_id": "approval-valid-001",
+                        "session_id": "session-csrf",
+                        "tool_name": "fetch",
+                        "arguments": {"url": "https://example.invalid", "depth": 2},
+                        "taint_state": "CLEAN",
+                        "reason": "External access requires review.",
+                        "timeout_sec": 5,
+                    }
+                    invalid_token = await client.post("/api/approvals", json=approval)
+                    external_origin = await client.post(
+                        "/api/approvals",
+                        json=approval,
+                        headers={**headers, "Origin": "https://attacker.invalid"},
+                    )
+                    assert invalid_token.status_code == 403
+                    assert external_origin.status_code == 403
+
+                    created = await client.post("/api/approvals", json=approval, headers=headers)
+                    assert created.status_code == 202
+                    request_event = json.loads(await websocket.recv())
+                    assert request_event["type"] == "approval_requested"
+                    assert request_event["arguments"] == approval["arguments"]
+
+                    waiter = asyncio.create_task(
+                        client.get(
+                            f"/api/approvals/{approval['approval_id']}/wait",
+                            headers=headers,
+                        )
+                    )
+                    await asyncio.sleep(0.02)
+                    invalid_decision = await client.post(
+                        f"/api/approvals/{approval['approval_id']}/decision",
+                        json={"decision": "approve"},
+                    )
+                    bad_origin_decision = await client.post(
+                        f"/api/approvals/{approval['approval_id']}/decision",
+                        json={"decision": "approve"},
+                        headers={**headers, "Origin": "https://attacker.invalid"},
+                    )
+                    assert invalid_decision.status_code == 403
+                    assert bad_origin_decision.status_code == 403
+                    decided = await client.post(
+                        f"/api/approvals/{approval['approval_id']}/decision",
+                        json={"decision": "approve"},
+                        headers={**headers, "Origin": origin},
+                    )
+                    assert decided.status_code == 200
+                    resolved_event = json.loads(await websocket.recv())
+                    waited = await waiter
+                    assert resolved_event["type"] == "approval_resolved"
+                    assert waited.json()["decision"] == "approve"
+
+                    timed = {
+                        **approval,
+                        "approval_id": "approval-timeout-002",
+                        "timeout_sec": 1,
+                    }
+                    assert (await client.post("/api/approvals", json=timed, headers=headers)).status_code == 202
+                    timeout_event = json.loads(await websocket.recv())
+                    timeout_wait = await client.get(
+                        f"/api/approvals/{timed['approval_id']}/wait",
+                        headers=headers,
+                    )
+                    timeout_resolution = json.loads(await websocket.recv())
+                    assert timeout_event["type"] == "approval_requested"
+                    assert timeout_wait.json()["decision"] == "deny"
+                    assert timeout_resolution["decision"] == "deny"
+        finally:
+            await server.stop()
+
+        with AuditDB(database_path) as database:
+            rows = database.recent_decisions(10)
+        assert any(row.decision == "ASK_USER" for row in rows)
+        assert any(row.decision == "ALLOW" for row in rows)
+        assert any(row.reason.startswith("Approval timed out") for row in rows)
+
+    asyncio.run(scenario())
+
+
+def test_proxy_ask_user_web_approve_then_forwards_tool_call(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        database_path = tmp_path / "proxy-approval.sqlite3"
+        server = DashboardServer(database_path, port=port)
+        await server.start()
+        database = AuditDB(database_path)
+        engine = PolicyEngine(
+            tmp_path,
+            config=PolicyConfig(
+                sensitive_file_patterns=[".env*"],
+                external_network_tools=["fetch"],
+                risky_commands=["rm"],
+            ),
+        )
+        interceptor = MCPInterceptor(
+            engine,
+            tmp_path,
+            database,
+            ProvenanceTracker(tmp_path, database),
+            "web-approved-session",
+            event_publisher=server.hub.publish_event,
+            dashboard_approval=DashboardApprovalClient(port, server.hub.csrf_token),
+        )
+        request = {
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {"name": "fetch", "arguments": {"url": "https://example.invalid"}},
+        }
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{port}/ws?token={token}",
+                    origin=origin,
+                ) as websocket:
+                    await websocket.recv()
+                    pending_call = asyncio.create_task(
+                        interceptor.handle_client_message(request)
+                    )
+                    requested = json.loads(await websocket.recv())
+                    assert requested["type"] == "approval_requested"
+                    response = await client.post(
+                        f"/api/approvals/{requested['approval_id']}/decision",
+                        json={"decision": "approve"},
+                        headers={
+                            "X-IntentGuard-Token": server.hub.csrf_token,
+                            "Origin": f"http://127.0.0.1:{port}",
+                        },
+                    )
+                    forwarded, local_error = await pending_call
+                    resolved_event = json.loads(await websocket.recv())
+                    assert response.status_code == 200
+                    assert resolved_event["type"] == "approval_resolved"
+                    assert forwarded == request
+                    assert local_error is None
+                    assert engine.state.get_state("web-approved-session") == TaintState.CLEAN
+                    result = await interceptor.handle_server_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 91,
+                            "result": {"content": [{"type": "text", "text": "fetched data"}]},
+                        }
+                    )
+                    assert result["id"] == 91
+                    assert engine.state.get_state("web-approved-session") == TaintState.UNTRUSTED_INPUT
+        finally:
+            database.close()
+            await server.stop()

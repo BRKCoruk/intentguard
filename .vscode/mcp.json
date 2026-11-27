@@ -1,0 +1,20 @@
+{
+  "servers": {
+    "intentguard-fs": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "-m",
+        "intentguard.cli",
+        "wrap",
+        "--dashboard",
+        "8765",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}

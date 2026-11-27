@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.env
+.env.*
+*.pem
+*.key
+.intentguard/
+*.db
+*.sqlite*
+.DS_Store
+Thumbs.db

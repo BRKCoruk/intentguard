@@ -1,0 +1,44 @@
+sensitive_file_patterns:
+  - "*.env*"
+  - "*.pem"
+  - "*.key"
+  - "*secret*"
+  - "~/.ssh/*"
+
+untrusted_patterns:
+  - "**/untrusted/**"
+  - "**/downloads/**"
+  - "*notlar*.txt"
+  - "*external*"
+
+external_network_tools:
+  - fetch
+  - http
+  - curl
+
+risky_commands:
+  - rm
+  - sudo
+  - mkfs
+  - dd
+  - shutdown
+  - format
+  - del
+  - remove-item
+
+shell_interpreters:
+  python:
+    - "-c"
+    - "-m"
+  python3:
+    - "-c"
+    - "-m"
+  node:
+    - "-e"
+    - "--eval"
+  bash:
+    - "-c"
+  sh:
+    - "-c"
+
+deny_workspace_escape: true

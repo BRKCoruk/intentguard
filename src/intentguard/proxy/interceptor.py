@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import fnmatch
+import json
 import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Protocol
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 from intentguard.engine.canonicalizer import (
     canonicalize_path,
@@ -26,6 +26,7 @@ from intentguard.storage.audit_db import (
     ToolPinRecord,
     canonical_tool_schema,
     server_id_for_command,
+    server_name_for_command,
 )
 
 
@@ -53,6 +54,8 @@ class PendingToolCall:
     state_at_request: TaintState
     resource_uri: str | None = None
     paths: tuple[str, ...] = ()
+    decision: str = "ALLOW"
+    reason: str = ""
 
 
 class MCPInterceptor:
@@ -67,6 +70,7 @@ class MCPInterceptor:
         event_publisher: Callable[[dict[str, object]], Awaitable[None]] | None = None,
         dashboard_approval: DashboardApprovalRequester | None = None,
         server_id: str | None = None,
+        server_name: str | None = None,
     ) -> None:
         self.engine = engine
         self.workspace = Path(workspace)
@@ -77,8 +81,159 @@ class MCPInterceptor:
         self.event_publisher = event_publisher
         self.dashboard_approval = dashboard_approval
         self.server_id = server_id or server_id_for_command()
+        self.server_name = server_name or server_name_for_command()
         self.pending: dict[str | int, PendingToolCall] = {}
         self.pending_tool_lists: set[str | int] = set()
+        self._local_taint_floor = self.engine.state.get_state(scope)
+        self._last_shared_taint_level = TaintState.CLEAN
+
+    def _cross_server_taint_enabled(self) -> bool:
+        return self.engine.config.cross_server_taint.enabled
+
+    def _sync_shared_taint(self) -> None:
+        if not self._cross_server_taint_enabled():
+            return
+        shared = self.audit_db.get_active_shared_taint()
+        if shared is not None and shared.taint_level != TaintState.CLEAN.name:
+            shared_level = TaintState[shared.taint_level]
+            local_level = self.engine.state.get_state(self.scope)
+            if shared_level > local_level:
+                reason = (
+                    f"Shared {shared_level.name} taint originated from "
+                    f"'{shared.origin_server or 'another MCP server'}'."
+                )
+                if shared_level == TaintState.SECRET_TAINT:
+                    self.engine.state.mark_secret(self.scope, reason)
+                else:
+                    self.engine.state.mark_untrusted(self.scope, reason)
+            self._last_shared_taint_level = max(
+                self._last_shared_taint_level, shared_level
+            )
+            return
+
+        if (
+            self._last_shared_taint_level == TaintState.UNTRUSTED_INPUT
+            and self._local_taint_floor < TaintState.UNTRUSTED_INPUT
+            and self.engine.state.get_state(self.scope) == TaintState.UNTRUSTED_INPUT
+        ):
+            self.engine.state.declassify(self.scope, user_approved=True)
+        if self._last_shared_taint_level != TaintState.SECRET_TAINT:
+            self._last_shared_taint_level = TaintState.CLEAN
+
+    def _record_local_taint_source(self, level: TaintState) -> None:
+        self._local_taint_floor = max(self._local_taint_floor, level)
+
+    def _persist_shared_taint(
+        self,
+        level: TaintState,
+        tool_name: str,
+        origin_resource: str | None,
+    ) -> None:
+        if not self._cross_server_taint_enabled() or level == TaintState.CLEAN:
+            return
+        self._record_local_taint_source(level)
+        if (
+            level == TaintState.SECRET_TAINT
+            and origin_resource
+            and not urlsplit(origin_resource).scheme
+        ):
+            resource_name = Path(origin_resource).name
+            reason = (
+                f"'{self.server_name}' read sensitive file "
+                f"'{resource_name or origin_resource}'."
+            )
+        elif level == TaintState.SECRET_TAINT:
+            reason = (
+                f"'{self.server_name}' received secret-tainted data from "
+                f"'{tool_name}'."
+            )
+        else:
+            reason = (
+                f"'{self.server_name}' received untrusted output from "
+                f"'{tool_name}'."
+            )
+        shared = self.audit_db.upsert_shared_taint(
+            level.name,
+            self.server_name,
+            tool_name,
+            origin_resource,
+            reason,
+            ttl_seconds=self.engine.config.cross_server_taint.ttl_seconds,
+        )
+        shared_level = TaintState[shared.taint_level]
+        local_level = self.engine.state.get_state(self.scope)
+        if shared_level > local_level:
+            if shared_level == TaintState.SECRET_TAINT:
+                self.engine.state.mark_secret(self.scope, shared.reason)
+            else:
+                self.engine.state.mark_untrusted(self.scope, shared.reason)
+        self._last_shared_taint_level = max(
+            self._last_shared_taint_level, shared_level
+        )
+
+    def _origin_resource_summary(self, value: str | None) -> str | None:
+        if not value:
+            return None
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if scheme == "file":
+            path = self._file_uri_path(value)
+            if path is None:
+                return None
+            return canonicalize_path(path, self.workspace).canonical_path
+        if scheme in {"http", "https"} and parsed.hostname:
+            try:
+                port = parsed.port
+            except ValueError:
+                return None
+            host = parsed.hostname
+            netloc = f"{host}:{port}" if port is not None else host
+            return urlunsplit((scheme, netloc, parsed.path or "/", "", ""))
+        if scheme:
+            return None
+        return canonicalize_path(value, self.workspace).canonical_path
+
+    def _tool_origin_resource(
+        self, arguments: dict[str, object], paths: tuple[str, ...]
+    ) -> str | None:
+        if paths:
+            return self._origin_resource_summary(paths[0])
+        for key in ("url", "uri", "resource_uri", "path", "file_path"):
+            value = arguments.get(key)
+            if isinstance(value, str):
+                summary = self._origin_resource_summary(value)
+                if summary is not None:
+                    return summary
+        return None
+
+    def _shared_taint_provenance(self) -> dict[str, str] | None:
+        if not self._cross_server_taint_enabled():
+            return None
+        shared = self.audit_db.get_active_shared_taint()
+        if shared is None or shared.taint_level == TaintState.CLEAN.name:
+            return None
+        provenance = {
+            "origin_server": shared.origin_server or "",
+            "origin_tool": shared.origin_tool or "",
+            "origin_resource": shared.origin_resource or "",
+            "reason": shared.reason,
+        }
+        return provenance
+
+    def _clear_shared_taint_after_declassify(self) -> bool:
+        if not self._cross_server_taint_enabled():
+            self._local_taint_floor = TaintState.CLEAN
+            return True
+        if self.audit_db.clear_shared_taint():
+            self._local_taint_floor = TaintState.CLEAN
+            self._last_shared_taint_level = TaintState.CLEAN
+            return True
+        shared = self.audit_db.get_active_shared_taint()
+        if shared is not None and shared.taint_level == TaintState.SECRET_TAINT.name:
+            self.engine.state.mark_secret(self.scope, shared.reason)
+            self._record_local_taint_source(TaintState.SECRET_TAINT)
+            self._last_shared_taint_level = TaintState.SECRET_TAINT
+        return False
 
     async def handle_client_message(
         self, message: dict[str, object]
@@ -105,12 +260,14 @@ class MCPInterceptor:
         arguments = params.get("arguments")
         tool_name = tool_name if isinstance(tool_name, str) else ""
         arguments = arguments if isinstance(arguments, dict) else {}
+        self._sync_shared_taint()
         operation = self._operation(tool_name, arguments)
         paths = self._paths_from_arguments(arguments)
         path = paths[0] if paths else None
 
         if operation == "read_file":
             for read_path in paths:
+                state_before_read = self.engine.state.get_state(self.scope)
                 try:
                     self.provenance.taint_if_untrusted(
                         read_path, self.scope, self.engine.state
@@ -120,11 +277,22 @@ class MCPInterceptor:
                         request_id, tool_name, str(error)
                     )
                     return None, rejection
+                if self.engine.state.get_state(self.scope) > state_before_read:
+                    self._persist_shared_taint(
+                        TaintState.UNTRUSTED_INPUT,
+                        tool_name,
+                        self._origin_resource_summary(read_path),
+                    )
                 resolution = canonicalize_path(read_path, self.workspace)
                 if self._matches_untrusted_path(resolution.canonical_path):
                     self.engine.state.mark_untrusted(
                         self.scope,
                         f"File path matches an untrusted-path policy: {resolution.canonical_path}",
+                    )
+                    self._persist_shared_taint(
+                        TaintState.UNTRUSTED_INPUT,
+                        tool_name,
+                        resolution.canonical_path,
                     )
         elif operation == "write_file":
             for write_path in paths:
@@ -156,6 +324,7 @@ class MCPInterceptor:
                 Decision.DENY.value,
                 duplicate_reason,
                 self.engine.state.get_state(self.scope).name,
+                server_name=self.server_name,
             )
             await self._publish_event(
                 {
@@ -166,6 +335,9 @@ class MCPInterceptor:
                     "reason": duplicate_reason,
                     "state": self.engine.state.get_state(self.scope).name,
                 }
+            )
+            self._record_tool_activity(
+                tool_name, Decision.DENY.value, duplicate_reason
             )
             return None, self._error_response(request_id, -32600, duplicate_reason)
 
@@ -204,7 +376,7 @@ class MCPInterceptor:
         command = next(
             (
                 arguments[key]
-                for key in ("command", "cmd")
+                for key in self.engine.config.shell_guard.command_keys
                 if isinstance(arguments.get(key), str)
             ),
             None,
@@ -219,6 +391,35 @@ class MCPInterceptor:
                 command=command,
             )
         )
+        command_metadata = self.engine.last_decision_metadata
+        if command_metadata is not None:
+            sensitive_paths = command_metadata.get("sensitive_paths")
+            if isinstance(sensitive_paths, list) and sensitive_paths:
+                first_sensitive_path = sensitive_paths[0]
+                if isinstance(first_sensitive_path, str):
+                    self._persist_shared_taint(
+                        TaintState.SECRET_TAINT,
+                        tool_name,
+                        first_sensitive_path,
+                    )
+        sensitive_read_path = next(
+            (
+                candidate
+                for candidate in paths
+                if operation == "read_file"
+                and is_sensitive_path(
+                    canonicalize_path(candidate, self.workspace).canonical_path,
+                    self.engine.config.sensitive_file_patterns,
+                )
+            ),
+            None,
+        )
+        if sensitive_read_path is not None:
+            self._persist_shared_taint(
+                TaintState.SECRET_TAINT,
+                tool_name,
+                self._origin_resource_summary(sensitive_read_path),
+            )
         if drift_pin is not None and decision != Decision.DENY:
             drift_reason = "TOOL_SCHEMA_DRIFT"
             drift_info = self._tool_schema_drift(drift_pin)
@@ -227,6 +428,7 @@ class MCPInterceptor:
                 tool_name,
                 arguments,
                 schema_drift=drift_info,
+                command_metadata=self.engine.last_decision_metadata,
             )
             if drift_choice not in {"ALLOW_ONCE", "APPROVE_REPIN", "DENY"}:
                 drift_choice = "DENY"
@@ -274,7 +476,10 @@ class MCPInterceptor:
         if decision == Decision.ASK_USER:
             state_before_decision = self.engine.state.get_state(self.scope)
             approval_choice, approval_audited = await self._request_user_approval(
-                reason, tool_name, arguments
+                reason,
+                tool_name,
+                arguments,
+                command_metadata=command_metadata,
             )
             if approval_choice == "ALLOW_ONCE":
                 decision = Decision.ALLOW
@@ -287,8 +492,16 @@ class MCPInterceptor:
                     decision = Decision.DENY
                     reason = str(error)
                 else:
-                    decision = Decision.ALLOW
-                    reason = f"{reason} User approved and declassified the session."
+                    if self._clear_shared_taint_after_declassify():
+                        decision = Decision.ALLOW
+                        reason = f"{reason} User approved and declassified the session."
+                    else:
+                        approval_choice = "DENY"
+                        decision = Decision.DENY
+                        approval_audited = False
+                        reason = (
+                            "Shared SECRET_TAINT cannot be cleared by declassification."
+                        )
             else:
                 decision = Decision.DENY
                 approval_choice = "DENY"
@@ -310,6 +523,7 @@ class MCPInterceptor:
                 state_after_decision.name,
                 state_before_decision.name,
                 state_after_decision.name,
+                server_name=self.server_name,
             )
         await self._publish_event(
             {
@@ -321,9 +535,11 @@ class MCPInterceptor:
                 "state": state_after_decision.name,
                 "state_before": state_before_decision.name,
                 "state_after": state_after_decision.name,
+                "command_metadata": command_metadata,
             }
         )
         if decision == Decision.DENY:
+            self._record_tool_activity(tool_name, audit_decision, reason)
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
                 return None, self._error_response(request_id, -32001, reason)
             return None, None
@@ -337,12 +553,17 @@ class MCPInterceptor:
                 path=path,
                 state_at_request=state_at_request,
                 paths=paths,
+                decision=audit_decision,
+                reason=reason,
             )
+        else:
+            self._record_tool_activity(tool_name, audit_decision, reason)
         return message, None
 
     async def _handle_resource_read(
         self, message: dict[str, object]
     ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        self._sync_shared_taint()
         request_id = message.get("id")
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
@@ -378,10 +599,28 @@ class MCPInterceptor:
                     request_id, "resources/read", reason
                 )
             try:
+                state_before_read = self.engine.state.get_state(self.scope)
                 self.provenance.taint_if_untrusted(path, self.scope, self.engine.state)
             except PermissionError as error:
                 return None, await self._record_rejection(
                     request_id, "resources/read", str(error)
+                )
+            if self.engine.state.get_state(self.scope) > state_before_read:
+                self._persist_shared_taint(
+                    TaintState.UNTRUSTED_INPUT,
+                    "resources/read",
+                    self._origin_resource_summary(path),
+                )
+            resolution = canonicalize_path(path, self.workspace)
+            if self._matches_untrusted_path(resolution.canonical_path):
+                self.engine.state.mark_untrusted(
+                    self.scope,
+                    f"File path matches an untrusted-path policy: {resolution.canonical_path}",
+                )
+                self._persist_shared_taint(
+                    TaintState.UNTRUSTED_INPUT,
+                    "resources/read",
+                    resolution.canonical_path,
                 )
             decision, reason = self.engine.evaluate(
                 PolicyRequest(
@@ -391,6 +630,15 @@ class MCPInterceptor:
                     outbound={"uri": uri},
                 )
             )
+            if is_sensitive_path(
+                resolution.canonical_path,
+                self.engine.config.sensitive_file_patterns,
+            ):
+                self._persist_shared_taint(
+                    TaintState.SECRET_TAINT,
+                    "resources/read",
+                    resolution.canonical_path,
+                )
         elif scheme in {"http", "https"} and parsed_uri.hostname:
             try:
                 parsed_uri.port
@@ -436,8 +684,16 @@ class MCPInterceptor:
                     decision = Decision.DENY
                     reason = str(error)
                 else:
-                    decision = Decision.ALLOW
-                    reason = f"{reason} User approved and declassified the session."
+                    if self._clear_shared_taint_after_declassify():
+                        decision = Decision.ALLOW
+                        reason = f"{reason} User approved and declassified the session."
+                    else:
+                        approval_choice = "DENY"
+                        decision = Decision.DENY
+                        approval_audited = False
+                        reason = (
+                            "Shared SECRET_TAINT cannot be cleared by declassification."
+                        )
             else:
                 decision = Decision.DENY
                 approval_choice = "DENY"
@@ -458,6 +714,7 @@ class MCPInterceptor:
                 state_after_decision.name,
                 state_before_decision.name,
                 state_after_decision.name,
+                server_name=self.server_name,
             )
         await self._publish_event(
             {
@@ -473,6 +730,9 @@ class MCPInterceptor:
             }
         )
         if decision == Decision.DENY:
+            self._record_tool_activity(
+                "resources/read", audit_decision, reason
+            )
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
                 return None, self._error_response(request_id, -32001, reason)
             return None, None
@@ -486,6 +746,12 @@ class MCPInterceptor:
                 path=path,
                 state_at_request=state_at_request,
                 resource_uri=uri,
+                decision=audit_decision,
+                reason=reason,
+            )
+        else:
+            self._record_tool_activity(
+                "resources/read", audit_decision, reason
             )
         return message, None
 
@@ -502,10 +768,18 @@ class MCPInterceptor:
                     await self._observe_tool_list(tools)
             return message
         pending = self.pending.pop(response_id, None)
-        if pending is None or "error" in message:
+        if pending is None:
+            return message
+        if "error" in message:
+            self._record_tool_activity(
+                pending.tool_name, pending.decision, pending.reason
+            )
             return message
         result = message.get("result")
         if not isinstance(result, dict) or result.get("isError") is True:
+            self._record_tool_activity(
+                pending.tool_name, pending.decision, pending.reason
+            )
             return message
 
         for text in self._collect_strings(result):
@@ -520,6 +794,11 @@ class MCPInterceptor:
                     self.scope,
                     "Content was read from an external resource URI.",
                 )
+                self._persist_shared_taint(
+                    TaintState.UNTRUSTED_INPUT,
+                    pending.tool_name,
+                    self._origin_resource_summary(pending.resource_uri),
+                )
             elif pending.path is not None:
                 resolution = canonicalize_path(pending.path, self.workspace)
                 if not resolution.allowed:
@@ -529,6 +808,7 @@ class MCPInterceptor:
                         Decision.DENY.value,
                         "Resource path resolved outside the workspace while processing a read result.",
                         self.engine.state.get_state(self.scope).name,
+                        server_name=self.server_name,
                     )
                     return self._error_response(
                         response_id,
@@ -540,6 +820,11 @@ class MCPInterceptor:
                     self.engine.config.sensitive_file_patterns,
                 ):
                     self.engine.state.mark_secret(self.scope)
+                    self._persist_shared_taint(
+                        TaintState.SECRET_TAINT,
+                        pending.tool_name,
+                        resolution.canonical_path,
+                    )
             await self._publish_event(
                 {
                     "type": "state",
@@ -548,6 +833,11 @@ class MCPInterceptor:
                     "resource_uri": pending.resource_uri or "",
                     "state": self.engine.state.get_state(self.scope).name,
                 }
+            )
+            self._record_tool_activity(
+                pending.tool_name,
+                pending.decision,
+                pending.reason,
             )
             return message
 
@@ -563,6 +853,10 @@ class MCPInterceptor:
                     Decision.DENY.value,
                     reason,
                     self.engine.state.get_state(self.scope).name,
+                    server_name=self.server_name,
+                )
+                self._record_tool_activity(
+                    pending.tool_name, Decision.DENY.value, reason
                 )
                 return self._error_response(response_id, -32001, reason)
             if any(
@@ -573,13 +867,32 @@ class MCPInterceptor:
                 for resolution in resolutions
             ):
                 self.engine.state.mark_secret(self.scope)
+                secret_path = next(
+                    resolution.canonical_path
+                    for resolution in resolutions
+                    if is_sensitive_path(
+                        resolution.canonical_path,
+                        self.engine.config.sensitive_file_patterns,
+                    )
+                )
+                self._persist_shared_taint(
+                    TaintState.SECRET_TAINT,
+                    pending.tool_name,
+                    secret_path,
+                )
 
-        if pending.tool_name.lower() in {
-            name.lower() for name in self.engine.config.external_network_tools
-        }:
+        if any(
+            fnmatch.fnmatchcase(pending.tool_name.lower(), pattern.lower())
+            for pattern in self.engine.config.external_network_tools
+        ):
             self.engine.state.mark_untrusted(
                 self.scope,
                 f"Response from external tool '{pending.tool_name}' is untrusted.",
+            )
+            self._persist_shared_taint(
+                TaintState.UNTRUSTED_INPUT,
+                pending.tool_name,
+                self._tool_origin_resource(pending.arguments, pending.paths),
             )
 
         if pending.operation == "write_file" and pending.path is not None:
@@ -597,6 +910,10 @@ class MCPInterceptor:
                     Decision.DENY.value,
                     str(error),
                     self.engine.state.get_state(self.scope).name,
+                    server_name=self.server_name,
+                )
+                self._record_tool_activity(
+                    pending.tool_name, Decision.DENY.value, str(error)
                 )
                 return self._error_response(response_id, -32001, str(error))
 
@@ -607,6 +924,11 @@ class MCPInterceptor:
                 "tool_name": pending.tool_name,
                 "state": self.engine.state.get_state(self.scope).name,
             }
+        )
+        self._record_tool_activity(
+            pending.tool_name,
+            pending.decision,
+            pending.reason,
         )
         return message
 
@@ -637,6 +959,7 @@ class MCPInterceptor:
                 state,
                 state,
                 state,
+                server_name=self.server_name,
             )
             await self._publish_event(
                 {
@@ -678,6 +1001,7 @@ class MCPInterceptor:
             state,
             state,
             state,
+            server_name=self.server_name,
         )
         await self._publish_event(
             {
@@ -702,17 +1026,24 @@ class MCPInterceptor:
         tool_name: str,
         arguments: dict[str, object],
         schema_drift: dict[str, object] | None = None,
+        command_metadata: dict[str, object] | None = None,
     ) -> tuple[str, bool]:
         if self.dashboard_approval is not None:
             request = {
                 "approval_id": uuid.uuid4().hex,
                 "session_id": self.scope,
                 "tool_name": tool_name,
+                "server_name": self.server_name,
                 "arguments": arguments,
                 "taint_state": self.engine.state.get_state(self.scope).name,
                 "reason": reason,
                 "timeout_sec": self.dashboard_approval.timeout_sec,
             }
+            taint_provenance = self._shared_taint_provenance()
+            if taint_provenance is not None:
+                request["taint_provenance"] = taint_provenance
+            if command_metadata is not None:
+                request["command_metadata"] = command_metadata
             if schema_drift is not None:
                 request.update(schema_drift)
             try:
@@ -751,6 +1082,7 @@ class MCPInterceptor:
             audit_decision,
             reason,
             state,
+            server_name=self.server_name,
         )
         await self._publish_event(
             {
@@ -762,9 +1094,23 @@ class MCPInterceptor:
                 "state": state,
             }
         )
+        self._record_tool_activity(tool_name, audit_decision, reason)
         if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
             return self._error_response(request_id, -32001, reason)
         return None
+
+    def _record_tool_activity(
+        self, tool_name: str, decision: str, reason: str
+    ) -> None:
+        if tool_name == "resources/read":
+            return
+        self.audit_db.record_tool_activity(
+            self.server_name,
+            tool_name,
+            decision,
+            self.engine.state.get_state(self.scope).name,
+            reason,
+        )
 
     @staticmethod
     def _error_response(

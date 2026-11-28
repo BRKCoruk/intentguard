@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intentguard"
-version = "0.2.0"
+version = "0.3.0"
 description = "Deterministic runtime security policy engine"
 requires-python = ">=3.11"
 dependencies = [

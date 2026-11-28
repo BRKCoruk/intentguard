@@ -63,6 +63,63 @@ politikaları kendi araçlarınızın şemasına göre gözden geçirin.
   temizlemez. `tool_pinning.on_drift`, varsayılan `ASK_USER` yanında katı
   `DENY` modunu da destekler.
 
+## Cross-Server Taint & Provenance
+
+Aynı SQLite denetim veritabanını kullanan ayrı `intentguard wrap` süreçleri
+taint durumunu varsayılan olarak paylaşır (`cross_server_taint.enabled: true`,
+`ttl_seconds: 1800`). Bir MCP sunucusunun ürettiği `UNTRUSTED_INPUT` veya
+`SECRET_TAINT`, diğer sunucuların politika denetimlerinden önce uygulanır;
+`SECRET_TAINT` hiçbir HITL kararıyla temizlenemez. `UNTRUSTED_INPUT` için
+onaylanmış `DECLASSIFY` ortak durumu da temizler.
+
+Paylaşılan SQLite veritabanı taint kaynağı için sunucu/araç adı, sınırlı bir
+dosya yolu veya query/fragment içermeyen URL özeti ve okunabilir nedeni saklar;
+ham yanıt ve sır içeriği kaydedilmez. Son araç etkinlikleri sunucu adı, karar,
+taint seviyesi ve zaman damgasıyla sorgulanabilir.
+
+İsteğe bağlı `--server-name` ile sunucu için okunabilir bir ad belirtebilirsiniz;
+verilmezse hedef komut veya betikten türetilir:
+
+```console
+intentguard wrap --server-name filesystem --dashboard 8765 -- <mcp-server-komutu> [argümanlar...]
+```
+
+## Shell & CLI Guard
+
+Shell benzeri MCP araçlarının (`bash`, `powershell`, `exec`, `run_command` vb.)
+komutları token'lara ayrılarak incelenir. Komut içindeki kanonik yollar da
+`protected_paths` ve hassas dosya kurallarına tabi olur; hassas yollar oturumu
+`SECRET_TAINT` seviyesine yükseltir. Yüksek riskli ikililer temiz veya
+`UNTRUSTED_INPUT` oturumlarda Web HITL onayı ister, `SECRET_TAINT` oturumlarda
+reddedilir. Taint'li komut zincirleri/yönlendirmeleri de denetlenir. HITL
+isteklerinde ikili adı, çıkarılan yollar, zincirleme bilgisi ve anlaşılır neden
+gösterilir.
+
+## v0.3.0
+
+- **Cross-Server Taint Sharing & Provenance Trail:** Aynı SQLite veritabanını
+  kullanan `intentguard wrap` süreçleri taint seviyelerini TTL süresi boyunca
+  paylaşır ve kaynak sunucu/araç/yol bilgisini provenance olarak kaydeder.
+  `--server-name` okunabilir sunucu adı sağlar; varsayılan TTL 1800 saniyedir.
+- **Shell / Command Semantic Guard:** `shlex` tabanlı çözümleme komut ikilisini,
+  yol argümanlarını ve pipe/yönlendirme gibi zincirleme işlemleri belirler.
+  Korunan yollar ve hassas dosya kuralları kabuk komutları için de uygulanır.
+- **IT-Friendly Web HITL Decision Support:** Risk rozetleri, üç parçalı insan
+  dili özeti, kritik parametreler ve son beş etkinliğin oturum zaman çizelgesi
+  onay kararını destekler. Filtrelenebilir Denetim Geçmişi sekmesi karar ve
+  sunucu adına göre arama sunar; yüksek riskli izinlerde iki adımlı onay ister.
+- **MCP Config Automation & Audit Verification:** `intentguard install` ve
+  `intentguard uninstall`, Claude Desktop/Cursor (`mcpServers`) ve VS Code
+  (`servers`) JSON yapılandırmalarını yedekleyip sarmalar veya geri yükler.
+  `intentguard audit verify`, SQLite denetim kayıtlarının SHA-256 hash zincirini
+  doğrular.
+
+```console
+intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml
+intentguard uninstall --config path/to/mcp.json
+intentguard audit verify --db .intentguard/audit.sqlite3
+```
+
 ## Mimari
 
 ```mermaid

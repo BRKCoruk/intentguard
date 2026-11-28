@@ -18,7 +18,11 @@ from intentguard.proxy.interceptor import (
     DashboardApprovalRequester,
     MCPInterceptor,
 )
-from intentguard.storage.audit_db import AuditDB, server_id_for_command
+from intentguard.storage.audit_db import (
+    AuditDB,
+    server_id_for_command,
+    server_name_for_command,
+)
 
 
 def _reject_json_constant(value: str) -> None:
@@ -74,6 +78,7 @@ async def run_stdio_proxy(
     stdin_stream: BinaryIO | TextIO | None = None,
     stdout_stream: BinaryIO | TextIO | None = None,
     stderr_stream: BinaryIO | TextIO | None = None,
+    server_name: str | None = None,
 ) -> int:
     if not command:
         raise ValueError("A target MCP server command is required.")
@@ -125,6 +130,7 @@ async def run_stdio_proxy(
         event_publisher=event_publisher,
         dashboard_approval=dashboard_approval,
         server_id=server_id_for_command(command),
+        server_name=server_name or server_name_for_command(command),
     )
     queue: asyncio.Queue[bytes | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()

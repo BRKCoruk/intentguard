@@ -7,6 +7,7 @@ import hmac
 from html.parser import HTMLParser
 import ipaddress
 import json
+import re
 import secrets
 import sqlite3
 import sys
@@ -19,14 +20,14 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request as URLRequest, urlopen
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from intentguard.storage.audit_db import AuditDB
 
 _DASHBOARD_HTML = """<!doctype html>
-<html lang="en">
+<html lang="tr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -50,31 +51,61 @@ gap:12px}.session:first-child{border-top:0}.id{font-family:ui-monospace,monospac
 .CLEAN,.ALLOW,.ALLOW_ONCE,.DECLASSIFIED{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
 .SECRET_TAINT,.DENY,.DENIED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px 100px 1fr;
 gap:12px;padding:11px 0;border-top:1px solid var(--line);align-items:start}.event:first-child{border-top:0}
-.reason{color:var(--muted);overflow-wrap:anywhere}.empty{color:var(--muted);padding:10px 0}
-.pending{margin-bottom:18px}.approval{border:1px solid #55451e;border-radius:10px;padding:16px;margin-top:12px;
+.reason,.muted{color:var(--muted);overflow-wrap:anywhere}.empty{color:var(--muted);padding:10px 0}
+.tabs{display:flex;gap:8px;margin-bottom:14px}.tab{background:#1b263d;color:var(--muted);border:1px solid var(--line)}
+.tab.active{color:var(--text);border-color:var(--blue);background:#1b3153}.tab-panel[hidden]{display:none}
+.pending{margin-bottom:18px}.approval{border:1px solid #55451e;border-radius:10px;padding:18px;margin-top:12px;
 background:linear-gradient(130deg,#241f19,#171c2a)}.approval-head{display:flex;justify-content:space-between;
-align-items:center;gap:12px}.approval-meta{color:var(--muted);font-size:13px;margin:8px 0}
+align-items:center;gap:12px;flex-wrap:wrap}.approval-meta{color:var(--muted);font-size:13px;margin:8px 0}
 .approval-reason{color:#f3d996;margin:10px 0}.schema-change{margin-top:12px}.approval pre{white-space:pre-wrap;overflow-wrap:anywhere;
 max-height:220px;overflow:auto;background:#0a0e19;border:1px solid var(--line);padding:12px;border-radius:8px;
-font:12px/1.5 ui-monospace,monospace;color:#d4def0}.approval-actions{display:flex;gap:9px;margin-top:12px}
-button{border:0;border-radius:8px;padding:8px 14px;font-weight:700;cursor:pointer}
+font:12px/1.5 ui-monospace,monospace;color:#d4def0}.approval-actions{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap}
+.decision-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:16px 0}
+.decision-box{background:#0e1627;border:1px solid var(--line);border-radius:9px;padding:12px}
+.decision-box strong{display:block;color:#b8c9e6;font-size:12px;margin-bottom:5px}
+.risk{font-size:11px;font-weight:800;border-radius:999px;padding:5px 10px}
+.risk-LOW{color:var(--green);background:#123a30}.risk-MEDIUM{color:var(--amber);background:#41351b}
+.risk-HIGH{color:#ffb36b;background:#482d1b}.risk-CRITICAL{color:var(--red);background:#451f2b}
+.param-list{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.param{background:#101a2d;border:1px solid var(--line);
+border-radius:8px;padding:7px 10px;font-size:12px;overflow-wrap:anywhere}.param strong{color:#b8c9e6}
+.timeline{border-left:2px solid #344463;margin:8px 0 0 5px;padding-left:14px}.timeline-item{position:relative;
+padding:3px 0 8px;color:var(--muted);font-size:12px}.timeline-item:before{content:'';position:absolute;left:-20px;top:10px;
+width:8px;height:8px;border-radius:50%;background:var(--blue)}
+.effect{font-size:12px;color:var(--muted);margin-top:8px}.filters{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.filters select,.filters input{background:#0e1627;color:var(--text);border:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line);
+vertical-align:top}th{color:#b8c9e6}td{overflow-wrap:anywhere}
+button,select,input{border-radius:8px;padding:8px 14px;font:inherit}button{border:0;font-weight:700;cursor:pointer}
 button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}.deny{background:#9e3145;color:white}
-.countdown{font-variant-numeric:tabular-nums;color:var(--amber);font-weight:700}
-@media(max-width:760px){.grid{grid-template-columns:1fr}.event{grid-template-columns:1fr;gap:4px}header{align-items:flex-start;gap:12px;flex-direction:column}}
+.confirm{background:#bc7621;color:#17100a}.countdown{font-variant-numeric:tabular-nums;color:var(--amber);font-weight:700}
+@media(max-width:760px){.grid{grid-template-columns:1fr}.event{grid-template-columns:1fr;gap:4px}header{align-items:flex-start;gap:12px;flex-direction:column}.decision-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body><main>
 <header><h1>IntentGuard <span style="color:#6ca8ff">/</span> Runtime Monitor</h1>
-<div class="live"><span id="dot" class="dot"></span><span id="connection">Connecting</span></div></header>
-<section class="panel pending"><h2>Pending Approvals (HITL)</h2>
-<div id="approvals" class="empty">No pending approvals</div></section>
+<div class="live"><span id="dot" class="dot"></span><span id="connection">Bağlanıyor</span></div></header>
+<nav class="tabs" aria-label="Dashboard sections">
+<button type="button" class="tab active" data-tab="pending-panel">Bekleyen Onaylar</button>
+<button type="button" class="tab" data-tab="audit-panel">Denetim Geçmişi (Audit Log)</button></nav>
+<section id="pending-panel" class="tab-panel panel pending"><h2>Bekleyen Onaylar</h2>
+<div id="approvals" class="empty">Bekleyen onay yok</div></section>
+<section id="audit-panel" class="tab-panel panel pending" hidden><h2>Denetim Geçmişi (Audit Log)</h2>
+<div class="filters"><select id="audit-decision" aria-label="Karara göre filtrele">
+<option value="">Tüm kararlar</option><option>DENY</option><option>DENIED</option><option>ASK_USER</option>
+<option>ALLOW</option><option>ALLOW_ONCE</option><option>DECLASSIFIED</option>
+<option>TOOL_SCHEMA_DRIFT</option><option>TOOL_SCHEMA_DRIFT_DENIED</option>
+<option>TOOL_SCHEMA_REPINNED</option><option>APPROVE_REPIN</option></select>
+<input id="audit-server" placeholder="Sunucu adına göre filtrele" aria-label="Sunucu adına göre filtrele">
+<button id="audit-refresh" type="button" class="tab">Yenile</button></div>
+<div id="audit-table" class="empty">Denetim kayıtları yükleniyor…</div></section>
 <div class="grid">
-<section class="panel"><h2>Active sessions</h2><div id="sessions" class="empty">Waiting for sessions…</div></section>
-<section class="panel"><h2>Recent policy events</h2><div id="events" class="empty">Loading audit log…</div></section>
+<section class="panel"><h2>Etkin Oturumlar</h2><div id="sessions" class="empty">Oturumlar bekleniyor…</div></section>
+<section class="panel"><h2>Son Politika Olayları</h2><div id="events" class="empty">Denetim kayıtları yükleniyor…</div></section>
 </div></main>
 <script>
 const sessions=document.querySelector('#sessions'),events=document.querySelector('#events'),
-approvals=document.querySelector('#approvals'),csrf=document.querySelector('meta[name="intentguard-token"]').content;
+approvals=document.querySelector('#approvals'),auditTable=document.querySelector('#audit-table'),
+csrf=document.querySelector('meta[name="intentguard-token"]').content;
 const timers=new Map();
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n}
 function showSessions(items){sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty','No active sessions'));return}
@@ -83,67 +114,333 @@ function showSessions(items){sessions.replaceChildren();if(!items.length){sessio
 function showEvents(items){events.replaceChildren();if(!items.length){events.append(el('div','empty','No policy events yet'));return}
  for(const e of items){const row=el('div','event'),when=el('span','id',new Date(e.timestamp).toLocaleTimeString()),
  decision=el('span','badge '+e.decision,e.decision),details=el('div','reason');
- details.append(el('strong','',e.tool_name||'resource'),el('div','',e.reason));row.append(when,decision,details);events.append(row)}}
+ details.append(el('strong','',e.tool_name||'resource'),el('div','',e.reason));
+ if(e.command_metadata)details.append(el('div','',`Command: ${e.command_metadata.binary||'unknown'}; ${e.command_metadata.plain_reason||''}`));
+ row.append(when,decision,details);events.append(row)}}
+function showAudit(items){auditTable.replaceChildren();if(!items.length){auditTable.append(el('div','empty','Filtrelerle eşleşen kayıt yok'));return}
+ const table=el('table'),head=el('thead'),header=el('tr');
+ for(const label of ['Zaman','Karar','Sunucu','Araç','Taint','Açıklama'])header.append(el('th','',label));
+ head.append(header);const body=el('tbody');
+ for(const item of [...items].reverse()){const row=el('tr');
+  for(const value of [new Date(item.timestamp).toLocaleString(),item.decision,item.server_name,item.tool_name,item.taint_after,item.reason])
+   row.append(el('td','',String(value||'')));
+  body.append(row)}
+ table.append(head,body);auditTable.append(table)}
+async function refreshAudit(){const decision=document.querySelector('#audit-decision').value,
+ server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({limit:'100'});
+ if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
+ const response=await fetch(`/api/audit?${query}`);if(response.ok)showAudit((await response.json()).events)}
 function removeApproval(id){const timer=timers.get(id);if(timer)clearInterval(timer);timers.delete(id);
  const card=approvals.querySelector(`[data-approval-id="${CSS.escape(id)}"]`);if(card)card.remove();
- if(!approvals.children.length)approvals.append(el('div','empty','No pending approvals'))}
+ if(!approvals.children.length)approvals.append(el('div','empty','Bekleyen onay yok'))}
 function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.escape(a.approval_id)}"]`))return;
  const empty=approvals.querySelector('.empty');if(empty)empty.remove();
  const card=el('article','approval');card.dataset.approvalId=a.approval_id;
- const head=el('div','approval-head'),tool=el('strong','',a.tool_name),timer=el('span','countdown','');
- head.append(tool,timer);card.append(head);
- card.append(el('div','approval-meta',`Session ${a.session_id}`));
- card.append(el('div','approval-meta',`Taint state: ${a.taint_state}`));
- card.append(el('div','approval-reason',a.reason));
- const params=el('pre','',JSON.stringify(a.arguments,null,2));card.append(params);
- const actions=el('div','approval-actions'),approve=el('button','approve','Approve Once'),
- deny=el('button','deny','Deny'),buttons=[approve,deny];
- approve.type='button';deny.type='button';actions.append(approve);
- if(a.available_decisions&&a.available_decisions.includes('DECLASSIFY')){
-  const declassify=el('button','approve','Approve & Declassify');declassify.type='button';
-  actions.append(declassify);buttons.push(declassify);
-  declassify.addEventListener('click',()=>sendDecision('DECLASSIFY'))}
- if(a.available_decisions&&a.available_decisions.includes('APPROVE_REPIN')){
-  const repin=el('button','approve','Approve & Re-pin');repin.type='button';
-  actions.append(repin);buttons.push(repin);
-  repin.addEventListener('click',()=>sendDecision('APPROVE_REPIN'))}
- actions.append(deny);card.append(actions);approvals.append(card);
+ const brief=a.decision_brief||{},risk=brief.risk_level||'LOW';
+ const head=el('div','approval-head'),identity=el('strong','',`${a.server_name||'mcp-server'} · ${a.tool_name}`),
+ timer=el('span','countdown',''),badge=el('span',`risk risk-${risk}`,risk);
+ head.append(identity,badge,timer);card.append(head);
+ card.append(el('div','approval-meta',`Oturum: ${a.session_id} · Taint: ${a.taint_state}`));
+ const summary=el('div','decision-grid');
+ for(const [title,value] of [['Ne Yapmak İstiyor?',brief.what_it_wants],
+  ['Neden Durduruldu?',brief.why_stopped],['Onaylarsanız Ne Olur?',brief.impact_summary]]){
+  const box=el('div','decision-box');box.append(el('strong','',title),el('div','',value||'Bilgi yok'));summary.append(box)}
+ card.append(summary);
+ if(a.highlighted_params&&a.highlighted_params.length){const params=el('div','param-list');
+  for(const item of a.highlighted_params){const chip=el('span','param');
+   chip.append(el('strong','',`${item.label}: `),document.createTextNode(item.value));params.append(chip)}
+  card.append(params)}
+ if(a.taint_provenance){const provenance=el('div','approval-meta');
+  for(const key of ['origin_server','origin_tool','origin_resource','reason'])
+   if(a.taint_provenance[key])provenance.append(el('div','',`${key.replace(/_/g,' ')}: ${a.taint_provenance[key]}`));
+  card.append(provenance)}
+ if(a.command_metadata&&a.command_metadata.plain_reason)
+  card.append(el('div','approval-reason',a.command_metadata.plain_reason));
+ card.append(el('div','approval-meta',`Politika açıklaması: ${a.reason}`));
  if(a.old_schema&&a.new_schema){
-  const diff=el('div','schema-diff');
+  const diff=el('div','schema-diff');diff.append(el('strong','','Şema Değişikliği'));
   for(const key of ['description','inputSchema']){
    if(JSON.stringify(a.old_schema[key])===JSON.stringify(a.new_schema[key]))continue;
    const section=el('section','schema-change'),title=el('strong','',key);
-   section.append(title,el('div','approval-meta','Pinned version'),
+   section.append(title,el('div','approval-meta','Sabitlenen sürüm'),
     el('pre','',JSON.stringify(a.old_schema[key]??null,null,2)),
-    el('div','approval-meta','Candidate version'),
+    el('div','approval-meta','Yeni aday sürüm'),
     el('pre','',JSON.stringify(a.new_schema[key]??null,null,2)));
    diff.append(section)}
   card.append(diff)}
+ const actions=el('div','approval-actions'),approve=el('button','approve','Approve Once'),
+ deny=el('button','deny','Deny'),buttons=[approve,deny];
+ approve.type='button';approve.dataset.label='Approve Once';deny.type='button';actions.append(approve);
+ if(a.available_decisions&&a.available_decisions.includes('DECLASSIFY')){
+  const declassify=el('button','approve','Approve & Declassify');declassify.type='button';
+  declassify.dataset.label='Approve & Declassify';
+  actions.append(declassify);buttons.push(declassify);
+  declassify.addEventListener('click',()=>confirmDecision('DECLASSIFY',declassify))}
+ if(a.available_decisions&&a.available_decisions.includes('APPROVE_REPIN')){
+  const repin=el('button','approve','Approve & Re-pin');repin.type='button';
+  repin.dataset.label='Approve & Re-pin';
+  actions.append(repin);buttons.push(repin);
+  repin.addEventListener('click',()=>confirmDecision('APPROVE_REPIN',repin))}
+ actions.append(deny);card.append(actions);
+ card.append(el('div','effect',brief.impact_summary||'Onay yalnızca bekleyen çağrı için geçerlidir.'));
+ const timeline=el('section','schema-change');timeline.append(el('strong','','Oturum Zaman Çizelgesi (Son 5 Adım)'));
+ const steps=a.recent_activity||[];
+ if(!steps.length)timeline.append(el('div','muted','Önceki araç çağrısı bulunmuyor.'));
+ else{const list=el('div','timeline');for(const item of steps)
+  list.append(el('div','timeline-item',`${item.server_name} · ${item.tool_name} · ${item.decision} · ${item.taint_after}`));
+  timeline.append(list)}
+ card.append(timeline);
+ const raw=el('details','schema-change'),summaryRaw=el('summary','','Teknik Detaylar & Ham JSON');
+ raw.append(summaryRaw,el('pre','',JSON.stringify(a.arguments,null,2)));card.append(raw);
  const updateTimer=()=>{const left=Math.max(0,Math.ceil((Date.parse(a.expires_at)-Date.now())/1000));
- timer.textContent=`Auto-deny in ${left}s`};
+ timer.textContent=`Otomatik ret: ${left} sn`};
  updateTimer();timers.set(a.approval_id,setInterval(updateTimer,1000));
+ const confirmDecision=(decision,button)=>{if(risk!=='HIGH'&&risk!=='CRITICAL'){sendDecision(decision);return}
+  if(button.dataset.confirmed==='true'){sendDecision(decision);return}
+  for(const item of buttons){item.dataset.confirmed='false';item.textContent=item.dataset.label||item.textContent;item.classList.remove('confirm')}
+  button.dataset.confirmed='true';button.textContent='Eminim, İzin Ver';button.classList.add('confirm')};
  const sendDecision=async decision=>{for(const button of buttons)button.disabled=true;
  try{const response=await fetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decision`,{
  method:'POST',headers:{'Content-Type':'application/json','X-IntentGuard-Token':csrf},
  body:JSON.stringify({decision})});
  if(!response.ok)throw new Error(`Decision rejected (${response.status})`);
  }catch(error){timer.textContent=error.message;for(const button of buttons)button.disabled=false}};
- approve.addEventListener('click',()=>sendDecision('ALLOW_ONCE'));
+ approve.addEventListener('click',()=>confirmDecision('ALLOW_ONCE',approve));
  deny.addEventListener('click',()=>sendDecision('DENY'))}
 function showApprovals(items){for(const timer of timers.values())clearInterval(timer);timers.clear();
- approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty','No pending approvals'));return}
+ approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty','Bekleyen onay yok'));return}
  for(const item of items)addApproval(item)}
 async function refresh(){const [s,e,a]=await Promise.all([fetch('/api/state'),fetch('/api/events'),fetch('/api/approvals')]);
- showSessions((await s.json()).sessions);showEvents((await e.json()).events);showApprovals((await a.json()).approvals)}
+ showSessions((await s.json()).sessions);showEvents((await e.json()).events);showApprovals((await a.json()).approvals);
+ await refreshAudit()}
+for(const tab of document.querySelectorAll('.tab[data-tab]'))tab.addEventListener('click',()=>{
+ for(const button of document.querySelectorAll('.tab[data-tab]'))button.classList.toggle('active',button===tab);
+ for(const panel of document.querySelectorAll('.tab-panel'))panel.hidden=panel.id!==tab.dataset.tab});
+document.querySelector('#audit-decision').addEventListener('change',refreshAudit);
+document.querySelector('#audit-server').addEventListener('input',()=>{
+ clearTimeout(window.auditFilterTimer);window.auditFilterTimer=setTimeout(refreshAudit,250)});
+document.querySelector('#audit-refresh').addEventListener('click',refreshAudit);
 const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(csrf)}`);
-ws.onopen=()=>{document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent='Live'};
-ws.onclose=()=>{document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent='Reconnecting';setTimeout(()=>location.reload(),2500)};
+ws.onopen=()=>{document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent='Canlı'};
+ws.onclose=()=>{document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent='Yeniden bağlanıyor';setTimeout(()=>location.reload(),2500)};
 ws.onmessage=event=>{const data=JSON.parse(event.data);if(data.type==='snapshot'){showSessions(data.sessions);showEvents(data.events);showApprovals(data.approvals);return}
  if(data.type==='approval_requested'){addApproval(data);refresh()}
  if(data.type==='approval_resolved'){removeApproval(data.approval_id);refresh()}
  if(data.type==='session'||data.type==='session_closed'||data.type==='state'||data.type==='decision'){refresh()}};
 refresh();
 </script></body></html>"""
+
+
+def build_decision_brief(approval: dict[str, object]) -> dict[str, object]:
+    """Build a deterministic, human-readable summary from an approval request."""
+    arguments = approval.get("arguments")
+    arguments = arguments if isinstance(arguments, dict) else {}
+    command = approval.get("command_metadata")
+    command = command if isinstance(command, dict) else {}
+    provenance = approval.get("taint_provenance")
+    provenance = provenance if isinstance(provenance, dict) else {}
+    tool_name = str(approval.get("tool_name") or "tool")
+    server_name = str(approval.get("server_name") or "mcp-server")
+    reason = str(approval.get("reason") or "")
+    taint_state = str(approval.get("taint_state") or "CLEAN")
+    binary = str(command.get("binary") or "")
+    is_drift = reason == "TOOL_SCHEMA_DRIFT"
+    is_shell = bool(command) or tool_name.lower() in {
+        "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "exec",
+        "run_command", "execute_command", "terminal",
+    }
+
+    url = _approval_target_url(arguments)
+    hostname = urlsplit(url).hostname if url else None
+    network_tool = tool_name.lower() in {
+        "fetch", "fetch_web", "http_get", "http_post", "web_search",
+        "request", "send_request",
+    } or tool_name.lower().startswith(("http_", "fetch_"))
+    is_network = bool(url and _is_external_host(hostname)) or network_tool
+    high_risk_binaries = {
+        "curl", "wget", "nc", "ncat", "netcat", "scp", "sftp", "ssh",
+        "base64", "xxd", "certutil", "invoke-webrequest", "iwr", "irm",
+    }
+    is_high_risk_binary = binary.lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1] in high_risk_binaries
+    is_shell = is_shell or is_high_risk_binary
+    file_paths = _approval_file_paths(arguments, command)
+    file_path = file_paths[0] if file_paths else None
+    tool_lower = tool_name.lower()
+    write_tool = any(
+        word in tool_lower
+        for word in ("write", "edit", "move", "rename", "delete", "remove", "create", "upload")
+    )
+    write_binary = binary.lower().rsplit("/", 1)[-1].rsplit("\\", 1)[-1] in {
+        "cp", "mv", "rm", "rmdir", "tee", "touch", "install",
+    }
+    is_file_write = write_tool or write_binary
+
+    if taint_state == "SECRET_TAINT" and (is_network or is_shell or is_drift):
+        risk = "CRITICAL"
+    elif taint_state == "SECRET_TAINT" and is_file_write:
+        risk = "HIGH"
+    elif is_high_risk_binary or (
+        taint_state == "UNTRUSTED_INPUT" and (is_network or is_shell)
+    ):
+        risk = "HIGH"
+    elif (
+        taint_state == "UNTRUSTED_INPUT" and is_file_write
+    ) or (taint_state == "CLEAN" and is_network):
+        risk = "MEDIUM"
+    else:
+        risk = "LOW"
+
+    if is_drift:
+        what_it_wants = (
+            f"'{tool_name}' aracının değişen şemasını kullanarak bekleyen çağrıyı "
+            "çalıştırmak istiyor"
+        )
+    elif is_shell:
+        what_it_wants = (
+            f"Sistemde '{binary or tool_name}' kabuk komutunu çalıştırmak istiyor"
+        )
+    elif is_network and url:
+        action = "veri göndermeye" if any(
+            word in tool_lower for word in ("post", "send", "upload")
+        ) else "erişmeye"
+        what_it_wants = f"Harici '{hostname}' adresine {action} çalışıyor"
+    elif is_network:
+        what_it_wants = f"Harici ağ aracı '{tool_name}' ile iletişim kurmak istiyor"
+    elif is_file_write and file_path:
+        what_it_wants = f"Yerel '{file_path}' dosyasına yazmak istiyor"
+    elif file_path:
+        what_it_wants = f"Yerel '{file_path}' dosyasına erişmek istiyor"
+    else:
+        what_it_wants = f"'{tool_name}' aracını çalıştırmak istiyor"
+
+    if is_drift:
+        why_stopped = "Araç açıklaması veya parametre şeması sabitlenen sürümden değişti."
+    elif "protected" in reason.lower():
+        why_stopped = "İşlem IntentGuard tarafından korunan bir dosya veya yolu hedefliyor."
+    elif "sensitive" in reason.lower() or command.get("sensitive_paths"):
+        why_stopped = "İşlem hassas bir dosyaya erişim içerdiği için durduruldu."
+    elif command.get("plain_reason"):
+        why_stopped = (
+            "Kabuk komutu güvenlik politikası incelemesine takıldı: "
+            f"{command['plain_reason']}"
+        )
+    elif is_network:
+        why_stopped = "Dış ağ erişimi güvenlik politikası gereği kullanıcı onayı bekliyor."
+    else:
+        why_stopped = "İşlem mevcut güvenlik politikası gereği kullanıcı onayı bekliyor."
+    if taint_state != "CLEAN":
+        why_stopped = f"Oturum {taint_state} seviyesinde. {why_stopped}"
+    origin_server = provenance.get("origin_server")
+    origin_tool = provenance.get("origin_tool")
+    origin_resource = provenance.get("origin_resource")
+    provenance_reason = provenance.get("reason")
+    if origin_server or origin_tool or origin_resource:
+        source = f"'{origin_server}' sunucusu" if origin_server else "Önceki bir araç çağrısı"
+        if origin_tool:
+            source += f" '{origin_tool}' aracını kullandı"
+        resource = f" ve '{origin_resource}' kaynağına erişti" if origin_resource else ""
+        why_stopped += f" Taint kaynağı: {source}{resource}."
+        if provenance_reason:
+            why_stopped += f" Kaynak açıklaması: {provenance_reason}"
+
+    available = approval.get("available_decisions")
+    available = available if isinstance(available, list) else []
+    if is_drift:
+        impact_summary = (
+            "Approve & Re-pin yeni şemayı sabitler ve yalnızca bekleyen çağrıyı sürdürür."
+        )
+    elif "DECLASSIFY" in available:
+        impact_summary = (
+            "Approve Once yalnızca bu çağrıya izin verir; Approve & Declassify "
+            "oturum taint'ini CLEAN yapar."
+        )
+    elif taint_state == "SECRET_TAINT":
+        impact_summary = (
+            "Approve Once yalnızca bu çağrıya izin verir; oturum SECRET_TAINT kalır."
+        )
+    else:
+        impact_summary = "Approve Once yalnızca bu çağrıya izin verir; oturum durumu değişmez."
+
+    highlighted: list[dict[str, str]] = []
+    if url:
+        highlighted.append({"label": "Hedef URL", "value": url})
+    for path in file_paths[:5]:
+        highlighted.append({"label": "Dosya Yolu", "value": path})
+    if binary:
+        highlighted.append({"label": "Kabuk İkilisi", "value": binary})
+    if "has_chaining" in command:
+        highlighted.append(
+            {"label": "Zincirleme Durumu", "value": str(bool(command["has_chaining"]))}
+        )
+    highlighted.append({"label": "Sunucu Adı", "value": server_name})
+    return {
+        "risk_level": risk,
+        "what_it_wants": what_it_wants,
+        "why_stopped": why_stopped,
+        "impact_summary": impact_summary,
+        "highlighted_params": highlighted,
+    }
+
+
+def _approval_target_url(arguments: dict[str, object]) -> str | None:
+    candidates: list[str] = []
+
+    def collect(value: object, key: str = "") -> None:
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                collect(child, str(child_key).lower())
+        elif isinstance(value, list):
+            for child in value:
+                collect(child, key)
+        elif isinstance(value, str):
+            if key in {"url", "uri", "endpoint", "target"}:
+                candidates.append(value)
+            candidates.extend(re.findall(r"https?://[^\s\"'<>]+", value))
+
+    collect(arguments)
+    for candidate in candidates:
+        try:
+            parsed = urlsplit(candidate.strip())
+            hostname = parsed.hostname
+            if parsed.scheme not in {"http", "https"} or not hostname:
+                continue
+            host = f"[{hostname}]" if ":" in hostname else hostname
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://{host}{port}{parsed.path}"
+        except ValueError:
+            continue
+    return None
+
+
+def _approval_file_paths(
+    arguments: dict[str, object], command_metadata: dict[str, object]
+) -> list[str]:
+    paths: list[str] = []
+    extracted = command_metadata.get("extracted_paths")
+    if isinstance(extracted, list):
+        for path in extracted:
+            if isinstance(path, str) and path and path not in paths:
+                paths.append(path)
+    if paths:
+        return paths
+    for key, value in arguments.items():
+        if str(key).lower() in {
+            "path", "filepath", "file_path", "filename", "destination", "source",
+        } and isinstance(value, str) and value and value not in paths:
+            paths.append(value)
+    return paths
+
+
+def _is_external_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.lower().rstrip(".")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return True
 
 
 class ApprovalSubmission(BaseModel):
@@ -155,9 +452,12 @@ class ApprovalSubmission(BaseModel):
     reason: str = Field(min_length=1, max_length=4096)
     timeout_sec: int = Field(ge=1, le=3600)
     server_id: str | None = None
+    server_name: str | None = Field(default=None, max_length=256)
     candidate_hash: str | None = None
     old_schema: dict[str, object] | None = None
     new_schema: dict[str, object] | None = None
+    taint_provenance: dict[str, str] | None = None
+    command_metadata: dict[str, object] | None = None
 
 
 class ApprovalDecision(BaseModel):
@@ -176,6 +476,7 @@ class ApprovalDecision(BaseModel):
 class DashboardEvent(BaseModel):
     type: Literal["session", "session_closed", "state", "decision"]
     session_id: str = Field(min_length=1, max_length=256)
+    server_name: str | None = Field(default=None, max_length=256)
     state: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
     tool_name: str | None = Field(default=None, max_length=256)
     decision: Literal[
@@ -192,6 +493,7 @@ class DashboardEvent(BaseModel):
     ] | None = None
     reason: str | None = Field(default=None, max_length=4096)
     resource_uri: str | None = Field(default=None, max_length=4096)
+    command_metadata: dict[str, object] | None = None
     record_audit: bool = True
     state_before: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
     state_after: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
@@ -213,9 +515,12 @@ class PendingApproval:
     waiters: int = 0
     audit_recorded: bool = False
     server_id: str | None = None
+    server_name: str | None = None
     candidate_hash: str | None = None
     old_schema: dict[str, object] | None = None
     new_schema: dict[str, object] | None = None
+    taint_provenance: dict[str, str] | None = None
+    command_metadata: dict[str, object] | None = None
 
     def public_data(self) -> dict[str, object]:
         if self.reason == "TOOL_SCHEMA_DRIFT":
@@ -235,6 +540,7 @@ class PendingApproval:
             "timeout_sec": self.timeout_sec,
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
+            "server_name": self.server_name or "mcp-server",
         }
         if self.server_id is not None:
             data["server_id"] = self.server_id
@@ -244,6 +550,10 @@ class PendingApproval:
             data["old_schema"] = self.old_schema
         if self.new_schema is not None:
             data["new_schema"] = self.new_schema
+        if self.taint_provenance is not None:
+            data["taint_provenance"] = self.taint_provenance
+        if self.command_metadata is not None:
+            data["command_metadata"] = self.command_metadata
         return data
 
 
@@ -495,11 +805,49 @@ class DashboardHub:
             self._clients.discard(client)
 
     def pending_approvals(self) -> list[dict[str, object]]:
-        return [
+        approvals = [
             approval.public_data()
             for approval in self._approvals.values()
             if not approval.future.done()
         ]
+        if not approvals:
+            return approvals
+        with AuditDB(self.database_path) as database:
+            shared = database.get_active_shared_taint()
+            recent_activity = [
+                {
+                    "server_name": record.server_name,
+                    "tool_name": record.tool_name,
+                    "decision": record.decision,
+                    "taint_after": record.taint_after,
+                    "reason": record.reason,
+                    "timestamp": record.timestamp,
+                }
+                for record in database.get_recent_activity(5)
+            ]
+        levels = {"CLEAN": 0, "UNTRUSTED_INPUT": 1, "SECRET_TAINT": 2}
+        for approval in approvals:
+            current_state = str(approval["taint_state"])
+            effective_state = current_state
+            if shared is not None:
+                effective_state = max(
+                    (current_state, shared.taint_level), key=levels.__getitem__
+                )
+            approval["taint_state"] = effective_state
+            decisions = ["ALLOW_ONCE", "DENY"]
+            if approval["reason"] == "TOOL_SCHEMA_DRIFT":
+                decisions = ["ALLOW_ONCE", "APPROVE_REPIN", "DENY"]
+            elif effective_state == "UNTRUSTED_INPUT":
+                decisions.insert(1, "DECLASSIFY")
+            approval["available_decisions"] = decisions
+            approval["recent_activity"] = recent_activity
+            brief = build_decision_brief(approval)
+            approval["highlighted_params"] = brief["highlighted_params"]
+            approval["decision_brief"] = {
+                key: value for key, value in brief.items()
+                if key != "highlighted_params"
+            }
+        return approvals
 
     async def enqueue_approval(self, submission: ApprovalSubmission) -> bool:
         async with self._approval_lock:
@@ -527,9 +875,12 @@ class DashboardHub:
                 expires_at=now + timedelta(seconds=submission.timeout_sec),
                 future=future,
                 server_id=submission.server_id,
+                server_name=submission.server_name,
                 candidate_hash=submission.candidate_hash,
                 old_schema=submission.old_schema,
                 new_schema=submission.new_schema,
+                taint_provenance=submission.taint_provenance,
+                command_metadata=submission.command_metadata,
             )
             with AuditDB(self.database_path) as database:
                 database.record_approval_request(
@@ -540,15 +891,19 @@ class DashboardHub:
                     submission.taint_state,
                     submission.reason,
                     submission.timeout_sec,
+                    submission.server_name,
                 )
             self._approvals[submission.approval_id] = approval
             self._used_approval_ids.add(submission.approval_id)
             approval.timeout_task = asyncio.create_task(
                 self._expire_approval(submission.approval_id, submission.timeout_sec)
             )
-        await self.publish_event(
-            {"type": "approval_requested", **approval.public_data()}
+        enriched = next(
+            item
+            for item in self.pending_approvals()
+            if item["approval_id"] == submission.approval_id
         )
+        await self.publish_event({"type": "approval_requested", **enriched})
         return True
 
     async def resolve_approval(
@@ -690,6 +1045,30 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
     async def audit_events() -> dict[str, object]:
         return {"events": hub.recent_events()}
 
+    @app.get("/api/audit")
+    async def audit_history(
+        decision: str | None = Query(default=None, max_length=64),
+        server_name: str | None = Query(default=None, max_length=256),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, object]:
+        with AuditDB(hub.database_path) as database:
+            records = database.get_recent_activity(
+                limit, decision=decision, server_name=server_name
+            )
+        return {
+            "events": [
+                {
+                    "server_name": record.server_name,
+                    "tool_name": record.tool_name,
+                    "decision": record.decision,
+                    "taint_after": record.taint_after,
+                    "reason": record.reason,
+                    "timestamp": record.timestamp,
+                }
+                for record in records
+            ]
+        }
+
     @app.get("/api/approvals")
     async def pending_approvals() -> dict[str, object]:
         return {"approvals": hub.pending_approvals()}
@@ -718,6 +1097,14 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                         event.state_after or event.state,
                         event.state_before or event.state,
                         event.state_after or event.state,
+                        event.server_name,
+                    )
+                    database.record_tool_activity(
+                        event.server_name or "mcp-server",
+                        event.tool_name,
+                        event.decision,
+                        event.state_after or event.state,
+                        event.reason,
                     )
         await hub.publish_event(payload)
         return {"status": "accepted"}

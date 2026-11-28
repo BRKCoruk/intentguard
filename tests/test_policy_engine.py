@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from intentguard.engine.policy_engine import Decision, PolicyConfig, PolicyEngine, PolicyRequest
 from intentguard.engine.state import TaintState
 
@@ -38,7 +40,7 @@ def test_sensitive_read_marks_taint_and_canary_blocks_encoded_exfiltration(tmp_p
     assert engine.state.get_state("one") == TaintState.SECRET_TAINT
 
 
-def test_clean_shell_can_be_allowed_but_tainted_subshell_is_denied(tmp_path: Path) -> None:
+def test_clean_shell_can_be_allowed_but_tainted_subshell_requires_review(tmp_path: Path) -> None:
     engine = make_engine(tmp_path)
     clean, _ = engine.evaluate(PolicyRequest(scope="isolated", action="shell", command="git status"))
     engine.state.mark_untrusted("tainted")
@@ -47,7 +49,7 @@ def test_clean_shell_can_be_allowed_but_tainted_subshell_is_denied(tmp_path: Pat
     )
 
     assert clean == Decision.ALLOW
-    assert bypass == Decision.DENY
+    assert bypass == Decision.ASK_USER
 
 
 def test_network_and_risky_commands_require_approval_when_clean(tmp_path: Path) -> None:
@@ -58,6 +60,30 @@ def test_network_and_risky_commands_require_approval_when_clean(tmp_path: Path) 
 
     assert network == Decision.ASK_USER
     assert risky == Decision.ASK_USER
+
+
+@pytest.mark.parametrize(
+    ("pattern", "tool_name"),
+    [("fetch*", "fetch_web"), ("*http*", "http_post")],
+)
+def test_glob_external_network_tools_are_denied_when_secret_tainted(
+    tmp_path: Path, pattern: str, tool_name: str
+) -> None:
+    engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(external_network_tools=[pattern]),
+    )
+    engine.state.mark_secret("secret-scope")
+
+    decision, _ = engine.evaluate(
+        PolicyRequest(
+            scope="secret-scope",
+            action="tool_call",
+            tool_name=tool_name,
+        )
+    )
+
+    assert decision == Decision.DENY
 
 
 def test_user_approval_allows_guarded_action_without_clearing_secret_taint(tmp_path: Path) -> None:
@@ -82,6 +108,21 @@ def test_default_policy_yaml_loads_network_and_interpreter_rules(tmp_path: Path)
 
     assert network == Decision.ASK_USER
     assert inline_code == Decision.ASK_USER
+    assert engine.config.cross_server_taint.enabled is True
+    assert engine.config.cross_server_taint.ttl_seconds == 1800
+    assert engine.config.shell_guard.enabled is True
+    assert engine.config.shell_guard.tool_names == [
+        "bash",
+        "sh",
+        "zsh",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "exec",
+        "run_command",
+        "execute_command",
+        "terminal",
+    ]
 
 
 def test_default_policy_protects_policy_and_audit_paths_in_clean_state(

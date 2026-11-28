@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -18,6 +18,28 @@ def server_id_for_command(command: Sequence[str] | None = None) -> str:
         identity, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def server_name_for_command(command: Sequence[str] | None = None) -> str:
+    """Derive a short display name from a wrapped command."""
+    if not command:
+        return "mcp-server"
+    arguments = list(command)
+    if any(argument in {"-c", "-e", "--eval"} for argument in arguments):
+        target = arguments[0]
+    else:
+        target = next(
+            (
+                argument
+                for argument in arguments[1:]
+                if not argument.startswith("-") and argument not in {".", ".."}
+            ),
+            arguments[0],
+        )
+    normalized_target = target.replace("\\", "/")
+    if normalized_target.startswith("@") and "/" in normalized_target:
+        return normalized_target
+    return normalized_target.rsplit("/", 1)[-1] or "mcp-server"
 
 
 def canonical_tool_schema(tool: dict[str, object]) -> tuple[str, str]:
@@ -50,6 +72,9 @@ class AuditRecord:
     session_state: str
     session_state_before: str
     session_state_after: str
+    server_name: str | None = None
+    prev_hash: str | None = None
+    event_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +88,28 @@ class ToolPinRecord:
     candidate_schema_json: str | None
     pinned_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class SharedTaintRecord:
+    scope_key: str
+    taint_level: str
+    origin_server: str | None
+    origin_tool: str | None
+    origin_resource: str | None
+    reason: str
+    updated_at: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class ToolActivityRecord:
+    server_name: str
+    tool_name: str
+    decision: str
+    taint_after: str
+    reason: str
+    timestamp: str
 
 
 @dataclass(frozen=True)
@@ -82,6 +129,9 @@ class AuditDB:
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(database_path)
         self._connection.row_factory = sqlite3.Row
+        if database_path != ":memory:":
+            self._connection.execute("PRAGMA journal_mode = WAL")
+            self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.executescript(
             """
@@ -94,7 +144,10 @@ class AuditDB:
                 reason TEXT NOT NULL,
                 session_state TEXT NOT NULL,
                 session_state_before TEXT,
-                session_state_after TEXT
+                session_state_after TEXT,
+                server_name TEXT,
+                prev_hash TEXT,
+                event_hash TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp
                 ON audit_logs(timestamp DESC);
@@ -118,7 +171,8 @@ class AuditDB:
                 timeout_sec INTEGER NOT NULL,
                 decision TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                resolved_at TEXT
+                resolved_at TEXT,
+                server_name TEXT
             );
             CREATE TABLE IF NOT EXISTS tool_pins (
                 server_id TEXT NOT NULL,
@@ -132,20 +186,253 @@ class AuditDB:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY(server_id, tool_name)
             );
+            CREATE TABLE IF NOT EXISTS shared_taint (
+                scope_key TEXT PRIMARY KEY DEFAULT 'default',
+                taint_level TEXT NOT NULL
+                    CHECK(taint_level IN ('CLEAN', 'UNTRUSTED_INPUT', 'SECRET_TAINT')),
+                origin_server TEXT,
+                origin_tool TEXT,
+                origin_resource TEXT,
+                reason TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tool_activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_name TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                taint_after TEXT NOT NULL
+                    CHECK(taint_after IN ('CLEAN', 'UNTRUSTED_INPUT', 'SECRET_TAINT')),
+                reason TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_activity_timestamp
+                ON tool_activity(timestamp DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS audit_chain_state (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                last_event_id INTEGER NOT NULL,
+                last_event_hash TEXT NOT NULL
+            );
             """
         )
         audit_columns = {
             row["name"] for row in self._connection.execute("PRAGMA table_info(audit_logs)")
         }
-        if "session_state_before" not in audit_columns:
+        for column in (
+            "session_state_before",
+            "session_state_after",
+            "server_name",
+            "prev_hash",
+            "event_hash",
+        ):
+            if column not in audit_columns:
+                self._connection.execute(
+                    f"ALTER TABLE audit_logs ADD COLUMN {column} TEXT"
+                )
+        approval_columns = {
+            row["name"]
+            for row in self._connection.execute("PRAGMA table_info(approval_events)")
+        }
+        if "server_name" not in approval_columns:
             self._connection.execute(
-                "ALTER TABLE audit_logs ADD COLUMN session_state_before TEXT"
-            )
-        if "session_state_after" not in audit_columns:
-            self._connection.execute(
-                "ALTER TABLE audit_logs ADD COLUMN session_state_after TEXT"
+                "ALTER TABLE approval_events ADD COLUMN server_name TEXT"
             )
         self._connection.commit()
+
+    @staticmethod
+    def _utc_timestamp(value: datetime | None = None) -> datetime:
+        timestamp = value or datetime.now(timezone.utc)
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc)
+
+    @staticmethod
+    def _shared_taint_from_row(row: sqlite3.Row) -> SharedTaintRecord:
+        return SharedTaintRecord(**dict(row))
+
+    def get_active_shared_taint(
+        self,
+        now: datetime | None = None,
+        scope_key: str = "default",
+    ) -> SharedTaintRecord | None:
+        timestamp = self._utc_timestamp(now).isoformat()
+        row = self._connection.execute(
+            """
+            SELECT scope_key, taint_level, origin_server, origin_tool,
+                   origin_resource, reason, updated_at, expires_at
+            FROM shared_taint
+            WHERE scope_key = ? AND expires_at > ?
+            """,
+            (scope_key, timestamp),
+        ).fetchone()
+        return self._shared_taint_from_row(row) if row is not None else None
+
+    def upsert_shared_taint(
+        self,
+        taint_level: str,
+        origin_server: str,
+        origin_tool: str,
+        origin_resource: str | None,
+        reason: str,
+        ttl_seconds: int = 1800,
+        scope_key: str = "default",
+        now: datetime | None = None,
+    ) -> SharedTaintRecord:
+        levels = {"CLEAN": 0, "UNTRUSTED_INPUT": 1, "SECRET_TAINT": 2}
+        if taint_level not in levels:
+            raise ValueError(f"Unknown shared taint level: {taint_level}")
+        if ttl_seconds < 1:
+            raise ValueError("Shared taint TTL must be positive.")
+        current_time = self._utc_timestamp(now)
+        updated_at = current_time.isoformat()
+        expires_at = (current_time + timedelta(seconds=ttl_seconds)).isoformat()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            current = self.get_active_shared_taint(current_time, scope_key)
+            if current is not None and levels[taint_level] < levels[current.taint_level]:
+                self._connection.commit()
+                return current
+            self._connection.execute(
+                """
+                INSERT INTO shared_taint
+                    (scope_key, taint_level, origin_server, origin_tool,
+                     origin_resource, reason, updated_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    taint_level = excluded.taint_level,
+                    origin_server = excluded.origin_server,
+                    origin_tool = excluded.origin_tool,
+                    origin_resource = excluded.origin_resource,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    scope_key,
+                    taint_level,
+                    origin_server,
+                    origin_tool,
+                    origin_resource,
+                    reason,
+                    updated_at,
+                    expires_at,
+                ),
+            )
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+        record = self.get_active_shared_taint(current_time, scope_key)
+        if record is None:
+            raise RuntimeError("Shared taint was not available after upsert.")
+        return record
+
+    def clear_shared_taint(
+        self,
+        scope_key: str = "default",
+        now: datetime | None = None,
+    ) -> bool:
+        current_time = self._utc_timestamp(now)
+        updated_at = current_time.isoformat()
+        expires_at = (current_time + timedelta(seconds=1800)).isoformat()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            active = self.get_active_shared_taint(current_time, scope_key)
+            if active is not None and active.taint_level == "SECRET_TAINT":
+                self._connection.rollback()
+                return False
+            self._connection.execute(
+                """
+                INSERT INTO shared_taint
+                    (scope_key, taint_level, origin_server, origin_tool,
+                     origin_resource, reason, updated_at, expires_at)
+                VALUES (?, 'CLEAN', NULL, NULL, NULL, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    taint_level = 'CLEAN',
+                    origin_server = NULL,
+                    origin_tool = NULL,
+                    origin_resource = NULL,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    scope_key,
+                    "Shared taint cleared after approved declassification.",
+                    updated_at,
+                    expires_at,
+                ),
+            )
+            self._connection.commit()
+            return True
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    def record_tool_activity(
+        self,
+        server_name: str,
+        tool_name: str,
+        decision: str,
+        taint_after: str,
+        reason: str,
+        timestamp: datetime | None = None,
+    ) -> None:
+        if taint_after not in {"CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"}:
+            raise ValueError(f"Unknown activity taint level: {taint_after}")
+        self._connection.execute(
+            """
+            INSERT INTO tool_activity
+                (server_name, tool_name, decision, taint_after, reason, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                server_name,
+                tool_name,
+                decision,
+                taint_after,
+                reason,
+                self._utc_timestamp(timestamp).isoformat(),
+            ),
+        )
+        self._connection.commit()
+
+    def get_recent_activity(
+        self,
+        limit: int = 10,
+        *,
+        decision: str | None = None,
+        server_name: str | None = None,
+    ) -> list[ToolActivityRecord]:
+        if limit < 1:
+            raise ValueError("limit must be a positive integer.")
+        filters: list[str] = []
+        values: list[object] = []
+        if decision is not None:
+            filters.append("decision = ?")
+            values.append(decision)
+        if server_name is not None:
+            filters.append("server_name = ?")
+            values.append(server_name)
+        where = f"WHERE {' AND '.join(filters)}" if filters else ""
+        values.append(limit)
+        rows = self._connection.execute(
+            f"""
+            SELECT server_name, tool_name, decision, taint_after, reason, timestamp
+            FROM (
+                SELECT id, server_name, tool_name, decision, taint_after, reason,
+                       timestamp
+                FROM tool_activity
+                {where}
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+            )
+            ORDER BY timestamp ASC, id ASC
+            """,
+            values,
+        ).fetchall()
+        return [ToolActivityRecord(**dict(row)) for row in rows]
 
     def get_tool_pin(self, server_id: str, tool_name: str) -> ToolPinRecord | None:
         row = self._connection.execute(
@@ -222,30 +509,20 @@ class AuditDB:
         session_state: str,
         session_state_before: str | None = None,
         session_state_after: str | None = None,
+        server_name: str | None = None,
     ) -> AuditRecord:
-        timestamp = datetime.now(timezone.utc).isoformat()
         state_before = session_state_before or session_state
         state_after = session_state_after or session_state
-        cursor = self._connection.execute(
-            """
-            INSERT INTO audit_logs
-                (timestamp, session_id, tool_name, decision, reason, session_state,
-                 session_state_before, session_state_after)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                timestamp,
-                session_id,
-                tool_name,
-                decision,
-                reason,
-                state_after,
-                state_before,
-                state_after,
-            ),
+        row_id, timestamp, prev_hash, event_hash = self._insert_audit_log(
+            session_id,
+            tool_name,
+            decision,
+            reason,
+            state_after,
+            state_before,
+            state_after,
+            server_name=server_name,
         )
-        self._connection.commit()
-        row_id = int(cursor.lastrowid)
         return AuditRecord(
             row_id,
             timestamp,
@@ -256,6 +533,9 @@ class AuditDB:
             state_after,
             state_before,
             state_after,
+            server_name,
+            prev_hash,
+            event_hash,
         )
 
     def recent(self, limit: int = 20) -> list[AuditRecord]:
@@ -265,7 +545,8 @@ class AuditDB:
             """
             SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
                    COALESCE(session_state_before, session_state) AS session_state_before,
-                   COALESCE(session_state_after, session_state) AS session_state_after
+                   COALESCE(session_state_after, session_state) AS session_state_after,
+                   server_name, prev_hash, event_hash
             FROM audit_logs ORDER BY id DESC LIMIT ?
             """,
             (limit,),
@@ -297,7 +578,8 @@ class AuditDB:
             f"""
             SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
                    COALESCE(session_state_before, session_state) AS session_state_before,
-                   COALESCE(session_state_after, session_state) AS session_state_after
+                   COALESCE(session_state_after, session_state) AS session_state_after,
+                   server_name, prev_hash, event_hash
             FROM audit_logs
             WHERE decision IN ({placeholders})
             ORDER BY id DESC LIMIT ?
@@ -315,6 +597,7 @@ class AuditDB:
         taint_state: str,
         reason: str,
         timeout_sec: int,
+        server_name: str | None = None,
     ) -> None:
         timestamp = datetime.now(timezone.utc).isoformat()
         arguments_json = json.dumps(
@@ -324,8 +607,8 @@ class AuditDB:
             """
             INSERT INTO approval_events
                 (approval_id, session_id, tool_name, arguments_json, taint_state,
-                 reason, timeout_sec, decision, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'ASK_USER', ?)
+                 reason, timeout_sec, decision, created_at, server_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'ASK_USER', ?, ?)
             """,
             (
                 approval_id,
@@ -336,24 +619,19 @@ class AuditDB:
                 reason,
                 timeout_sec,
                 timestamp,
+                server_name,
             ),
         )
-        self._connection.execute(
-            """
-            INSERT INTO audit_logs
-                (timestamp, session_id, tool_name, decision, reason, session_state,
-                 session_state_before, session_state_after)
-            VALUES (?, ?, ?, 'ASK_USER', ?, ?, ?, ?)
-            """,
-            (
-                timestamp,
-                session_id,
-                tool_name,
-                f"Approval requested: {reason}",
-                taint_state,
-                taint_state,
-                taint_state,
-            ),
+        self._insert_audit_log(
+            session_id,
+            tool_name,
+            "ASK_USER",
+            f"Approval requested: {reason}",
+            taint_state,
+            taint_state,
+            taint_state,
+            server_name=server_name,
+            timestamp=timestamp,
         )
         self._connection.commit()
 
@@ -377,9 +655,81 @@ class AuditDB:
             raise ValueError(
                 "Approval decision must be ALLOW_ONCE, DECLASSIFY, APPROVE_REPIN, or DENY."
             )
+        if normalized_decision == "DECLASSIFY":
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._connection.execute(
+                    """
+                    SELECT session_id, tool_name, taint_state, server_name
+                    FROM approval_events
+                    WHERE approval_id = ? AND decision = 'ASK_USER'
+                    """,
+                    (approval_id,),
+                ).fetchone()
+                if row is None:
+                    self._connection.rollback()
+                    return False
+                state_before = str(row["taint_state"])
+                shared = self.get_active_shared_taint()
+                levels = {
+                    "CLEAN": 0,
+                    "UNTRUSTED_INPUT": 1,
+                    "SECRET_TAINT": 2,
+                }
+                if (
+                    shared is not None
+                    and levels[shared.taint_level] > levels[state_before]
+                ):
+                    state_before = shared.taint_level
+                if state_before == "SECRET_TAINT":
+                    self._insert_audit_log(
+                        str(row["session_id"]),
+                        str(row["tool_name"]),
+                        "DENIED",
+                        "DECLASSIFY rejected because the session is SECRET_TAINT.",
+                        state_before,
+                        state_before,
+                        state_before,
+                        server_name=row["server_name"],
+                    )
+                    self._connection.commit()
+                    raise PermissionError(
+                        "SECRET_TAINT sessions cannot be declassified."
+                    )
+                resolved_at = datetime.now(timezone.utc).isoformat()
+                cursor = self._connection.execute(
+                    """
+                    UPDATE approval_events SET decision = 'DECLASSIFIED', resolved_at = ?
+                    WHERE approval_id = ? AND decision = 'ASK_USER'
+                    """,
+                    (resolved_at, approval_id),
+                )
+                if cursor.rowcount != 1:
+                    self._connection.rollback()
+                    return False
+                self._insert_audit_log(
+                    str(row["session_id"]),
+                    str(row["tool_name"]),
+                    "DECLASSIFIED",
+                    reason,
+                    "CLEAN",
+                    state_before,
+                    "CLEAN",
+                    server_name=row["server_name"],
+                )
+                self._connection.commit()
+                return True
+            except PermissionError:
+                if self._connection.in_transaction:
+                    self._connection.rollback()
+                raise
+            except Exception:
+                self._connection.rollback()
+                raise
         row = self._connection.execute(
             """
-            SELECT session_id, tool_name, taint_state FROM approval_events
+            SELECT session_id, tool_name, taint_state, server_name
+            FROM approval_events
             WHERE approval_id = ? AND decision = 'ASK_USER'
             """,
             (approval_id,),
@@ -387,17 +737,6 @@ class AuditDB:
         if row is None:
             return False
         state_before = str(row["taint_state"])
-        if normalized_decision == "DECLASSIFY" and state_before == "SECRET_TAINT":
-            self.record_decision(
-                str(row["session_id"]),
-                str(row["tool_name"]),
-                "DENIED",
-                "DECLASSIFY rejected because the session is SECRET_TAINT.",
-                state_before,
-                state_before,
-                state_before,
-            )
-            raise PermissionError("SECRET_TAINT sessions cannot be declassified.")
         if normalized_decision == "APPROVE_REPIN":
             if server_id is None or candidate_hash is None:
                 raise ValueError("Re-pinning requires a server id and candidate hash.")
@@ -409,6 +748,7 @@ class AuditDB:
                     candidate_hash,
                     str(row["session_id"]),
                     state_before,
+                    row["server_name"],
                 )
                 if not repinned:
                     self._connection.rollback()
@@ -432,6 +772,7 @@ class AuditDB:
                     state_before,
                     state_before,
                     state_before,
+                    server_name=row["server_name"],
                 )
                 self._connection.commit()
                 return True
@@ -440,10 +781,9 @@ class AuditDB:
                 raise
         result = {
             "ALLOW_ONCE": "ALLOW_ONCE",
-            "DECLASSIFY": "DECLASSIFIED",
             "DENY": "DENIED",
         }[normalized_decision]
-        state_after = "CLEAN" if normalized_decision == "DECLASSIFY" else state_before
+        state_after = state_before
         resolved_at = datetime.now(timezone.utc).isoformat()
         cursor = self._connection.execute(
             """
@@ -455,24 +795,15 @@ class AuditDB:
         if cursor.rowcount != 1:
             self._connection.rollback()
             return False
-        timestamp = datetime.now(timezone.utc).isoformat()
-        self._connection.execute(
-            """
-            INSERT INTO audit_logs
-                (timestamp, session_id, tool_name, decision, reason, session_state,
-                 session_state_before, session_state_after)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                timestamp,
-                row["session_id"],
-                row["tool_name"],
-                result,
-                reason,
-                state_after,
-                state_before,
-                state_after,
-            ),
+        self._insert_audit_log(
+            str(row["session_id"]),
+            str(row["tool_name"]),
+            result,
+            reason,
+            state_after,
+            state_before,
+            state_after,
+            server_name=row["server_name"],
         )
         self._connection.commit()
         return True
@@ -506,6 +837,7 @@ class AuditDB:
         candidate_hash: str,
         session_id: str,
         session_state: str,
+        server_name: str | None = None,
     ) -> bool:
         pin = self._connection.execute(
             """
@@ -543,6 +875,7 @@ class AuditDB:
             session_state,
             session_state,
             session_state,
+            server_name=server_name,
         )
         return True
 
@@ -555,25 +888,194 @@ class AuditDB:
         session_state: str,
         session_state_before: str,
         session_state_after: str,
-    ) -> None:
-        self._connection.execute(
-            """
-            INSERT INTO audit_logs
-                (timestamp, session_id, tool_name, decision, reason, session_state,
-                 session_state_before, session_state_after)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                datetime.now(timezone.utc).isoformat(),
-                session_id,
-                tool_name,
-                decision,
-                reason,
-                session_state,
-                session_state_before,
-                session_state_after,
-            ),
+        server_name: str | None = None,
+        timestamp: str | None = None,
+    ) -> tuple[int, str, str, str]:
+        owns_transaction = not self._connection.in_transaction
+        if owns_transaction:
+            self._connection.execute("BEGIN IMMEDIATE")
+        event_timestamp = timestamp or datetime.now(timezone.utc).isoformat()
+        try:
+            previous = self._connection.execute(
+                """
+                SELECT event_hash FROM audit_logs
+                WHERE event_hash IS NOT NULL
+                ORDER BY id DESC LIMIT 1
+                """
+            ).fetchone()
+            prev_hash = str(previous["event_hash"]) if previous else "GENESIS"
+            cursor = self._connection.execute(
+                """
+                INSERT INTO audit_logs
+                    (timestamp, session_id, tool_name, decision, reason, session_state,
+                     session_state_before, session_state_after, server_name, prev_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_timestamp,
+                    session_id,
+                    tool_name,
+                    decision,
+                    reason,
+                    session_state,
+                    session_state_before,
+                    session_state_after,
+                    server_name,
+                    prev_hash,
+                ),
+            )
+            row_id = int(cursor.lastrowid)
+            event_hash = self._calculate_audit_hash(
+                {
+                    "id": row_id,
+                    "prev_hash": prev_hash,
+                    "timestamp": event_timestamp,
+                    "server_name": server_name,
+                    "session_id": session_id,
+                    "tool_name": tool_name,
+                    "decision": decision,
+                    "reason": reason,
+                    "session_state": session_state,
+                    "taint_before": session_state_before,
+                    "taint_after": session_state_after,
+                }
+            )
+            self._connection.execute(
+                "UPDATE audit_logs SET event_hash = ? WHERE id = ?",
+                (event_hash, row_id),
+            )
+            self._connection.execute(
+                """
+                INSERT INTO audit_chain_state
+                    (singleton, last_event_id, last_event_hash)
+                VALUES (1, ?, ?)
+                ON CONFLICT(singleton) DO UPDATE SET
+                    last_event_id = excluded.last_event_id,
+                    last_event_hash = excluded.last_event_hash
+                """,
+                (row_id, event_hash),
+            )
+            if owns_transaction:
+                self._connection.commit()
+            return row_id, event_timestamp, prev_hash, event_hash
+        except Exception:
+            if owns_transaction:
+                self._connection.rollback()
+            raise
+
+    @staticmethod
+    def _calculate_audit_hash(event: dict[str, object]) -> str:
+        canonical = json.dumps(
+            event,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
         )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def verify_audit_chain(self) -> dict[str, object]:
+        rows = self._connection.execute(
+            """
+            SELECT id, prev_hash, event_hash, timestamp, server_name, session_id,
+                   tool_name, decision, reason, session_state,
+                   COALESCE(session_state_before, session_state) AS taint_before,
+                   COALESCE(session_state_after, session_state) AS taint_after
+            FROM audit_logs ORDER BY id
+            """
+        ).fetchall()
+        legacy_rows = 0
+        verified_rows = 0
+        chain_started = False
+        expected_prev_hash = "GENESIS"
+        last_verified_id: int | None = None
+        for row in rows:
+            row_id = int(row["id"])
+            event_hash = row["event_hash"]
+            if event_hash is None:
+                if chain_started:
+                    return {
+                        "valid": False,
+                        "verified_rows": verified_rows,
+                        "legacy_rows": legacy_rows,
+                        "broken_at_id": row_id,
+                        "error": "A hash is missing after the hash chain began.",
+                    }
+                legacy_rows += 1
+                continue
+            chain_started = True
+            if row["prev_hash"] != expected_prev_hash:
+                return {
+                    "valid": False,
+                    "verified_rows": verified_rows,
+                    "legacy_rows": legacy_rows,
+                    "broken_at_id": row_id,
+                    "error": (
+                        f"Previous hash mismatch: expected {expected_prev_hash}, "
+                        f"found {row['prev_hash']}."
+                    ),
+                }
+            payload = {
+                "id": row_id,
+                "prev_hash": row["prev_hash"],
+                "timestamp": row["timestamp"],
+                "server_name": row["server_name"],
+                "session_id": row["session_id"],
+                "tool_name": row["tool_name"],
+                "decision": row["decision"],
+                "reason": row["reason"],
+                "session_state": row["session_state"],
+                "taint_before": row["taint_before"],
+                "taint_after": row["taint_after"],
+            }
+            calculated = self._calculate_audit_hash(payload)
+            if event_hash != calculated:
+                return {
+                    "valid": False,
+                    "verified_rows": verified_rows,
+                    "legacy_rows": legacy_rows,
+                    "broken_at_id": row_id,
+                    "error": "Event hash does not match the stored audit record.",
+                }
+            expected_prev_hash = str(event_hash)
+            last_verified_id = row_id
+            verified_rows += 1
+        head = self._connection.execute(
+            """
+            SELECT last_event_id, last_event_hash FROM audit_chain_state
+            WHERE singleton = 1
+            """
+        ).fetchone()
+        if verified_rows == 0 and head is not None:
+            return {
+                "valid": False,
+                "verified_rows": verified_rows,
+                "legacy_rows": legacy_rows,
+                "broken_at_id": int(head["last_event_id"]),
+                "error": "The stored chain head points to a missing hash-chained row.",
+            }
+        if verified_rows and (
+            head is None
+            or int(head["last_event_id"]) != last_verified_id
+            or str(head["last_event_hash"]) != expected_prev_hash
+        ):
+            broken_id = (
+                int(head["last_event_id"]) if head is not None else last_verified_id
+            )
+            return {
+                "valid": False,
+                "verified_rows": verified_rows,
+                "legacy_rows": legacy_rows,
+                "broken_at_id": broken_id,
+                "error": "The stored chain head does not match the final audit row.",
+            }
+        return {
+            "valid": True,
+            "verified_rows": verified_rows,
+            "legacy_rows": legacy_rows,
+            "broken_at_id": None,
+            "error": None,
+        }
 
     def record_provenance(
         self,

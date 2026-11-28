@@ -6,6 +6,45 @@ tool_pinning:
   enabled: true
   on_drift: ASK_USER
 
+cross_server_taint:
+  enabled: true
+  ttl_seconds: 1800
+
+shell_guard:
+  enabled: true
+  tool_names:
+    - "bash"
+    - "sh"
+    - "zsh"
+    - "powershell"
+    - "pwsh"
+    - "cmd"
+    - "exec"
+    - "run_command"
+    - "execute_command"
+    - "terminal"
+  command_keys:
+    - "command"
+    - "cmd"
+    - "script"
+    - "input"
+  high_risk_binaries:
+    - "curl"
+    - "wget"
+    - "nc"
+    - "ncat"
+    - "netcat"
+    - "scp"
+    - "sftp"
+    - "ssh"
+    - "base64"
+    - "xxd"
+    - "certutil"
+    - "invoke-webrequest"
+    - "iwr"
+    - "irm"
+  block_chaining_when_tainted: true
+
 sensitive_file_patterns:
   - "*.env*"
   - "*.pem"

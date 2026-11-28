@@ -9,6 +9,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from intentguard.config_installer import install_config, uninstall_config
 from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardApprovalClient, DashboardServer
@@ -31,11 +32,39 @@ def _audit_command(database_path: Path, limit: int) -> int:
     return 0
 
 
+def _audit_verify_command(database_path: Path) -> int:
+    try:
+        if not database_path.is_file():
+            raise FileNotFoundError(
+                f"Audit database does not exist: {database_path}"
+            )
+        with AuditDB(database_path) as database:
+            result = database.verify_audit_chain()
+        if result["valid"]:
+            print(
+                "Audit chain valid: "
+                f"{result['verified_rows']} hash-chained rows verified; "
+                f"{result['legacy_rows']} legacy rows."
+            )
+            return 0
+        print(
+            f"Audit chain invalid at row id {result['broken_at_id']}: "
+            f"{result['error']}",
+            file=sys.stderr,
+        )
+        return 1
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"IntentGuard audit verification failed: {error}", file=sys.stderr)
+        return 1
+
+
 async def _run_wrap(
     target: list[str],
     workspace: Path,
     database_path: Path,
     dashboard_port: int | None,
+    server_name: str | None = None,
+    policy_path: Path | None = None,
 ) -> int:
     dashboard = (
         DashboardServer(database_path, port=dashboard_port)
@@ -46,7 +75,7 @@ async def _run_wrap(
         await dashboard.start()
     try:
         with AuditDB(database_path) as database:
-            engine = PolicyEngine(workspace)
+            engine = PolicyEngine(workspace, policy_path=policy_path)
             provenance = ProvenanceTracker(workspace, database)
             approval_client = (
                 DashboardApprovalClient(
@@ -67,6 +96,7 @@ async def _run_wrap(
                     dashboard.hub.publish_event if dashboard is not None else None
                 ),
                 dashboard_approval=approval_client,
+                server_name=server_name,
             )
     finally:
         if dashboard is not None:
@@ -76,11 +106,6 @@ async def _run_wrap(
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "wrap":
-        try:
-            separator = arguments.index("--")
-        except ValueError:
-            print("Usage: intentguard wrap [--dashboard [PORT]] -- <target_command> [arguments...]", file=sys.stderr)
-            return 2
         wrap_parser = argparse.ArgumentParser(prog="intentguard wrap")
         wrap_parser.add_argument(
             "--dashboard",
@@ -91,16 +116,64 @@ def main(argv: list[str] | None = None) -> int:
             metavar="PORT",
             help="Run the local monitoring dashboard (default port 8765).",
         )
+        wrap_parser.add_argument(
+            "--server-name",
+            help="Readable name for this wrapped MCP server.",
+        )
+        wrap_parser.add_argument(
+            "--policy",
+            type=Path,
+            help="Policy YAML file to load instead of the default policy.",
+        )
+        wrap_parser.add_argument(
+            "--db",
+            type=Path,
+            help="SQLite audit database path.",
+        )
+        try:
+            separator = arguments.index("--")
+        except ValueError:
+            if any(argument in {"-h", "--help"} for argument in arguments[1:]):
+                wrap_parser.print_help()
+                return 0
+            print(
+                "Usage: intentguard wrap [--dashboard [PORT]] "
+                "[--server-name NAME] [--policy PATH] [--db PATH] "
+                "-- <target_command> [arguments...]",
+                file=sys.stderr,
+            )
+            return 2
+        if any(
+            argument in {"-h", "--help"}
+            for argument in arguments[1:separator]
+        ):
+            wrap_parser.print_help()
+            return 0
         wrap_options = wrap_parser.parse_args(arguments[1:separator])
         target = arguments[separator + 1 :]
         if not target:
             print("A target MCP server command is required after '--'.", file=sys.stderr)
             return 2
         workspace = Path.cwd()
-        database_path = workspace / ".intentguard" / "audit.sqlite3"
+        database_path = (
+            wrap_options.db
+            if wrap_options.db is not None
+            else workspace / ".intentguard" / "audit.sqlite3"
+        )
         try:
+            run_args = (
+                target,
+                workspace,
+                database_path,
+                wrap_options.dashboard,
+                wrap_options.server_name,
+            )
+            if wrap_options.policy is None:
+                coroutine = _run_wrap(*run_args)
+            else:
+                coroutine = _run_wrap(*run_args, policy_path=wrap_options.policy)
             return asyncio.run(
-                _run_wrap(target, workspace, database_path, wrap_options.dashboard)
+                coroutine
             )
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard wrap failed: {error}", file=sys.stderr)
@@ -116,6 +189,27 @@ def main(argv: list[str] | None = None) -> int:
         help="SQLite audit database path.",
     )
     audit_parser.add_argument("--limit", type=int, default=20)
+    audit_actions = audit_parser.add_subparsers(dest="audit_action")
+    verify_parser = audit_actions.add_parser(
+        "verify", help="Verify the cryptographic audit hash chain."
+    )
+    verify_parser.add_argument(
+        "--db",
+        type=Path,
+        default=Path(".intentguard") / "audit.sqlite3",
+        help="SQLite audit database path.",
+    )
+    install_parser = subparsers.add_parser(
+        "install", help="Wrap servers in an MCP client configuration."
+    )
+    install_parser.add_argument("--config", type=Path, required=True)
+    install_parser.add_argument("--policy", type=Path)
+    install_parser.add_argument("--db", type=Path)
+    install_parser.add_argument("--intentguard-bin", default="intentguard")
+    uninstall_parser = subparsers.add_parser(
+        "uninstall", help="Restore MCP server commands in a client configuration."
+    )
+    uninstall_parser.add_argument("--config", type=Path, required=True)
     dashboard_parser = subparsers.add_parser(
         "dashboard", help="Run the local security monitoring dashboard."
     )
@@ -128,9 +222,32 @@ def main(argv: list[str] | None = None) -> int:
     )
     parsed = parser.parse_args(arguments)
     if parsed.subcommand == "audit":
+        if parsed.audit_action == "verify":
+            return _audit_verify_command(parsed.db)
         if parsed.limit < 1:
             parser.error("--limit must be a positive integer.")
         return _audit_command(parsed.db, parsed.limit)
+    if parsed.subcommand == "install":
+        try:
+            changed = install_config(
+                parsed.config,
+                policy_path=parsed.policy,
+                database_path=parsed.db,
+                intentguard_bin=parsed.intentguard_bin,
+            )
+        except (OSError, ValueError) as error:
+            print(f"IntentGuard install failed: {error}", file=sys.stderr)
+            return 1
+        print(f"IntentGuard installed for {changed} MCP server(s).")
+        return 0
+    if parsed.subcommand == "uninstall":
+        try:
+            changed = uninstall_config(parsed.config)
+        except (OSError, ValueError) as error:
+            print(f"IntentGuard uninstall failed: {error}", file=sys.stderr)
+            return 1
+        print(f"IntentGuard removed from {changed} MCP server(s).")
+        return 0
     try:
         asyncio.run(DashboardServer(parsed.db, port=parsed.port).serve())
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:

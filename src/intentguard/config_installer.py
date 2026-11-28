@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 _SERVER_COLLECTIONS = ("mcpServers", "servers")
@@ -17,13 +18,41 @@ def install_config(
     policy_path: str | Path | None = None,
     database_path: str | Path | None = None,
     intentguard_bin: str = "intentguard",
+    proxy_port: int = 8766,
+    proxy_commands: list[str] | None = None,
 ) -> int:
-    """Wrap configured stdio MCP servers and return the number changed."""
+    """Wrap stdio servers and route remote HTTP servers through local proxies."""
     path = Path(config_path)
     if not intentguard_bin:
         raise ValueError("The IntentGuard executable command cannot be empty.")
+    if not 0 < proxy_port < 65536:
+        raise ValueError("The proxy starting port must be between 1 and 65535.")
     content = path.read_text(encoding="utf-8")
     config = _load_object(content, path)
+    backup_path = Path(f"{path}.bak")
+    backup_config = (
+        _load_object(backup_path.read_text(encoding="utf-8"), backup_path)
+        if backup_path.exists()
+        else None
+    )
+    backup_servers = (
+        {
+            collection_name: servers
+            for collection_name, servers in _server_collections(backup_config)
+        }
+        if backup_config is not None
+        else {}
+    )
+    used_ports = {
+        port
+        for _, servers in _server_collections(config)
+        for entry in servers.values()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("url"), str)
+        and (local_proxy := _local_proxy_url(entry["url"])) is not None
+        for port, _ in [local_proxy]
+    }
+    next_port = proxy_port
     changed = 0
     for collection_name, servers in _server_collections(config):
         for server_name, entry in servers.items():
@@ -32,26 +61,68 @@ def install_config(
                     f"Server '{server_name}' in '{collection_name}' must be an object."
                 )
             command = entry.get("command")
-            if command is None:
-                continue
-            if not isinstance(command, str) or not command:
-                raise ValueError(f"Server '{server_name}' has an invalid command.")
-            old_args = _string_arguments(entry.get("args", []), server_name)
-            if _is_wrapped(command, old_args):
+            if command is not None:
+                if not isinstance(command, str) or not command:
+                    raise ValueError(f"Server '{server_name}' has an invalid command.")
+                old_args = _string_arguments(entry.get("args", []), server_name)
+                if _is_wrapped(command, old_args):
+                    continue
+
+                wrapper_args = ["wrap", "--server-name", server_name]
+                if policy_path is not None:
+                    wrapper_args.extend(["--policy", str(policy_path)])
+                if database_path is not None:
+                    wrapper_args.extend(["--db", str(database_path)])
+                wrapper_args.extend(["--", command, *old_args])
+                entry["command"] = intentguard_bin
+                entry["args"] = wrapper_args
+                changed += 1
                 continue
 
-            wrapper_args = ["wrap", "--server-name", server_name]
-            if policy_path is not None:
-                wrapper_args.extend(["--policy", str(policy_path)])
-            if database_path is not None:
-                wrapper_args.extend(["--db", str(database_path)])
-            wrapper_args.extend(["--", command, *old_args])
-            entry["command"] = intentguard_bin
-            entry["args"] = wrapper_args
+            remote_url = entry.get("url")
+            if not isinstance(remote_url, str):
+                continue
+            backup_entry = backup_servers.get(collection_name, {}).get(server_name)
+            existing_proxy = _local_proxy_url(remote_url)
+            if existing_proxy is not None:
+                if (
+                    proxy_commands is not None
+                    and isinstance(backup_entry, dict)
+                    and isinstance(backup_entry.get("url"), str)
+                ):
+                    original_endpoint = _remote_endpoint(backup_entry["url"])
+                    if original_endpoint is not None:
+                        port, _ = existing_proxy
+                        proxy_commands.append(
+                            _proxy_command(
+                                backup_entry["url"],
+                                port,
+                                policy_path,
+                                database_path,
+                                original_endpoint[1],
+                            )
+                        )
+                continue
+
+            endpoint = _remote_endpoint(remote_url)
+            if endpoint is None:
+                continue
+            while next_port in used_ports and next_port < 65536:
+                next_port += 1
+            if next_port >= 65536:
+                raise ValueError("No available loopback ports remain for MCP proxies.")
+            port = next_port
+            next_port += 1
+            used_ports.add(port)
+            local_path, hostname = endpoint
+            entry["url"] = f"http://127.0.0.1:{port}{local_path}"
+            if proxy_commands is not None:
+                proxy_commands.append(
+                    _proxy_command(remote_url, port, policy_path, database_path, hostname)
+                )
             changed += 1
 
     if changed:
-        backup_path = Path(f"{path}.bak")
         if not backup_path.exists():
             shutil.copy2(path, backup_path)
         _write_config(path, config)
@@ -83,6 +154,17 @@ def uninstall_config(config_path: str | Path) -> int:
         for server_name, entry in servers.items():
             if not isinstance(entry, dict):
                 continue
+            backup_entry = original_servers.get(server_name)
+            current_url = entry.get("url")
+            if (
+                isinstance(current_url, str)
+                and _local_proxy_url(current_url) is not None
+                and isinstance(backup_entry, dict)
+                and isinstance(backup_entry.get("url"), str)
+                and _remote_endpoint(backup_entry["url"]) is not None
+            ):
+                entry["url"] = backup_entry["url"]
+                changed += 1
             command = entry.get("command")
             if not isinstance(command, str):
                 continue
@@ -91,7 +173,6 @@ def uninstall_config(config_path: str | Path) -> int:
             if original is None:
                 continue
             old_command, old_args = original
-            backup_entry = original_servers.get(server_name)
             if isinstance(backup_entry, dict) and isinstance(
                 backup_entry.get("command"), str
             ):
@@ -180,6 +261,65 @@ def _unwrap(command: str, args: list[str]) -> tuple[str, list[str]] | None:
     if not target:
         return None
     return target[0], target[1:]
+
+
+def _remote_endpoint(url: str) -> tuple[str, str] | None:
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as error:
+        raise ValueError("A remote MCP URL is invalid.") from error
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise ValueError("Remote MCP URL must be HTTP(S) without credentials or fragments.")
+    path = parsed.path.rstrip("/")
+    local_path = "/sse" if path.endswith("/sse") else "/mcp"
+    return local_path, hostname
+
+
+def _local_proxy_url(url: str) -> tuple[int, str] | None:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "http"
+        or parsed.hostname != "127.0.0.1"
+        or port is None
+        or parsed.path not in {"/mcp", "/sse"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return port, parsed.path
+
+
+def _proxy_command(
+    target_url: str,
+    port: int,
+    policy_path: str | Path | None,
+    database_path: str | Path | None,
+    allowed_host: str | None = None,
+) -> str:
+    quoted_target = '"' + target_url.replace('"', '\\"') + '"'
+    command = (
+        f"intentguard proxy --target {quoted_target} "
+        f"--listen 127.0.0.1:{port}"
+    )
+    if allowed_host is not None:
+        command += f" --allowed-upstream {allowed_host}"
+    if policy_path is not None:
+        command += f' --policy "{policy_path}"'
+    if database_path is not None:
+        command += f' --db "{database_path}"'
+    return command
 
 
 def _write_config(path: Path, config: dict[str, Any]) -> None:

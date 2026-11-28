@@ -4,8 +4,13 @@ from pathlib import Path
 
 import pytest
 
+from intentguard import __version__
 from intentguard.cli import main
 from intentguard.storage.audit_db import AuditDB
+
+
+def test_package_version_is_040() -> None:
+    assert __version__ == "0.4.0"
 
 
 @pytest.mark.parametrize("help_flag", ["-h", "--help"])
@@ -14,6 +19,18 @@ def test_wrap_help_does_not_require_separator(help_flag: str, capsys) -> None:
 
     output = capsys.readouterr()
     assert "usage: intentguard wrap" in output.out
+    assert output.err == ""
+
+
+def test_proxy_help_exposes_http_transport_options(capsys) -> None:
+    with pytest.raises(SystemExit) as result:
+        main(["proxy", "--help"])
+
+    assert result.value.code == 0
+    output = capsys.readouterr()
+    assert "--target" in output.out
+    assert "--allowed-upstream" in output.out
+    assert "127.0.0.1:8766" in output.out
     assert output.err == ""
 
 
@@ -64,3 +81,31 @@ def test_install_and_uninstall_cli_commands(tmp_path: Path, capsys) -> None:
     assert "removed from 1" in capsys.readouterr().out
     restored = json.loads(config_path.read_text(encoding="utf-8"))
     assert restored["mcpServers"]["files"] == {"command": "node", "args": ["fs.js"]}
+
+
+@pytest.mark.parametrize("collection", ["mcpServers", "servers"])
+def test_install_and_uninstall_cli_remote_urls(
+    tmp_path: Path, capsys, collection: str
+) -> None:
+    config_path = tmp_path / "remote-client.json"
+    original = {
+        collection: {
+            "remote": {
+                "type": "http",
+                "url": "https://mcp.example.test/mcp?tenant=private",
+            }
+        }
+    }
+    config_path.write_text(json.dumps(original), encoding="utf-8")
+
+    assert main(["install", "--config", str(config_path)]) == 0
+    install_output = capsys.readouterr().out
+    installed = json.loads(config_path.read_text(encoding="utf-8"))
+    assert installed[collection]["remote"]["url"] == "http://127.0.0.1:8766/mcp"
+    assert "--target \"https://mcp.example.test/mcp?tenant=private\"" in install_output
+    assert "--listen 127.0.0.1:8766" in install_output
+
+    assert main(["install", "--config", str(config_path)]) == 0
+    assert "127.0.0.1:8766" in capsys.readouterr().out
+    assert main(["uninstall", "--config", str(config_path)]) == 0
+    assert json.loads(config_path.read_text(encoding="utf-8")) == original

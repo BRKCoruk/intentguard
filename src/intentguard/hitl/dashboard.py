@@ -24,7 +24,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from intentguard.storage.audit_db import AuditDB
+from intentguard.storage.audit_db import AuditDB, redact_sensitive_data
 
 _DASHBOARD_HTML = """<!doctype html>
 <html lang="tr">
@@ -48,6 +48,7 @@ h2{font-size:14px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted
 .session{padding:12px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;
 gap:12px}.session:first-child{border-top:0}.id{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .badge{font-size:11px;font-weight:700;border-radius:999px;padding:4px 8px;white-space:nowrap}
+.transport{color:#c7d7f5;background:#26344f;letter-spacing:.04em}
 .CLEAN,.ALLOW,.ALLOW_ONCE,.DECLASSIFIED{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
 .SECRET_TAINT,.DENY,.DENIED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px minmax(100px,max-content) 1fr;
 gap:12px;padding:11px 0;border-top:1px solid var(--line);align-items:start}.event:first-child{border-top:0}
@@ -108,13 +109,16 @@ approvals=document.querySelector('#approvals'),auditTable=document.querySelector
 csrf=document.querySelector('meta[name="intentguard-token"]').content;
 const timers=new Map();
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n}
+function transportBadge(value){const transport=String(value||'stdio').toLowerCase();
+ return el('span',`badge transport transport-${transport}`,transport.toUpperCase())}
 function showSessions(items){sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty','No active sessions'));return}
  for(const s of items){const row=el('div','session'),name=el('span','id',s.session_id),state=el('span','badge '+s.state,s.state);
  row.append(name,state);sessions.append(row)}}
 function showEvents(items){events.replaceChildren();if(!items.length){events.append(el('div','empty','No policy events yet'));return}
  for(const e of items){const row=el('div','event'),when=el('span','id',new Date(e.timestamp).toLocaleTimeString()),
  decision=el('span','badge '+e.decision,e.decision),details=el('div','reason');
- details.append(el('strong','',e.tool_name||'resource'),el('div','',e.reason));
+ details.append(el('strong','',e.server_name||'mcp-server'),transportBadge(e.transport),
+  el('div','',e.tool_name||'resource'),el('div','',e.reason));
  if(e.command_metadata)details.append(el('div','',`Command: ${e.command_metadata.binary||'unknown'}; ${e.command_metadata.plain_reason||''}`));
  row.append(when,decision,details);events.append(row)}}
 function showAudit(items){auditTable.replaceChildren();if(!items.length){auditTable.append(el('div','empty','Filtrelerle eşleşen kayıt yok'));return}
@@ -122,7 +126,11 @@ function showAudit(items){auditTable.replaceChildren();if(!items.length){auditTa
  for(const label of ['Zaman','Karar','Sunucu','Araç','Taint','Açıklama'])header.append(el('th','',label));
  head.append(header);const body=el('tbody');
  for(const item of [...items].reverse()){const row=el('tr');
-  for(const value of [new Date(item.timestamp).toLocaleString(),item.decision,item.server_name,item.tool_name,item.taint_after,item.reason])
+  for(const value of [new Date(item.timestamp).toLocaleString(),item.decision])
+   row.append(el('td','',String(value||'')));
+  const server=el('td');server.append(document.createTextNode(String(item.server_name||'mcp-server')+' '),
+   transportBadge(item.transport));row.append(server);
+  for(const value of [item.tool_name,item.taint_after,item.reason])
    row.append(el('td','',String(value||'')));
   body.append(row)}
  table.append(head,body);auditTable.append(table)}
@@ -139,7 +147,7 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
  const brief=a.decision_brief||{},risk=brief.risk_level||'LOW';
  const head=el('div','approval-head'),identity=el('strong','',`${a.server_name||'mcp-server'} · ${a.tool_name}`),
  timer=el('span','countdown',''),badge=el('span',`risk risk-${risk}`,risk);
- head.append(identity,badge,timer);card.append(head);
+ head.append(identity,transportBadge(a.transport),badge,timer);card.append(head);
  card.append(el('div','approval-meta',`Oturum: ${a.session_id} · Taint: ${a.taint_state}`));
  const summary=el('div','decision-grid');
  for(const [title,value] of [['Ne Yapmak İstiyor?',brief.what_it_wants],
@@ -186,8 +194,9 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
  const timeline=el('section','schema-change');timeline.append(el('strong','','Oturum Zaman Çizelgesi (Son 5 Adım)'));
  const steps=a.recent_activity||[];
  if(!steps.length)timeline.append(el('div','muted','Önceki araç çağrısı bulunmuyor.'));
- else{const list=el('div','timeline');for(const item of steps)
-  list.append(el('div','timeline-item',`${item.server_name} · ${item.tool_name} · ${item.decision} · ${item.taint_after}`));
+ else{const list=el('div','timeline');for(const item of steps){const step=el('div','timeline-item');
+  step.append(document.createTextNode(`${item.server_name} `),transportBadge(item.transport),
+   document.createTextNode(` · ${item.tool_name} · ${item.decision} · ${item.taint_after}`));list.append(step)}
   timeline.append(list)}
  card.append(timeline);
  const raw=el('details','schema-change'),summaryRaw=el('summary','','Teknik Detaylar & Ham JSON');
@@ -454,6 +463,7 @@ class ApprovalSubmission(BaseModel):
     timeout_sec: int = Field(ge=1, le=3600)
     server_id: str | None = None
     server_name: str | None = Field(default=None, max_length=256)
+    transport: Literal["stdio", "http", "sse"] = "stdio"
     candidate_hash: str | None = None
     old_schema: dict[str, object] | None = None
     new_schema: dict[str, object] | None = None
@@ -478,6 +488,7 @@ class DashboardEvent(BaseModel):
     type: Literal["session", "session_closed", "state", "decision"]
     session_id: str = Field(min_length=1, max_length=256)
     server_name: str | None = Field(default=None, max_length=256)
+    transport: Literal["stdio", "http", "sse"] = "stdio"
     state: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
     tool_name: str | None = Field(default=None, max_length=256)
     decision: Literal[
@@ -517,6 +528,7 @@ class PendingApproval:
     audit_recorded: bool = False
     server_id: str | None = None
     server_name: str | None = None
+    transport: str = "stdio"
     candidate_hash: str | None = None
     old_schema: dict[str, object] | None = None
     new_schema: dict[str, object] | None = None
@@ -534,14 +546,15 @@ class PendingApproval:
             "approval_id": self.approval_id,
             "session_id": self.session_id,
             "tool_name": self.tool_name,
-            "arguments": self.arguments,
+            "arguments": redact_sensitive_data(self.arguments),
             "taint_state": self.taint_state,
             "available_decisions": decisions,
-            "reason": self.reason,
+            "reason": redact_sensitive_data(self.reason),
             "timeout_sec": self.timeout_sec,
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
-            "server_name": self.server_name or "mcp-server",
+            "server_name": redact_sensitive_data(self.server_name or "mcp-server"),
+            "transport": self.transport,
         }
         if self.server_id is not None:
             data["server_id"] = self.server_id
@@ -552,9 +565,9 @@ class PendingApproval:
         if self.new_schema is not None:
             data["new_schema"] = self.new_schema
         if self.taint_provenance is not None:
-            data["taint_provenance"] = self.taint_provenance
+            data["taint_provenance"] = redact_sensitive_data(self.taint_provenance)
         if self.command_metadata is not None:
-            data["command_metadata"] = self.command_metadata
+            data["command_metadata"] = redact_sensitive_data(self.command_metadata)
         return data
 
 
@@ -584,7 +597,10 @@ class DashboardApprovalClient:
         return cls(port, token, timeout_sec)
 
     async def publish_event(self, event: dict[str, object]) -> None:
-        payload = dict(event)
+        payload = {
+            str(key): redact_sensitive_data(value)
+            for key, value in event.items()
+        }
         key = self._decision_key(payload)
         if key is not None and self._approval_decisions.get(key, 0) > 0:
             payload["record_audit"] = False
@@ -783,6 +799,8 @@ class DashboardHub:
                 "session_state": record.session_state,
                 "session_state_before": record.session_state_before,
                 "session_state_after": record.session_state_after,
+                "server_name": record.server_name,
+                "transport": record.transport,
             }
             for record in records
         ]
@@ -823,6 +841,7 @@ class DashboardHub:
                     "taint_after": record.taint_after,
                     "reason": record.reason,
                     "timestamp": record.timestamp,
+                    "transport": record.transport,
                 }
                 for record in database.get_recent_activity(5)
             ]
@@ -877,6 +896,7 @@ class DashboardHub:
                 future=future,
                 server_id=submission.server_id,
                 server_name=submission.server_name,
+                transport=submission.transport,
                 candidate_hash=submission.candidate_hash,
                 old_schema=submission.old_schema,
                 new_schema=submission.new_schema,
@@ -893,6 +913,7 @@ class DashboardHub:
                     submission.reason,
                     submission.timeout_sec,
                     submission.server_name,
+                    submission.transport,
                 )
             self._approvals[submission.approval_id] = approval
             self._used_approval_ids.add(submission.approval_id)
@@ -977,6 +998,7 @@ class DashboardHub:
                 "approval_id": approval_id,
                 "session_id": approval.session_id,
                 "tool_name": approval.tool_name,
+                "transport": approval.transport,
                 "decision": decision,
                 "reason": resolution_reason,
                 "state": resolved_state,
@@ -1065,6 +1087,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                     "taint_after": record.taint_after,
                     "reason": record.reason,
                     "timestamp": record.timestamp,
+                    "transport": record.transport,
                 }
                 for record in records
             ]
@@ -1099,6 +1122,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                         event.state_before or event.state,
                         event.state_after or event.state,
                         event.server_name,
+                        event.transport,
                     )
                     database.record_tool_activity(
                         event.server_name or "mcp-server",
@@ -1106,6 +1130,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                         event.decision,
                         event.state_after or event.state,
                         event.reason,
+                        transport=event.transport,
                     )
         await hub.publish_event(payload)
         return {"status": "accepted"}

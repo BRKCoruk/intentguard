@@ -191,6 +191,8 @@ class PolicyEngine:
             if canary_found:
                 reason = "Shell command arguments contain a sensitive canary."
                 metadata["plain_reason"] = reason
+                metadata["canary_detected"] = True
+                self.state.mark_secret(request.scope, reason)
                 return Decision.DENY, reason
 
             high_risk = bool(shell_analysis.high_risk_binaries)
@@ -225,7 +227,10 @@ class PolicyEngine:
             and request.outbound is not None
             and self.canaries.contains(request.outbound)
         ):
-            return Decision.DENY, "Outbound data contains a sensitive canary."
+            reason = "Outbound data contains a sensitive canary."
+            self.last_decision_metadata = {"canary_detected": True}
+            self.state.mark_secret(request.scope, reason)
+            return Decision.DENY, reason
 
         if request.path is not None:
             path_result = canonicalize_path(request.path, self.workspace)

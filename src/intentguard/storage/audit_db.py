@@ -4,11 +4,66 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+_SENSITIVE_KEY_PARTS = (
+    "authorization",
+    "cookie",
+    "password",
+    "secret",
+    "token",
+    "api_key",
+)
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_BEARER_VALUE = re.compile(r"(?i)\bBearer\s+\S+")
+
+
+def redact_sensitive_data(value: object) -> object:
+    """Remove URL query data and common credential values before persistence or display."""
+    if isinstance(value, dict):
+        redacted: dict[str, object] = {}
+        for key, item in value.items():
+            normalized_key = str(key).lower().replace("-", "_")
+            if any(part in normalized_key for part in _SENSITIVE_KEY_PARTS):
+                redacted[str(key)] = "[REDACTED]"
+            else:
+                redacted[str(key)] = redact_sensitive_data(item)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [redact_sensitive_data(item) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def sanitize_url(match: re.Match[str]) -> str:
+        raw_url = match.group(0)
+        suffix = ""
+        while raw_url and raw_url[-1] in ".,;:!?)]}":
+            suffix = raw_url[-1] + suffix
+            raw_url = raw_url[:-1]
+        try:
+            parsed = urlsplit(raw_url)
+            hostname = parsed.hostname or ""
+            port = parsed.port
+        except ValueError:
+            return "[REDACTED_URL]" + suffix
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        netloc = f"{hostname}:{port}" if port is not None else hostname
+        safe_url = urlunsplit(
+            (parsed.scheme, netloc, parsed.path, "", "")
+        )
+        return safe_url + suffix
+
+    return _BEARER_VALUE.sub(
+        "Bearer [REDACTED]", _URL_IN_TEXT.sub(sanitize_url, value)
+    )
 
 
 def server_id_for_command(command: Sequence[str] | None = None) -> str:
@@ -75,6 +130,7 @@ class AuditRecord:
     server_name: str | None = None
     prev_hash: str | None = None
     event_hash: str | None = None
+    transport: str = "stdio"
 
 
 @dataclass(frozen=True)
@@ -110,6 +166,7 @@ class ToolActivityRecord:
     taint_after: str
     reason: str
     timestamp: str
+    transport: str = "stdio"
 
 
 @dataclass(frozen=True)
@@ -146,6 +203,7 @@ class AuditDB:
                 session_state_before TEXT,
                 session_state_after TEXT,
                 server_name TEXT,
+                transport TEXT NOT NULL DEFAULT 'stdio',
                 prev_hash TEXT,
                 event_hash TEXT
             );
@@ -172,7 +230,8 @@ class AuditDB:
                 decision TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 resolved_at TEXT,
-                server_name TEXT
+                server_name TEXT,
+                transport TEXT NOT NULL DEFAULT 'stdio'
             );
             CREATE TABLE IF NOT EXISTS tool_pins (
                 server_id TEXT NOT NULL,
@@ -205,7 +264,8 @@ class AuditDB:
                 taint_after TEXT NOT NULL
                     CHECK(taint_after IN ('CLEAN', 'UNTRUSTED_INPUT', 'SECRET_TAINT')),
                 reason TEXT NOT NULL,
-                timestamp TEXT NOT NULL
+                timestamp TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'stdio'
             );
             CREATE INDEX IF NOT EXISTS idx_tool_activity_timestamp
                 ON tool_activity(timestamp DESC, id DESC);
@@ -223,12 +283,18 @@ class AuditDB:
             "session_state_before",
             "session_state_after",
             "server_name",
+            "transport",
             "prev_hash",
             "event_hash",
         ):
             if column not in audit_columns:
+                definition = (
+                    "TEXT NOT NULL DEFAULT 'stdio'"
+                    if column == "transport"
+                    else "TEXT"
+                )
                 self._connection.execute(
-                    f"ALTER TABLE audit_logs ADD COLUMN {column} TEXT"
+                    f"ALTER TABLE audit_logs ADD COLUMN {column} {definition}"
                 )
         approval_columns = {
             row["name"]
@@ -237,6 +303,19 @@ class AuditDB:
         if "server_name" not in approval_columns:
             self._connection.execute(
                 "ALTER TABLE approval_events ADD COLUMN server_name TEXT"
+            )
+        if "transport" not in approval_columns:
+            self._connection.execute(
+                "ALTER TABLE approval_events ADD COLUMN "
+                "transport TEXT NOT NULL DEFAULT 'stdio'"
+            )
+        activity_columns = {
+            row["name"] for row in self._connection.execute("PRAGMA table_info(tool_activity)")
+        }
+        if "transport" not in activity_columns:
+            self._connection.execute(
+                "ALTER TABLE tool_activity ADD COLUMN "
+                "transport TEXT NOT NULL DEFAULT 'stdio'"
             )
         self._connection.commit()
 
@@ -284,6 +363,14 @@ class AuditDB:
             raise ValueError(f"Unknown shared taint level: {taint_level}")
         if ttl_seconds < 1:
             raise ValueError("Shared taint TTL must be positive.")
+        safe_resource = (
+            str(redact_sensitive_data(origin_resource))
+            if origin_resource is not None
+            else None
+        )
+        safe_origin_server = str(redact_sensitive_data(origin_server))
+        safe_origin_tool = str(redact_sensitive_data(origin_tool))
+        safe_reason = str(redact_sensitive_data(reason))
         current_time = self._utc_timestamp(now)
         updated_at = current_time.isoformat()
         expires_at = (current_time + timedelta(seconds=ttl_seconds)).isoformat()
@@ -311,10 +398,10 @@ class AuditDB:
                 (
                     scope_key,
                     taint_level,
-                    origin_server,
-                    origin_tool,
-                    origin_resource,
-                    reason,
+                    safe_origin_server,
+                    safe_origin_tool,
+                    safe_resource,
+                    safe_reason,
                     updated_at,
                     expires_at,
                 ),
@@ -378,22 +465,26 @@ class AuditDB:
         taint_after: str,
         reason: str,
         timestamp: datetime | None = None,
+        transport: str = "stdio",
     ) -> None:
         if taint_after not in {"CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"}:
             raise ValueError(f"Unknown activity taint level: {taint_after}")
+        if transport not in {"stdio", "http", "sse"}:
+            raise ValueError(f"Unknown MCP transport: {transport}")
         self._connection.execute(
             """
             INSERT INTO tool_activity
-                (server_name, tool_name, decision, taint_after, reason, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (server_name, tool_name, decision, taint_after, reason, timestamp, transport)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                server_name,
+                str(redact_sensitive_data(server_name)),
                 tool_name,
                 decision,
                 taint_after,
-                reason,
+                str(redact_sensitive_data(reason)),
                 self._utc_timestamp(timestamp).isoformat(),
+                transport,
             ),
         )
         self._connection.commit()
@@ -419,10 +510,11 @@ class AuditDB:
         values.append(limit)
         rows = self._connection.execute(
             f"""
-            SELECT server_name, tool_name, decision, taint_after, reason, timestamp
+            SELECT server_name, tool_name, decision, taint_after, reason, timestamp,
+                   transport
             FROM (
                 SELECT id, server_name, tool_name, decision, taint_after, reason,
-                       timestamp
+                       timestamp, transport
                 FROM tool_activity
                 {where}
                 ORDER BY timestamp DESC, id DESC
@@ -510,32 +602,43 @@ class AuditDB:
         session_state_before: str | None = None,
         session_state_after: str | None = None,
         server_name: str | None = None,
+        transport: str = "stdio",
     ) -> AuditRecord:
+        if transport not in {"stdio", "http", "sse"}:
+            raise ValueError(f"Unknown MCP transport: {transport}")
+        safe_reason = str(redact_sensitive_data(reason))
+        safe_server_name = (
+            str(redact_sensitive_data(server_name))
+            if server_name is not None
+            else None
+        )
         state_before = session_state_before or session_state
         state_after = session_state_after or session_state
         row_id, timestamp, prev_hash, event_hash = self._insert_audit_log(
             session_id,
             tool_name,
             decision,
-            reason,
+            safe_reason,
             state_after,
             state_before,
             state_after,
-            server_name=server_name,
+            server_name=safe_server_name,
+            transport=transport,
         )
         return AuditRecord(
-            row_id,
-            timestamp,
-            session_id,
-            tool_name,
-            decision,
-            reason,
-            state_after,
-            state_before,
-            state_after,
-            server_name,
-            prev_hash,
-            event_hash,
+            id=row_id,
+            timestamp=timestamp,
+            session_id=session_id,
+            tool_name=tool_name,
+            decision=decision,
+            reason=safe_reason,
+            session_state=state_after,
+            session_state_before=state_before,
+            session_state_after=state_after,
+            server_name=safe_server_name,
+            prev_hash=prev_hash,
+            event_hash=event_hash,
+            transport=transport,
         )
 
     def recent(self, limit: int = 20) -> list[AuditRecord]:
@@ -546,7 +649,7 @@ class AuditDB:
             SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
                    COALESCE(session_state_before, session_state) AS session_state_before,
                    COALESCE(session_state_after, session_state) AS session_state_after,
-                   server_name, prev_hash, event_hash
+                   server_name, prev_hash, event_hash, transport
             FROM audit_logs ORDER BY id DESC LIMIT ?
             """,
             (limit,),
@@ -579,7 +682,7 @@ class AuditDB:
             SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
                    COALESCE(session_state_before, session_state) AS session_state_before,
                    COALESCE(session_state_after, session_state) AS session_state_after,
-                   server_name, prev_hash, event_hash
+                   server_name, prev_hash, event_hash, transport
             FROM audit_logs
             WHERE decision IN ({placeholders})
             ORDER BY id DESC LIMIT ?
@@ -598,17 +701,28 @@ class AuditDB:
         reason: str,
         timeout_sec: int,
         server_name: str | None = None,
+        transport: str = "stdio",
     ) -> None:
+        if transport not in {"stdio", "http", "sse"}:
+            raise ValueError(f"Unknown MCP transport: {transport}")
+        safe_server_name = (
+            str(redact_sensitive_data(server_name))
+            if server_name is not None
+            else None
+        )
         timestamp = datetime.now(timezone.utc).isoformat()
         arguments_json = json.dumps(
-            arguments, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            redact_sensitive_data(arguments),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
         )
         self._connection.execute(
             """
             INSERT INTO approval_events
                 (approval_id, session_id, tool_name, arguments_json, taint_state,
-                 reason, timeout_sec, decision, created_at, server_name)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'ASK_USER', ?, ?)
+                 reason, timeout_sec, decision, created_at, server_name, transport)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'ASK_USER', ?, ?, ?)
             """,
             (
                 approval_id,
@@ -616,10 +730,11 @@ class AuditDB:
                 tool_name,
                 arguments_json,
                 taint_state,
-                reason,
+                str(redact_sensitive_data(reason)),
                 timeout_sec,
                 timestamp,
-                server_name,
+                safe_server_name,
+                transport,
             ),
         )
         self._insert_audit_log(
@@ -631,6 +746,7 @@ class AuditDB:
             taint_state,
             taint_state,
             server_name=server_name,
+            transport=transport,
             timestamp=timestamp,
         )
         self._connection.commit()
@@ -660,7 +776,7 @@ class AuditDB:
             try:
                 row = self._connection.execute(
                     """
-                    SELECT session_id, tool_name, taint_state, server_name
+                    SELECT session_id, tool_name, taint_state, server_name, transport
                     FROM approval_events
                     WHERE approval_id = ? AND decision = 'ASK_USER'
                     """,
@@ -691,6 +807,7 @@ class AuditDB:
                         state_before,
                         state_before,
                         server_name=row["server_name"],
+                        transport=row["transport"],
                     )
                     self._connection.commit()
                     raise PermissionError(
@@ -716,6 +833,7 @@ class AuditDB:
                     state_before,
                     "CLEAN",
                     server_name=row["server_name"],
+                    transport=row["transport"],
                 )
                 self._connection.commit()
                 return True
@@ -728,7 +846,7 @@ class AuditDB:
                 raise
         row = self._connection.execute(
             """
-            SELECT session_id, tool_name, taint_state, server_name
+            SELECT session_id, tool_name, taint_state, server_name, transport
             FROM approval_events
             WHERE approval_id = ? AND decision = 'ASK_USER'
             """,
@@ -749,6 +867,7 @@ class AuditDB:
                     str(row["session_id"]),
                     state_before,
                     row["server_name"],
+                    row["transport"],
                 )
                 if not repinned:
                     self._connection.rollback()
@@ -773,6 +892,7 @@ class AuditDB:
                     state_before,
                     state_before,
                     server_name=row["server_name"],
+                    transport=row["transport"],
                 )
                 self._connection.commit()
                 return True
@@ -804,6 +924,7 @@ class AuditDB:
             state_before,
             state_after,
             server_name=row["server_name"],
+            transport=row["transport"],
         )
         self._connection.commit()
         return True
@@ -815,11 +936,19 @@ class AuditDB:
         candidate_hash: str,
         session_id: str,
         session_state: str,
+        server_name: str | None = None,
+        transport: str = "stdio",
     ) -> bool:
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             repinned = self._apply_tool_repin(
-                server_id, tool_name, candidate_hash, session_id, session_state
+                server_id,
+                tool_name,
+                candidate_hash,
+                session_id,
+                session_state,
+                server_name,
+                transport,
             )
             if not repinned:
                 self._connection.rollback()
@@ -838,6 +967,7 @@ class AuditDB:
         session_id: str,
         session_state: str,
         server_name: str | None = None,
+        transport: str = "stdio",
     ) -> bool:
         pin = self._connection.execute(
             """
@@ -876,6 +1006,7 @@ class AuditDB:
             session_state,
             session_state,
             server_name=server_name,
+            transport=transport,
         )
         return True
 
@@ -890,11 +1021,18 @@ class AuditDB:
         session_state_after: str,
         server_name: str | None = None,
         timestamp: str | None = None,
+        transport: str = "stdio",
     ) -> tuple[int, str, str, str]:
         owns_transaction = not self._connection.in_transaction
         if owns_transaction:
             self._connection.execute("BEGIN IMMEDIATE")
         event_timestamp = timestamp or datetime.now(timezone.utc).isoformat()
+        reason = str(redact_sensitive_data(reason))
+        server_name = (
+            str(redact_sensitive_data(server_name))
+            if server_name is not None
+            else None
+        )
         try:
             previous = self._connection.execute(
                 """
@@ -908,8 +1046,9 @@ class AuditDB:
                 """
                 INSERT INTO audit_logs
                     (timestamp, session_id, tool_name, decision, reason, session_state,
-                     session_state_before, session_state_after, server_name, prev_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     session_state_before, session_state_after, server_name, transport,
+                     prev_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_timestamp,
@@ -921,25 +1060,27 @@ class AuditDB:
                     session_state_before,
                     session_state_after,
                     server_name,
+                    transport,
                     prev_hash,
                 ),
             )
             row_id = int(cursor.lastrowid)
-            event_hash = self._calculate_audit_hash(
-                {
-                    "id": row_id,
-                    "prev_hash": prev_hash,
-                    "timestamp": event_timestamp,
-                    "server_name": server_name,
-                    "session_id": session_id,
-                    "tool_name": tool_name,
-                    "decision": decision,
-                    "reason": reason,
-                    "session_state": session_state,
-                    "taint_before": session_state_before,
-                    "taint_after": session_state_after,
-                }
-            )
+            event_payload = {
+                "id": row_id,
+                "prev_hash": prev_hash,
+                "timestamp": event_timestamp,
+                "server_name": server_name,
+                "session_id": session_id,
+                "tool_name": tool_name,
+                "decision": decision,
+                "reason": reason,
+                "session_state": session_state,
+                "taint_before": session_state_before,
+                "taint_after": session_state_after,
+            }
+            if transport != "stdio":
+                event_payload["transport"] = transport
+            event_hash = self._calculate_audit_hash(event_payload)
             self._connection.execute(
                 "UPDATE audit_logs SET event_hash = ? WHERE id = ?",
                 (event_hash, row_id),
@@ -980,7 +1121,8 @@ class AuditDB:
             SELECT id, prev_hash, event_hash, timestamp, server_name, session_id,
                    tool_name, decision, reason, session_state,
                    COALESCE(session_state_before, session_state) AS taint_before,
-                   COALESCE(session_state_after, session_state) AS taint_after
+                   COALESCE(session_state_after, session_state) AS taint_after,
+                   transport
             FROM audit_logs ORDER BY id
             """
         ).fetchall()
@@ -1028,6 +1170,8 @@ class AuditDB:
                 "taint_before": row["taint_before"],
                 "taint_after": row["taint_after"],
             }
+            if row["transport"] != "stdio":
+                payload["transport"] = row["transport"]
             calculated = self._calculate_audit_hash(payload)
             if event_hash != calculated:
                 return {

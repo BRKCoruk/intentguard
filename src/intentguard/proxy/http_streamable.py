@@ -1,0 +1,777 @@
+"""Streamable HTTP transport for the shared MCP interception core."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import uuid
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+import httpx
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from intentguard.engine.policy_engine import PolicyEngine
+from intentguard.engine.provenance import ProvenanceTracker
+from intentguard.engine.state import TaintStateMachine
+from intentguard.proxy.interceptor import DashboardApprovalRequester, Interceptor
+from intentguard.proxy.jsonrpc import (
+    encode_message,
+    is_jsonrpc_message,
+    reject_json_constant,
+)
+from intentguard.storage.audit_db import AuditDB, server_id_for_command
+
+
+_HOP_BY_HOP_HEADERS = {
+    "connection",
+    "content-length",
+    "host",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
+_RESPONSE_HEADERS = {
+    "cache-control",
+    "content-type",
+    "mcp-protocol-version",
+    "mcp-session-id",
+    "x-accel-buffering",
+}
+
+
+def _validate_target(target_url: str, allowed_upstream: Iterable[str] | None) -> str:
+    try:
+        parsed = urlsplit(target_url)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as error:
+        raise ValueError("The upstream target URL is invalid.") from error
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise ValueError("The upstream target must be an HTTP(S) URL without credentials.")
+    if allowed_upstream:
+        normalized_host = hostname.rstrip(".").lower()
+        allowed = [entry.strip().lower().rstrip(".") for entry in allowed_upstream]
+        if not any(
+            fnmatch.fnmatchcase(normalized_host, pattern)
+            for pattern in allowed
+            if pattern
+        ):
+            raise ValueError("The upstream host is not in --allowed-upstream.")
+    return target_url
+
+
+def _upstream_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    excluded = set(_HOP_BY_HOP_HEADERS)
+    connection = headers.get("connection", "")
+    excluded.update(value.strip().lower() for value in connection.split(","))
+    return {
+        key: value
+        for key, value in headers.items()
+        if key.lower() not in excluded
+    }
+
+
+def _upstream_response_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {
+        key: value
+        for key, value in headers.items()
+        if key.lower() in _RESPONSE_HEADERS
+    }
+
+
+def _legacy_sse_target(target_url: str) -> str:
+    parsed = urlsplit(target_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/sse"):
+        return target_url
+    if path.endswith("/mcp"):
+        path = path[:-4] + "/sse"
+    elif not path:
+        path = "/sse"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, hostname, port
+
+
+def _rewrite_legacy_endpoint(
+    endpoint: str,
+    sse_url: str,
+    target_url: str,
+) -> tuple[str, str, str]:
+    resolved = urljoin(sse_url, endpoint.strip())
+    parsed = urlsplit(resolved)
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise ValueError("Upstream endpoint URL is invalid.")
+    try:
+        parsed.port
+    except ValueError as error:
+        raise ValueError("Upstream endpoint URL is invalid.") from error
+    if _origin(resolved) != _origin(target_url):
+        raise ValueError("Upstream endpoint origin does not match the configured target.")
+
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    session_values = [value for key, value in query_items if key == "sessionId"]
+    if len(session_values) > 1:
+        raise ValueError("Upstream endpoint has an ambiguous session identifier.")
+    if session_values and session_values[0]:
+        session_id = session_values[0]
+        proxy_query = parsed.query
+    else:
+        session_id = str(uuid.uuid4())
+        query_items = [(key, value) for key, value in query_items if key != "sessionId"]
+        query_items.append(("sessionId", session_id))
+        proxy_query = urlencode(query_items)
+    proxy_endpoint = "/messages"
+    if proxy_query:
+        proxy_endpoint += f"?{proxy_query}"
+    return resolved, session_id, proxy_endpoint
+
+
+async def _iter_sse_events(
+    response: httpx.Response,
+) -> AsyncIterator[tuple[str | None, str | None, list[str]]]:
+    event_name: str | None = None
+    data_lines: list[str] = []
+    metadata: list[str] = []
+    async for line in response.aiter_lines():
+        if not line:
+            yield event_name, "\n".join(data_lines) if data_lines else None, metadata
+            event_name = None
+            data_lines = []
+            metadata = []
+        elif line.startswith("event:"):
+            value = line[6:]
+            event_name = value[1:] if value.startswith(" ") else value
+        elif line == "data":
+            data_lines.append("")
+        elif line.startswith("data:"):
+            value = line[5:]
+            data_lines.append(value[1:] if value.startswith(" ") else value)
+        else:
+            metadata.append(line)
+    if event_name is not None or data_lines or metadata:
+        yield event_name, "\n".join(data_lines) if data_lines else None, metadata
+
+
+def _format_sse_event(
+    event_name: str | None,
+    data: str | None,
+    metadata: list[str],
+) -> bytes:
+    lines = list(metadata)
+    if event_name is not None:
+        lines.append(f"event: {event_name}")
+    if data is not None:
+        lines.extend(f"data: {line}" for line in data.split("\n"))
+    return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
+def _jsonrpc_error(request_id: object, code: int, message: str) -> dict[str, object]:
+    return Interceptor._error_response(request_id, code, message)
+
+
+class _DenyWithoutDashboard:
+    async def confirm(
+        self, reason: str, scope: str, state: TaintStateMachine
+    ) -> bool:
+        return False
+
+
+def create_http_proxy_app(
+    engine: PolicyEngine,
+    workspace: str | Path,
+    audit_db: AuditDB,
+    provenance: ProvenanceTracker,
+    target_url: str,
+    server_name: str | None = None,
+    dashboard_approval: DashboardApprovalRequester | None = None,
+    allowed_upstream: Iterable[str] | None = None,
+    upstream_client: httpx.AsyncClient | None = None,
+) -> Starlette:
+    """Create a Streamable HTTP app; an injected client is useful for ASGI tests."""
+    target_url = _validate_target(target_url, allowed_upstream)
+    parsed_target = urlsplit(target_url)
+    derived_name = f"{parsed_target.hostname}{parsed_target.path or '/'}"
+    stable_server_name = server_name or derived_name
+    server_id = server_id_for_command([target_url])
+    sessions: dict[str, Interceptor] = {}
+    legacy_message_endpoints: dict[str, str] = {}
+    legacy_interceptors: dict[str, Interceptor] = {}
+    legacy_sse_url = _legacy_sse_target(target_url)
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        owns_client = upstream_client is None
+        app.state.upstream_client = upstream_client or httpx.AsyncClient(
+            verify=True,
+            follow_redirects=False,
+            timeout=httpx.Timeout(60.0),
+        )
+        try:
+            yield
+        finally:
+            if owns_client:
+                await app.state.upstream_client.aclose()
+
+    def interceptor_for(
+        session_id: str | None, transport: str = "http"
+    ) -> Interceptor:
+        active_sessions = legacy_interceptors if transport == "sse" else sessions
+        if session_id and session_id in active_sessions:
+            return active_sessions[session_id]
+        scope = (
+            session_id
+            if transport != "sse" and session_id
+            else str(uuid.uuid4())
+        )
+        interceptor = Interceptor(
+            engine,
+            workspace,
+            audit_db,
+            provenance,
+            scope,
+            prompt=_DenyWithoutDashboard(),
+            dashboard_approval=dashboard_approval,
+            server_id=server_id,
+            server_name=stable_server_name,
+            transport=transport,
+        )
+        if session_id and transport != "sse":
+            sessions[session_id] = interceptor
+        return interceptor
+
+    async def post_mcp(request: Request) -> Response:
+        request_id: object = None
+        try:
+            message = json.loads(
+                await request.body(),
+                parse_constant=reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return JSONResponse(
+                _jsonrpc_error(None, -32700, "Parse error: expected a JSON-RPC message.")
+            )
+
+        if not is_jsonrpc_message(message):
+            if isinstance(message, dict):
+                candidate_id = message.get("id")
+                if isinstance(candidate_id, (str, int)) and not isinstance(candidate_id, bool):
+                    request_id = candidate_id
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32600, "Invalid JSON-RPC 2.0 request.")
+            )
+
+        assert isinstance(message, dict)
+        request_id = message.get("id")
+        session_id = request.headers.get("mcp-session-id")
+        interceptor = interceptor_for(session_id)
+        forward, local_response = await interceptor.handle_client_message(message)
+        if local_response is not None:
+            return JSONResponse(local_response)
+        if forward is None:
+            return Response(status_code=202)
+
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        try:
+            upstream_request = client.build_request(
+                "POST",
+                target_url,
+                headers=_upstream_request_headers(request.headers),
+                content=await request.body(),
+            )
+            upstream_response = await client.send(upstream_request, stream=True)
+        except httpx.RequestError:
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
+                status_code=502,
+            )
+
+        response_headers = _upstream_response_headers(upstream_response.headers)
+        upstream_session_id = upstream_response.headers.get("mcp-session-id")
+        if upstream_session_id:
+            sessions[upstream_session_id] = interceptor
+        content_type = (
+            upstream_response.headers.get("content-type", "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+
+        if content_type == "text/event-stream":
+            return StreamingResponse(
+                _stream_sse(upstream_response, interceptor, request_id),
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+                media_type="text/event-stream",
+            )
+
+        try:
+            body = await upstream_response.aread()
+        except httpx.RequestError:
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32002,
+                    "The upstream response was interrupted.",
+                ),
+                status_code=502,
+            )
+        finally:
+            await upstream_response.aclose()
+        if not body:
+            return Response(
+                content=body,
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+            )
+        if content_type != "application/json":
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned an unsupported response."),
+                status_code=502,
+            )
+        try:
+            response_message = json.loads(body, parse_constant=reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
+                status_code=502,
+            )
+        if not is_jsonrpc_message(response_message):
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
+                status_code=502,
+            )
+        assert isinstance(response_message, dict)
+        inspected = await interceptor.handle_server_message(response_message)
+        return Response(
+            content=encode_message(inspected).rstrip(b"\n"),
+            status_code=upstream_response.status_code,
+            headers=response_headers,
+            media_type="application/json",
+        )
+
+    async def delete_mcp(request: Request) -> Response:
+        session_id = request.headers.get("mcp-session-id")
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        try:
+            upstream_response = await client.request(
+                "DELETE",
+                target_url,
+                headers=_upstream_request_headers(request.headers),
+                content=await request.body(),
+            )
+        except httpx.RequestError:
+            return Response(status_code=502)
+        try:
+            body = await upstream_response.aread()
+            response_headers = _upstream_response_headers(upstream_response.headers)
+            if session_id:
+                sessions.pop(session_id, None)
+            return Response(
+                content=body,
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+            )
+        finally:
+            await upstream_response.aclose()
+
+    def record_legacy_endpoint_denial(interceptor: Interceptor) -> None:
+        state = interceptor.engine.state.get_state(interceptor.scope).name
+        audit_db.record_decision(
+            interceptor.scope,
+            "legacy-sse-endpoint",
+            "DENY",
+            "Legacy SSE endpoint origin validation failed.",
+            state,
+            server_name=interceptor.server_name,
+            transport=interceptor.transport,
+        )
+
+    async def get_legacy_sse(request: Request) -> Response:
+        client_session_id = request.query_params.get("sessionId")
+        interceptor = interceptor_for(client_session_id, "sse")
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        request_headers = _upstream_request_headers(request.headers)
+        request_headers.setdefault("accept", "text/event-stream")
+        try:
+            upstream_response = await client.send(
+                client.build_request("GET", legacy_sse_url, headers=request_headers),
+                stream=True,
+            )
+        except httpx.RequestError:
+            return Response(status_code=502)
+
+        content_type = (
+            upstream_response.headers.get("content-type", "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        if content_type != "text/event-stream":
+            await upstream_response.aclose()
+            return Response(status_code=502)
+
+        events = _iter_sse_events(upstream_response)
+        preceding_events: list[tuple[str | None, str | None, list[str]]] = []
+        first_endpoint: tuple[str, str, list[str]] | None = None
+        try:
+            async for event_name, data, metadata in events:
+                if event_name != "endpoint":
+                    preceding_events.append((event_name, data, metadata))
+                    continue
+                if data is None:
+                    raise ValueError("Upstream endpoint event has no URL.")
+                resolved, session_id, proxy_endpoint = _rewrite_legacy_endpoint(
+                    data,
+                    legacy_sse_url,
+                    target_url,
+                )
+                if client_session_id and client_session_id != session_id:
+                    raise ValueError("Upstream endpoint session does not match the client session.")
+                legacy_message_endpoints[session_id] = resolved
+                legacy_interceptors[session_id] = interceptor
+                first_endpoint = (session_id, proxy_endpoint, metadata)
+                break
+        except ValueError:
+            record_legacy_endpoint_denial(interceptor)
+            await upstream_response.aclose()
+            return JSONResponse(
+                {"error": "The upstream SSE endpoint was rejected."},
+                status_code=403,
+            )
+        except httpx.RequestError:
+            await upstream_response.aclose()
+            return Response(status_code=502)
+        if first_endpoint is None:
+            await upstream_response.aclose()
+            return Response(status_code=502)
+
+        async def event_stream() -> AsyncIterator[bytes]:
+            async def encode_event(
+                event_name: str | None,
+                data: str | None,
+                metadata: list[str],
+            ) -> tuple[bytes, bool]:
+                if event_name == "endpoint":
+                    try:
+                        if data is None:
+                            raise ValueError("Upstream endpoint event has no URL.")
+                        resolved, session_id, proxy_endpoint = _rewrite_legacy_endpoint(
+                            data,
+                            legacy_sse_url,
+                            target_url,
+                        )
+                    except ValueError:
+                        record_legacy_endpoint_denial(interceptor)
+                        error_message = _jsonrpc_error(
+                            None,
+                            -32003,
+                            "The upstream SSE endpoint was rejected.",
+                        )
+                        return (
+                            _format_sse_event(
+                                "message",
+                                encode_message(error_message).decode("utf-8").rstrip("\n"),
+                                [],
+                            ),
+                            True,
+                        )
+                    legacy_message_endpoints[session_id] = resolved
+                    legacy_interceptors[session_id] = interceptor
+                    data = proxy_endpoint
+                elif event_name == "message":
+                    try:
+                        message = json.loads(
+                            data or "",
+                            parse_constant=reject_json_constant,
+                        )
+                    except (json.JSONDecodeError, ValueError):
+                        message = _jsonrpc_error(
+                            None,
+                            -32603,
+                            "The upstream returned an invalid SSE message.",
+                        )
+                    if not is_jsonrpc_message(message) or not isinstance(message, dict):
+                        response_id = (
+                            message.get("id")
+                            if isinstance(message, dict)
+                            else None
+                        )
+                        message = _jsonrpc_error(
+                            response_id,
+                            -32603,
+                            "The upstream returned an invalid SSE message.",
+                        )
+                    inspected = await interceptor.handle_server_message(message)
+                    data = encode_message(inspected).decode("utf-8").rstrip("\n")
+                return _format_sse_event(event_name, data, metadata), False
+
+            try:
+                for event_name, data, metadata in preceding_events:
+                    frame, stop = await encode_event(event_name, data, metadata)
+                    yield frame
+                    if stop:
+                        return
+                _, first_proxy_endpoint, first_metadata = first_endpoint
+                yield _format_sse_event(
+                    "endpoint",
+                    first_proxy_endpoint,
+                    first_metadata,
+                )
+                async for event_name, data, metadata in events:
+                    frame, stop = await encode_event(event_name, data, metadata)
+                    yield frame
+                    if stop:
+                        return
+            except httpx.RequestError:
+                error_message = _jsonrpc_error(
+                    None,
+                    -32002,
+                    "The upstream event stream was interrupted.",
+                )
+                yield _format_sse_event(
+                    "message",
+                    encode_message(error_message).decode("utf-8").rstrip("\n"),
+                    [],
+                )
+            finally:
+                await upstream_response.aclose()
+
+        return StreamingResponse(
+            event_stream(),
+            status_code=upstream_response.status_code,
+            headers=_upstream_response_headers(upstream_response.headers),
+            media_type="text/event-stream",
+        )
+
+    async def post_legacy_message(request: Request) -> Response:
+        request_id: object = None
+        try:
+            message = json.loads(
+                await request.body(),
+                parse_constant=reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return JSONResponse(
+                _jsonrpc_error(None, -32700, "Parse error: expected a JSON-RPC message.")
+            )
+        if not is_jsonrpc_message(message):
+            if isinstance(message, dict):
+                candidate_id = message.get("id")
+                if isinstance(candidate_id, (str, int)) and not isinstance(candidate_id, bool):
+                    request_id = candidate_id
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32600, "Invalid JSON-RPC 2.0 request.")
+            )
+        assert isinstance(message, dict)
+        request_id = message.get("id")
+        session_id = request.query_params.get("sessionId")
+        endpoint = legacy_message_endpoints.get(session_id or "")
+        interceptor = legacy_interceptors.get(session_id or "")
+        if endpoint is None or interceptor is None:
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32004, "Unknown legacy SSE session."),
+                status_code=404,
+            )
+
+        forward, local_response = await interceptor.handle_client_message(message)
+        if local_response is not None:
+            return JSONResponse(local_response)
+        if forward is None:
+            return Response(status_code=202)
+
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        try:
+            upstream_response = await client.send(
+                client.build_request(
+                    "POST",
+                    endpoint,
+                    headers=_upstream_request_headers(request.headers),
+                    content=await request.body(),
+                ),
+                stream=True,
+            )
+        except httpx.RequestError:
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
+                status_code=502,
+            )
+
+        response_headers = _upstream_response_headers(upstream_response.headers)
+        content_type = (
+            upstream_response.headers.get("content-type", "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        if content_type == "text/event-stream":
+            return StreamingResponse(
+                _stream_sse(upstream_response, interceptor, request_id),
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+                media_type="text/event-stream",
+            )
+
+        try:
+            body = await upstream_response.aread()
+        except httpx.RequestError:
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32002, "The upstream response was interrupted."),
+                status_code=502,
+            )
+        finally:
+            await upstream_response.aclose()
+        if not body:
+            return Response(
+                content=body,
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+            )
+        if content_type != "application/json":
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned an unsupported response."),
+                status_code=502,
+            )
+        try:
+            response_message = json.loads(body, parse_constant=reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
+                status_code=502,
+            )
+        if not is_jsonrpc_message(response_message):
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
+                status_code=502,
+            )
+        assert isinstance(response_message, dict)
+        inspected = await interceptor.handle_server_message(response_message)
+        return Response(
+            content=encode_message(inspected).rstrip(b"\n"),
+            status_code=upstream_response.status_code,
+            headers=response_headers,
+            media_type="application/json",
+        )
+
+    app = Starlette(
+        routes=[
+            Route("/sse", get_legacy_sse, methods=["GET"]),
+            Route("/messages", post_legacy_message, methods=["POST"]),
+            Route("/mcp", post_mcp, methods=["POST"]),
+            Route("/mcp", delete_mcp, methods=["DELETE"]),
+        ],
+        lifespan=lifespan,
+    )
+    return app
+
+
+async def _stream_sse(
+    response: httpx.Response,
+    interceptor: Interceptor,
+    fallback_id: object,
+) -> AsyncIterator[bytes]:
+    metadata_lines: list[str] = []
+    data_lines: list[str] = []
+
+    async def emit_event() -> bytes | None:
+        nonlocal metadata_lines, data_lines
+        if not data_lines:
+            frame = "\n".join(metadata_lines) + "\n\n" if metadata_lines else None
+            metadata_lines = []
+            return frame.encode("utf-8") if frame else None
+        data = "\n".join(data_lines)
+        metadata = [line for line in metadata_lines if not line.startswith("data:")]
+        metadata_lines = []
+        data_lines = []
+        try:
+            message = json.loads(data, parse_constant=reject_json_constant)
+        except (json.JSONDecodeError, ValueError):
+            message = _jsonrpc_error(fallback_id, -32603, "The upstream returned an invalid SSE event.")
+        if not is_jsonrpc_message(message) or not isinstance(message, dict):
+            message = _jsonrpc_error(fallback_id, -32603, "The upstream returned an invalid SSE message.")
+        inspected = await interceptor.handle_server_message(message)
+        encoded = encode_message(inspected).decode("utf-8").rstrip("\n")
+        frame = "\n".join([*metadata, f"data: {encoded}", ""]) + "\n"
+        return frame.encode("utf-8")
+
+    try:
+        async for line in response.aiter_lines():
+            if line == "":
+                frame = await emit_event()
+                if frame is not None:
+                    yield frame
+                continue
+            if line.startswith("data:"):
+                value = line[5:]
+                data_lines.append(value[1:] if value.startswith(" ") else value)
+            else:
+                metadata_lines.append(line)
+        frame = await emit_event()
+        if frame is not None:
+            yield frame
+    except httpx.RequestError:
+        message = _jsonrpc_error(
+            fallback_id,
+            -32002,
+            "The upstream event stream was interrupted.",
+        )
+        encoded = encode_message(message).decode("utf-8").rstrip("\n")
+        yield f"data: {encoded}\n\n".encode("utf-8")
+    finally:
+        await response.aclose()
+
+
+def parse_listen_address(value: str) -> tuple[str, int]:
+    parsed = urlsplit(f"//{value}")
+    try:
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("--listen must be an address in HOST:PORT form.") from error
+    if not host or port is None or not 0 < port < 65536 or parsed.path:
+        raise ValueError("--listen must be an address in HOST:PORT form.")
+    return host, port
+
+
+async def serve_http_proxy(app: Starlette, host: str, port: int) -> None:
+    import uvicorn
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        log_config=None,
+        access_log=False,
+    )
+    await uvicorn.Server(config).serve()

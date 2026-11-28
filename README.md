@@ -6,9 +6,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 IntentGuard, AI ajanları ile Model Context Protocol (MCP) sunucuları arasında
-çalışan yerel bir güvenlik vekilidir. MCP `stdio`/JSON-RPC trafiğini denetler,
-oturum kapsamlı çift yönlü taint takibi uygular ve araç çağrılarını yapılandırılmış
-politikaya göre `ALLOW`, `ASK_USER` veya `DENY` olarak değerlendirir.
+çalışan yerel bir güvenlik vekilidir. `stdio`, Streamable HTTP (`/mcp`) ve
+Legacy HTTP+SSE (`/sse` + `/messages`) trafiğini aynı politika çekirdeğinde
+denetler; oturum kapsamlı taint takibi uygular ve araç çağrılarını
+`ALLOW`, `ASK_USER` veya `DENY` olarak değerlendirir.
+
+**v0.4.0** bu ortak denetim çekirdeğini yerel stdio ve uzak HTTP/SSE
+sunucularına taşır; uzak uç noktalar `intentguard install` ile loopback
+proxy'lerine yönlendirilebilir.
 
 ## Tehdit Modeli: Neden IntentGuard?
 
@@ -66,10 +71,10 @@ politikaları kendi araçlarınızın şemasına göre gözden geçirin.
   temizlemez. `tool_pinning.on_drift`, varsayılan `ASK_USER` yanında katı
   `DENY` modunu da destekler.
 
-### Cross-Server Taint & Provenance (v0.3.0)
+### Cross-Server Taint & Provenance
 
-Aynı SQLite denetim veritabanını kullanan ayrı `intentguard wrap` süreçleri
-taint durumunu varsayılan olarak paylaşır (`cross_server_taint.enabled: true`,
+Aynı SQLite denetim veritabanını kullanan `intentguard wrap` ve `intentguard proxy`
+süreçleri taint durumunu varsayılan olarak paylaşır (`cross_server_taint.enabled: true`,
 `ttl_seconds: 1800`). Bir MCP sunucusunun ürettiği `UNTRUSTED_INPUT` veya
 `SECRET_TAINT`, diğer sunucuların politika denetimlerinden önce uygulanır;
 `SECRET_TAINT` hiçbir HITL kararıyla temizlenemez. `UNTRUSTED_INPUT` için
@@ -87,7 +92,7 @@ verilmezse hedef komut veya betikten türetilir:
 intentguard wrap --server-name filesystem --dashboard 8765 -- <mcp-server-komutu> [argümanlar...]
 ```
 
-### Shell & CLI Guard (v0.3.0)
+### Shell & CLI Guard
 
 Shell benzeri MCP araçlarının (`bash`, `powershell`, `exec`, `run_command` vb.)
 komutları token'lara ayrılarak incelenir. Komut içindeki kanonik yollar da
@@ -98,19 +103,24 @@ reddedilir. Taint'li komut zincirleri/yönlendirmeleri de denetlenir. HITL
 isteklerinde ikili adı, çıkarılan yollar, zincirleme bilgisi ve anlaşılır neden
 gösterilir.
 
-### IT-Friendly Web HITL Decision Support (v0.3.0)
+### IT-Friendly Web HITL Decision Support
 
-Risk rozetleri, üç parçalı insan dili özeti, kritik parametreler ve son beş
-etkinliğin oturum zaman çizelgesi onay kararını destekler. Filtrelenebilir
-Denetim Geçmişi sekmesi karar ve sunucu adına göre arama sunar; yüksek riskli
+Risk ve transport rozetleri, üç parçalı insan dili özeti, kritik parametreler
+ve son beş etkinliğin oturum zaman çizelgesi onay kararını destekler.
+Filtrelenebilir Denetim Geçmişi sekmesi karar ve sunucu adına göre arama sunar;
+sunucu adının yanında `STDIO`, `HTTP` veya `SSE` rozetini gösterir. Yüksek riskli
 izinlerde yanlış tıklamayı önlemek için iki adımlı onay ister.
 
-### Yapılandırma otomasyonu ve audit doğrulaması (v0.3.0)
+### Yapılandırma otomasyonu ve audit doğrulaması
 
 `intentguard install` ve `intentguard uninstall`, Claude Desktop/Cursor
 (`mcpServers`) ve VS Code (`servers`) JSON yapılandırmalarını yedekleyip
-sarmalar veya geri yükler. `intentguard audit verify`, SQLite denetim
-kayıtlarının SHA-256 hash zincirini doğrular.
+sarmalar veya geri yükler. Yerel `command` tanımları `intentguard wrap` ile
+korunur; uzak `/mcp` ve `/sse` URL'leri benzersiz `127.0.0.1` portlarına
+yönlendirilir. Kurulum, her uzak sunucu için çalıştırılması gereken `proxy`
+komutlarını listeler; `uninstall` URL'leri `.bak` yedeğinden geri yükler.
+`intentguard audit verify`, SQLite denetim kayıtlarının SHA-256 hash zincirini
+doğrular.
 
 ```console
 intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml
@@ -118,31 +128,78 @@ intentguard uninstall --config path/to/mcp.json
 intentguard audit verify --db .intentguard/audit.sqlite3
 ```
 
+Uzak sunucular için kurulumdan sonra yazdırılan komutları ayrı terminallerde
+çalıştırın. Portlar varsayılan olarak `8766`'dan başlayıp her sunucu için artar;
+`--proxy-port` başlangıç portunu değiştirebilir. Örnek:
+
+```console
+intentguard install --config path/to/mcp.json --proxy-port 8766
+intentguard proxy --target https://mcp.example.com/mcp --listen 127.0.0.1:8766 --allowed-upstream mcp.example.com
+```
+
+### HTTP Proxy: Streamable ve Legacy SSE
+
+`intentguard proxy`, bir Streamable HTTP (`/mcp`) veya Legacy HTTP+SSE
+(`/sse` ve `/messages`) MCP upstream'ini aynı politika, canary, taint, schema
+pinning, audit ve Web HITL denetiminden geçirir. Legacy `event: endpoint`
+adresleri yerel proxy yoluna yeniden yazılır ve upstream origin'i doğrulanır.
+Varsayılan dinleme adresi yalnızca yerel makinedir (`127.0.0.1:8766`);
+HTTPS upstream bağlantılarında TLS sertifikası doğrulaması açıktır.
+
+```console
+intentguard proxy --target http://127.0.0.1:8080/mcp --dashboard 8765
+```
+
+Legacy SSE için upstream `/sse` URL'sini verin; proxy istemcinin
+`/messages` isteklerini de aynı oturum üzerinden yönlendirir:
+
+```console
+intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 --allowed-upstream mcp.example.com --dashboard 8765
+```
+
+Proxy'nin dış ağa bağlanmasını kısıtlamak için izin verilen hostları
+belirtebilirsiniz (tekrar edilebilir ve `*.example.com` gibi glob kabul eder):
+
+```console
+intentguard proxy --target https://mcp.example.com/mcp --allowed-upstream mcp.example.com
+```
+
 ## Mimari
 
 ```mermaid
 flowchart LR
     Client["MCP İstemcisi<br/>VS Code / Claude"]
-    Proxy["IntentGuard Stdio Proxy<br/>JSON-RPC / NDJSON"]
+    Stdio["intentguard wrap<br/>stdio / NDJSON"]
+    Http["intentguard proxy<br/>Streamable HTTP /mcp"]
+    Sse["intentguard proxy<br/>Legacy HTTP+SSE"]
+    Core["Transport-Bağımsız Interceptor"]
     Canon["Canonicalizer"]
     State["Taint State Machine<br/>CLEAN / UNTRUSTED_INPUT / SECRET_TAINT"]
     Policy["Policy Engine"]
     Canary["Canary Scanner"]
     DB[("Provenance & Audit<br/>SQLite")]
-    Server["Hedef MCP Sunucusu"]
+    StdioServer["stdio MCP Sunucusu"]
+    HttpServer["HTTP MCP Upstream"]
+    SseServer["Legacy SSE Upstream<br/>/sse + /messages"]
     Dashboard["Yerel Web HITL Dashboard<br/>127.0.0.1"]
 
-    Client <-->|"MCP stdio"| Proxy
-    Proxy <-->|"MCP stdio"| Server
-    Proxy --> Canon
+    Client <-->|"MCP stdio"| Stdio
+    Stdio <-->|"JSON-RPC"| Core
+    Core <-->|"MCP stdio"| StdioServer
+    Client <-->|"HTTP /mcp"| Http
+    Http <-->|"JSON-RPC"| Core
+    Core <-->|"HTTP /mcp"| HttpServer
+    Client <-->|"GET /sse · POST /messages"| Sse
+    Sse <-->|"JSON-RPC events"| Core
+    Core <-->|"HTTP+SSE"| SseServer
+    Core --> Canon
     Canon --> Policy
-    Proxy <--> State
-    Proxy --> Canary
-    Proxy <--> DB
-    Policy -->|"ALLOW"| Server
-    Policy -->|"DENY: JSON-RPC hata"| Proxy
+    Core <--> State
+    Core --> Canary
+    Core <--> DB
+    Policy -->|"ALLOW / DENY"| Core
     Policy -->|"ASK_USER"| Dashboard
-    Dashboard -->|"Approve / Deny"| Proxy
+    Dashboard -->|"Approve / Deny"| Core
 ```
 
 Proxy, araç ve kaynak isteklerini hedef sunucuya iletmeden önce denetler; yanıt
@@ -152,11 +209,11 @@ yalnızca loopback arayüzünde dinler ve HITL isteklerini tarayıcıya taşır.
 
 ## Runtime Monitor
 
-![IntentGuard v0.3.0 IT Karar Destek Paneli](docs/dashboard.png)
+![IntentGuard IT Karar Destek Paneli](docs/dashboard.png)
 
-v0.3.0 IT Karar Destek Paneli; risk rozetini, üç satırlık Türkçe karar özetini,
-oturum zaman çizelgesini ve `SECRET_TAINT` durumunda kilitli declassify
-seçeneğini gösterir.
+IT Karar Destek Paneli; risk ve `STDIO`/`HTTP`/`SSE` transport rozetlerini, üç
+satırlık Türkçe karar özetini, oturum zaman çizelgesini ve `SECRET_TAINT`
+durumunda kilitli declassify seçeneğini gösterir.
 
 ![IntentGuard Denetim Geçmişi (Audit Log)](docs/audit-log.png)
 

@@ -23,6 +23,7 @@ from intentguard.hitl.dashboard import ApprovalResult, DashboardUnavailable
 from intentguard.hitl.tty_prompt import TtyPrompt
 from intentguard.storage.audit_db import (
     AuditDB,
+    AuditRecord,
     ToolPinRecord,
     canonical_tool_schema,
     server_id_for_command,
@@ -58,7 +59,7 @@ class PendingToolCall:
     reason: str = ""
 
 
-class MCPInterceptor:
+class Interceptor:
     def __init__(
         self,
         engine: PolicyEngine,
@@ -71,7 +72,10 @@ class MCPInterceptor:
         dashboard_approval: DashboardApprovalRequester | None = None,
         server_id: str | None = None,
         server_name: str | None = None,
+        transport: str = "stdio",
     ) -> None:
+        if transport not in {"stdio", "http", "sse"}:
+            raise ValueError(f"Unknown MCP transport: {transport}")
         self.engine = engine
         self.workspace = Path(workspace)
         self.audit_db = audit_db
@@ -82,10 +86,34 @@ class MCPInterceptor:
         self.dashboard_approval = dashboard_approval
         self.server_id = server_id or server_id_for_command()
         self.server_name = server_name or server_name_for_command()
+        self.transport = transport
         self.pending: dict[str | int, PendingToolCall] = {}
         self.pending_tool_lists: set[str | int] = set()
         self._local_taint_floor = self.engine.state.get_state(scope)
         self._last_shared_taint_level = TaintState.CLEAN
+
+    def _record_decision(
+        self,
+        session_id: str,
+        tool_name: str,
+        decision: str,
+        reason: str,
+        session_state: str,
+        session_state_before: str | None = None,
+        session_state_after: str | None = None,
+        server_name: str | None = None,
+    ) -> AuditRecord:
+        return self.audit_db.record_decision(
+            session_id,
+            tool_name,
+            decision,
+            reason,
+            session_state,
+            session_state_before,
+            session_state_after,
+            server_name or self.server_name,
+            transport=self.transport,
+        )
 
     def _cross_server_taint_enabled(self) -> bool:
         return self.engine.config.cross_server_taint.enabled
@@ -318,7 +346,7 @@ class MCPInterceptor:
             and request_id in self.pending
         ):
             duplicate_reason = "A tool call with this JSON-RPC id is already pending."
-            self.audit_db.record_decision(
+            self._record_decision(
                 self.scope,
                 tool_name,
                 Decision.DENY.value,
@@ -392,6 +420,15 @@ class MCPInterceptor:
             )
         )
         command_metadata = self.engine.last_decision_metadata
+        if (
+            command_metadata is not None
+            and command_metadata.get("canary_detected") is True
+        ):
+            self._persist_shared_taint(
+                TaintState.SECRET_TAINT,
+                tool_name,
+                self._tool_origin_resource(arguments, paths),
+            )
         if command_metadata is not None:
             sensitive_paths = command_metadata.get("sensitive_paths")
             if isinstance(sensitive_paths, list) and sensitive_paths:
@@ -445,6 +482,8 @@ class MCPInterceptor:
                         drift_pin.candidate_hash or "",
                         self.scope,
                         state_at_request.name,
+                        self.server_name,
+                        self.transport,
                     )
                     if not repinned:
                         decision = Decision.DENY
@@ -515,7 +554,7 @@ class MCPInterceptor:
             "DENY": "DENIED",
         }.get(approval_choice, decision.value)
         if not approval_audited:
-            self.audit_db.record_decision(
+            self._record_decision(
                 self.scope,
                 tool_name,
                 audit_decision,
@@ -706,7 +745,7 @@ class MCPInterceptor:
             "DENY": "DENIED",
         }.get(approval_choice, decision.value)
         if not approval_audited:
-            self.audit_db.record_decision(
+            self._record_decision(
                 self.scope,
                 "resources/read",
                 audit_decision,
@@ -759,6 +798,25 @@ class MCPInterceptor:
         response_id = message.get("id")
         if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
             return message
+
+        pending = self.pending.get(response_id)
+        if self.engine.canaries.contains(message):
+            self.pending.pop(response_id, None)
+            self.pending_tool_lists.discard(response_id)
+            tool_name = pending.tool_name if pending is not None else "server/response"
+            origin_resource = None
+            if pending is not None:
+                origin_resource = pending.resource_uri or self._tool_origin_resource(
+                    pending.arguments, pending.paths
+                )
+            return await self._block_canary_response(
+                response_id, tool_name, origin_resource
+            )
+
+        response_payload = message.get("result", message.get("error"))
+        for text in self._collect_strings(response_payload):
+            self.engine.canaries.extract(text)
+
         if response_id in self.pending_tool_lists:
             self.pending_tool_lists.discard(response_id)
             if "error" not in message:
@@ -782,9 +840,6 @@ class MCPInterceptor:
             )
             return message
 
-        for text in self._collect_strings(result):
-            self.engine.canaries.extract(text)
-
         if pending.kind == "resource":
             if pending.resource_uri and urlparse(pending.resource_uri).scheme.lower() in {
                 "http",
@@ -802,7 +857,7 @@ class MCPInterceptor:
             elif pending.path is not None:
                 resolution = canonicalize_path(pending.path, self.workspace)
                 if not resolution.allowed:
-                    self.audit_db.record_decision(
+                    self._record_decision(
                         self.scope,
                         pending.tool_name,
                         Decision.DENY.value,
@@ -847,7 +902,7 @@ class MCPInterceptor:
             ]
             if any(not resolution.allowed for resolution in resolutions):
                 reason = "File path resolved outside the workspace while processing a read result."
-                self.audit_db.record_decision(
+                self._record_decision(
                     self.scope,
                     pending.tool_name,
                     Decision.DENY.value,
@@ -904,7 +959,7 @@ class MCPInterceptor:
                     self._write_content(pending.arguments),
                 )
             except PermissionError as error:
-                self.audit_db.record_decision(
+                self._record_decision(
                     self.scope,
                     pending.tool_name,
                     Decision.DENY.value,
@@ -932,6 +987,50 @@ class MCPInterceptor:
         )
         return message
 
+    async def _block_canary_response(
+        self,
+        response_id: str | int,
+        tool_name: str,
+        origin_resource: str | None,
+    ) -> dict[str, object]:
+        reason = "Upstream response contains a previously observed sensitive canary."
+        state_before = self.engine.state.get_state(self.scope)
+        self.engine.state.mark_secret(self.scope, reason)
+        state_after = self.engine.state.get_state(self.scope)
+        self._persist_shared_taint(
+            TaintState.SECRET_TAINT,
+            tool_name,
+            origin_resource,
+        )
+        self._record_decision(
+            self.scope,
+            tool_name,
+            Decision.DENY.value,
+            reason,
+            state_after.name,
+            state_before.name,
+            state_after.name,
+            server_name=self.server_name,
+        )
+        await self._publish_event(
+            {
+                "type": "decision",
+                "session_id": self.scope,
+                "tool_name": tool_name,
+                "decision": Decision.DENY.value,
+                "reason": reason,
+                "state": state_after.name,
+                "state_before": state_before.name,
+                "state_after": state_after.name,
+            }
+        )
+        self._record_tool_activity(tool_name, Decision.DENY.value, reason)
+        return self._error_response(
+            response_id,
+            -32001,
+            "The upstream response was blocked because it contains sensitive data.",
+        )
+
     async def _observe_tool_list(self, tools: list[object]) -> None:
         if not self.engine.config.tool_pinning.enabled:
             return
@@ -951,7 +1050,7 @@ class MCPInterceptor:
                 continue
             state = self.engine.state.get_state(self.scope).name
             reason = f"Tool schema drift detected for '{tool_name}'."
-            self.audit_db.record_decision(
+            self._record_decision(
                 self.scope,
                 tool_name,
                 "TOOL_SCHEMA_DRIFT",
@@ -993,7 +1092,7 @@ class MCPInterceptor:
             "APPROVE_REPIN": "APPROVE_REPIN",
             "DENY": "DENIED",
         }[choice]
-        self.audit_db.record_decision(
+        self._record_decision(
             self.scope,
             tool_name,
             audit_decision,
@@ -1018,7 +1117,10 @@ class MCPInterceptor:
 
     async def _publish_event(self, event: dict[str, object]) -> None:
         if self.event_publisher is not None:
-            await self.event_publisher(event)
+            payload = dict(event)
+            payload.setdefault("transport", self.transport)
+            payload.setdefault("server_name", self.server_name)
+            await self.event_publisher(payload)
 
     async def _request_user_approval(
         self,
@@ -1034,6 +1136,7 @@ class MCPInterceptor:
                 "session_id": self.scope,
                 "tool_name": tool_name,
                 "server_name": self.server_name,
+                "transport": self.transport,
                 "arguments": arguments,
                 "taint_state": self.engine.state.get_state(self.scope).name,
                 "reason": reason,
@@ -1076,7 +1179,7 @@ class MCPInterceptor:
         audit_decision: str = Decision.DENY.value,
     ) -> dict[str, object] | None:
         state = self.engine.state.get_state(self.scope).name
-        self.audit_db.record_decision(
+        self._record_decision(
             self.scope,
             tool_name,
             audit_decision,
@@ -1110,6 +1213,7 @@ class MCPInterceptor:
             decision,
             self.engine.state.get_state(self.scope).name,
             reason,
+            transport=self.transport,
         )
 
     @staticmethod
@@ -1144,7 +1248,7 @@ class MCPInterceptor:
 
     @staticmethod
     def _path_from_arguments(arguments: dict[str, object]) -> str | None:
-        paths = MCPInterceptor._paths_from_arguments(arguments)
+        paths = Interceptor._paths_from_arguments(arguments)
         return paths[0] if paths else None
 
     @staticmethod
@@ -1169,7 +1273,7 @@ class MCPInterceptor:
                 if not isinstance(candidate, str) or not candidate:
                     continue
                 resolved = (
-                    MCPInterceptor._file_uri_path(candidate)
+                    Interceptor._file_uri_path(candidate)
                     if candidate.startswith("file://")
                     else candidate
                 )
@@ -1235,13 +1339,17 @@ class MCPInterceptor:
             return [
                 text
                 for key, item in value.items()
-                for text in MCPInterceptor._collect_strings(key)
-                + MCPInterceptor._collect_strings(item)
+                for text in Interceptor._collect_strings(key)
+                + Interceptor._collect_strings(item)
             ]
         if isinstance(value, (list, tuple)):
             return [
                 text
                 for item in value
-                for text in MCPInterceptor._collect_strings(item)
+                for text in Interceptor._collect_strings(item)
             ]
         return []
+
+
+# Backwards-compatible name retained for callers using the original stdio API.
+MCPInterceptor = Interceptor

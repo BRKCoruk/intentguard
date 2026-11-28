@@ -30,6 +30,8 @@ class EventSink:
 
 def test_approval_cards_are_appended_to_approvals_container() -> None:
     assert "approvals.append(card);" in _DASHBOARD_HTML
+    assert "transportBadge(a.transport)" in _DASHBOARD_HTML
+    assert "transportBadge(item.transport)" in _DASHBOARD_HTML
 
 
 def test_build_decision_brief_summarizes_risk_shell_and_drift() -> None:
@@ -695,6 +697,7 @@ def test_pending_approval_includes_brief_and_recent_activity(tmp_path: Path) -> 
             database.record_tool_activity(
                 "fetch", "fetch_web", "ASK_USER", "CLEAN",
                 "External network access requires approval.",
+                transport="sse",
             )
         with socket.socket() as port_socket:
             port_socket.bind(("127.0.0.1", 0))
@@ -711,7 +714,15 @@ def test_pending_approval_includes_brief_and_recent_activity(tmp_path: Path) -> 
                     "session_id": "brief-session",
                     "tool_name": "fetch_web",
                     "server_name": "fetch",
-                    "arguments": {"url": "https://api.example.com/health"},
+                    "transport": "sse",
+                    "arguments": {
+                        "url": "https://api.example.com/health?token=private-url-token",
+                        "headers": {
+                            "Authorization": "Bearer do-not-display",
+                            "Cookie": "private-cookie",
+                            "X-API-Key": "private-api-key",
+                        },
+                    },
                     "taint_state": "CLEAN",
                     "reason": "External network access requires approval.",
                     "timeout_sec": 30,
@@ -722,6 +733,17 @@ def test_pending_approval_includes_brief_and_recent_activity(tmp_path: Path) -> 
                 pending = (await client.get("/api/approvals")).json()["approvals"]
             assert created.status_code == 202
             assert len(pending) == 1
+            assert pending[0]["transport"] == "sse"
+            assert pending[0]["arguments"]["url"] == "https://api.example.com/health"
+            assert pending[0]["arguments"]["headers"] == {
+                "Authorization": "[REDACTED]",
+                "Cookie": "[REDACTED]",
+                "X-API-Key": "[REDACTED]",
+            }
+            assert "do-not-display" not in repr(pending)
+            assert "private-cookie" not in repr(pending)
+            assert "private-api-key" not in repr(pending)
+            assert "private-url-token" not in repr(pending)
             assert pending[0]["decision_brief"]["risk_level"] == "MEDIUM"
             assert pending[0]["highlighted_params"][0] == {
                 "label": "Hedef URL",
@@ -731,15 +753,31 @@ def test_pending_approval_includes_brief_and_recent_activity(tmp_path: Path) -> 
             assert len(activity) == 1
             assert {
                 key: activity[0][key]
-                for key in ("server_name", "tool_name", "decision", "taint_after", "reason")
+                for key in (
+                    "server_name",
+                    "tool_name",
+                    "decision",
+                    "taint_after",
+                    "reason",
+                    "transport",
+                )
             } == {
                 "server_name": "fetch",
                 "tool_name": "fetch_web",
                 "decision": "ASK_USER",
                 "taint_after": "CLEAN",
                 "reason": "External network access requires approval.",
+                "transport": "sse",
             }
             assert activity[0]["timestamp"]
+            with AuditDB(database_path) as database:
+                approval_args = database._connection.execute(
+                    "SELECT arguments_json FROM approval_events"
+                ).fetchone()[0]
+            assert "do-not-display" not in approval_args
+            assert "private-cookie" not in approval_args
+            assert "private-api-key" not in approval_args
+            assert "private-url-token" not in approval_args
         finally:
             await server.stop()
 
@@ -751,13 +789,15 @@ def test_audit_endpoint_filters_by_decision_and_server(tmp_path: Path) -> None:
         database_path = tmp_path / "audit-api.sqlite3"
         with AuditDB(database_path) as database:
             database.record_tool_activity(
-                "filesystem", "read_file", "ALLOW", "CLEAN", "Read completed."
+                "filesystem", "read_file", "ALLOW", "CLEAN", "Read completed.",
+                transport="http",
             )
             database.record_tool_activity(
                 "fetch", "http_post", "DENY", "SECRET_TAINT", "Outbound denied."
             )
             database.record_tool_activity(
-                "fetch", "fetch_web", "ASK_USER", "UNTRUSTED_INPUT", "Review required."
+                "fetch", "fetch_web", "ASK_USER", "UNTRUSTED_INPUT", "Review required.",
+                transport="sse",
             )
         with socket.socket() as port_socket:
             port_socket.bind(("127.0.0.1", 0))
@@ -776,6 +816,7 @@ def test_audit_endpoint_filters_by_decision_and_server(tmp_path: Path) -> None:
                     "/api/audit",
                     params={"decision": "ALLOW", "server_name": "fetch"},
                 )
+                all_events = await client.get("/api/audit", params={"limit": 10})
             assert response.status_code == 200
             events = response.json()["events"]
             assert len(events) == 1
@@ -790,6 +831,12 @@ def test_audit_endpoint_filters_by_decision_and_server(tmp_path: Path) -> None:
                 "reason": "Outbound denied.",
             }
             assert events[0]["timestamp"]
+            assert events[0]["transport"] == "stdio"
+            transports = {
+                item["server_name"]: item["transport"]
+                for item in all_events.json()["events"]
+            }
+            assert transports == {"filesystem": "http", "fetch": "sse"}
             assert empty.json()["events"] == []
         finally:
             await server.stop()

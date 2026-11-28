@@ -13,6 +13,11 @@ from intentguard.config_installer import install_config, uninstall_config
 from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardApprovalClient, DashboardServer
+from intentguard.proxy.http_streamable import (
+    create_http_proxy_app,
+    parse_listen_address,
+    serve_http_proxy,
+)
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
 from intentguard.storage.audit_db import AuditDB
 
@@ -98,6 +103,52 @@ async def _run_wrap(
                 dashboard_approval=approval_client,
                 server_name=server_name,
             )
+    finally:
+        if dashboard is not None:
+            await dashboard.stop()
+
+
+async def _run_http_proxy(
+    target_url: str,
+    host: str,
+    port: int,
+    workspace: Path,
+    database_path: Path,
+    dashboard_port: int | None,
+    policy_path: Path | None,
+    server_name: str | None,
+    allowed_upstream: list[str] | None,
+) -> None:
+    dashboard = (
+        DashboardServer(database_path, port=dashboard_port)
+        if dashboard_port is not None
+        else None
+    )
+    if dashboard is not None:
+        await dashboard.start()
+    try:
+        with AuditDB(database_path) as database:
+            engine = PolicyEngine(workspace, policy_path=policy_path)
+            provenance = ProvenanceTracker(workspace, database)
+            approval_client = (
+                DashboardApprovalClient(
+                    dashboard.port,
+                    dashboard.hub.csrf_token,
+                )
+                if dashboard is not None
+                else None
+            )
+            app = create_http_proxy_app(
+                engine,
+                workspace,
+                database,
+                provenance,
+                target_url,
+                server_name=server_name,
+                dashboard_approval=approval_client,
+                allowed_upstream=allowed_upstream,
+            )
+            await serve_http_proxy(app, host, port)
     finally:
         if dashboard is not None:
             await dashboard.stop()
@@ -200,16 +251,57 @@ def main(argv: list[str] | None = None) -> int:
         help="SQLite audit database path.",
     )
     install_parser = subparsers.add_parser(
-        "install", help="Wrap servers in an MCP client configuration."
+        "install",
+        help="Wrap stdio servers and configure remote MCP proxies.",
     )
     install_parser.add_argument("--config", type=Path, required=True)
     install_parser.add_argument("--policy", type=Path)
     install_parser.add_argument("--db", type=Path)
     install_parser.add_argument("--intentguard-bin", default="intentguard")
+    install_parser.add_argument(
+        "--proxy-port",
+        type=int,
+        default=8766,
+        help="Starting loopback port for remote MCP proxies (default: 8766).",
+    )
     uninstall_parser = subparsers.add_parser(
-        "uninstall", help="Restore MCP server commands in a client configuration."
+        "uninstall",
+        help="Restore stdio commands and remote URLs in a client configuration.",
     )
     uninstall_parser.add_argument("--config", type=Path, required=True)
+    proxy_parser = subparsers.add_parser(
+        "proxy", help="Proxy and inspect an upstream Streamable HTTP MCP server."
+    )
+    proxy_parser.add_argument("--target", required=True, help="Upstream MCP HTTP URL.")
+    proxy_parser.add_argument(
+        "--listen",
+        default="127.0.0.1:8766",
+        metavar="HOST:PORT",
+        help="Local listening address (default: 127.0.0.1:8766).",
+    )
+    proxy_parser.add_argument("--policy", type=Path)
+    proxy_parser.add_argument(
+        "--db",
+        type=Path,
+        default=Path(".intentguard") / "audit.sqlite3",
+        help="SQLite audit database path.",
+    )
+    proxy_parser.add_argument(
+        "--dashboard",
+        nargs="?",
+        const=8765,
+        default=None,
+        type=int,
+        metavar="PORT",
+        help="Run the local HITL dashboard (default port 8765).",
+    )
+    proxy_parser.add_argument("--server-name", help="Readable upstream server name.")
+    proxy_parser.add_argument(
+        "--allowed-upstream",
+        action="append",
+        metavar="HOST",
+        help="Allowed upstream hostname pattern; may be supplied more than once.",
+    )
     dashboard_parser = subparsers.add_parser(
         "dashboard", help="Run the local security monitoring dashboard."
     )
@@ -228,17 +320,24 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--limit must be a positive integer.")
         return _audit_command(parsed.db, parsed.limit)
     if parsed.subcommand == "install":
+        proxy_commands: list[str] = []
         try:
             changed = install_config(
                 parsed.config,
                 policy_path=parsed.policy,
                 database_path=parsed.db,
                 intentguard_bin=parsed.intentguard_bin,
+                proxy_port=parsed.proxy_port,
+                proxy_commands=proxy_commands,
             )
         except (OSError, ValueError) as error:
             print(f"IntentGuard install failed: {error}", file=sys.stderr)
             return 1
         print(f"IntentGuard installed for {changed} MCP server(s).")
+        if proxy_commands:
+            print("Run these commands to start the remote MCP proxies:")
+            for command in proxy_commands:
+                print(f"  {command}")
         return 0
     if parsed.subcommand == "uninstall":
         try:
@@ -247,6 +346,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"IntentGuard uninstall failed: {error}", file=sys.stderr)
             return 1
         print(f"IntentGuard removed from {changed} MCP server(s).")
+        return 0
+    if parsed.subcommand == "proxy":
+        try:
+            host, port = parse_listen_address(parsed.listen)
+            asyncio.run(
+                _run_http_proxy(
+                    parsed.target,
+                    host,
+                    port,
+                    Path.cwd(),
+                    parsed.db,
+                    parsed.dashboard,
+                    parsed.policy,
+                    parsed.server_name,
+                    parsed.allowed_upstream,
+                )
+            )
+        except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+            print(f"IntentGuard HTTP proxy failed: {error}", file=sys.stderr)
+            return 1
         return 0
     try:
         asyncio.run(DashboardServer(parsed.db, port=parsed.port).serve())

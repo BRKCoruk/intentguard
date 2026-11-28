@@ -232,10 +232,28 @@ def test_old_audit_database_migrates_and_hashes_new_rows(tmp_path: Path) -> None
         database.record_decision(
             "new-session", "fetch", "DENY", "New hashed row.", "CLEAN"
         )
+        assert database.recent(1)[0].transport == "stdio"
         result = database.verify_audit_chain()
         assert result["valid"] is True
         assert result["verified_rows"] == 1
         assert result["legacy_rows"] == 1
+
+
+def test_http_transport_is_hash_chained_and_sensitive_url_data_is_redacted() -> None:
+    with AuditDB(":memory:") as database:
+        record = database.record_decision(
+            "http-session",
+            "fetch_web",
+            "ALLOW",
+            "Fetched https://mcp.example.test/page?token=not-for-audit",
+            "CLEAN",
+            server_name="remote-fetch",
+            transport="http",
+        )
+        assert record.transport == "http"
+        assert "not-for-audit" not in repr(database.recent(1))
+        assert "?" not in database.recent(1)[0].reason
+        assert database.verify_audit_chain()["valid"] is True
 
 
 def test_shared_taint_preserves_highest_active_level_and_expires() -> None:

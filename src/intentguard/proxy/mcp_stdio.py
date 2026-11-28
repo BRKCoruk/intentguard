@@ -16,7 +16,12 @@ from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.proxy.interceptor import (
     ApprovalPrompt,
     DashboardApprovalRequester,
-    MCPInterceptor,
+    Interceptor,
+)
+from intentguard.proxy.jsonrpc import (
+    encode_message,
+    is_jsonrpc_message,
+    reject_json_constant,
 )
 from intentguard.storage.audit_db import (
     AuditDB,
@@ -25,36 +30,8 @@ from intentguard.storage.audit_db import (
 )
 
 
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
-
-
 def _parse_json(line: bytes) -> object:
-    return json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
-
-
-def _is_jsonrpc_message(message: object) -> bool:
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-        return False
-    method = message.get("method")
-    if isinstance(method, str):
-        return "result" not in message and "error" not in message
-    if "id" not in message or ("result" in message) == ("error" in message):
-        return False
-    error = message.get("error")
-    if "error" in message and (
-        not isinstance(error, dict)
-        or not isinstance(error.get("code"), int)
-        or not isinstance(error.get("message"), str)
-    ):
-        return False
-    return True
-
-
-def _encode_message(message: dict[str, object]) -> bytes:
-    return (json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode(
-        "utf-8"
-    )
+    return json.loads(line.decode("utf-8"), parse_constant=reject_json_constant)
 
 
 def _write_text(stream: BinaryIO | TextIO, data: bytes) -> None:
@@ -89,6 +66,7 @@ async def run_stdio_proxy(
                 "type": "session",
                 "session_id": scope,
                 "state": engine.state.get_state(scope).name,
+                "transport": "stdio",
             }
         )
 
@@ -102,7 +80,9 @@ async def run_stdio_proxy(
             f"IntentGuard could not find target executable: {command[0]}\n".encode("utf-8"),
         )
         if event_publisher is not None:
-            await event_publisher({"type": "session_closed", "session_id": scope})
+            await event_publisher(
+                {"type": "session_closed", "session_id": scope, "transport": "stdio"}
+            )
         return 1
     try:
         process = await asyncio.create_subprocess_exec(
@@ -115,12 +95,14 @@ async def run_stdio_proxy(
     except OSError as error:
         _write_text(diagnostics, f"IntentGuard could not start target: {error}\n".encode("utf-8"))
         if event_publisher is not None:
-            await event_publisher({"type": "session_closed", "session_id": scope})
+            await event_publisher(
+                {"type": "session_closed", "session_id": scope, "transport": "stdio"}
+            )
         return 1
 
     assert process.stdin is not None
     assert process.stdout is not None
-    interceptor = MCPInterceptor(
+    interceptor = Interceptor(
         engine,
         workspace,
         audit_db,
@@ -152,11 +134,11 @@ async def run_stdio_proxy(
     write_lock = asyncio.Lock()
 
     async def emit(message: dict[str, object]) -> None:
-        if not _is_jsonrpc_message(message):
+        if not is_jsonrpc_message(message):
             _write_text(diagnostics, b"IntentGuard suppressed an invalid JSON-RPC message.\n")
             return
         try:
-            encoded = _encode_message(message)
+            encoded = encode_message(message)
         except (TypeError, ValueError) as error:
             _write_text(
                 diagnostics,
@@ -181,12 +163,12 @@ async def run_stdio_proxy(
                 message = _parse_json(line)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 await emit(
-                    MCPInterceptor._error_response(
+                    Interceptor._error_response(
                         None, -32700, "Parse error: expected one JSON-RPC message per line."
                     )
                 )
                 continue
-            if not _is_jsonrpc_message(message):
+            if not is_jsonrpc_message(message):
                 request_id = (
                     message.get("id")
                     if isinstance(message, dict)
@@ -195,7 +177,7 @@ async def run_stdio_proxy(
                     else None
                 )
                 await emit(
-                    MCPInterceptor._error_response(
+                    Interceptor._error_response(
                         request_id, -32600, "Invalid JSON-RPC 2.0 request."
                     )
                 )
@@ -206,7 +188,7 @@ async def run_stdio_proxy(
                 await emit(local_response)
             if forward is not None:
                 try:
-                    process.stdin.write(_encode_message(forward))
+                    process.stdin.write(encode_message(forward))
                     await process.stdin.drain()
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -224,7 +206,7 @@ async def run_stdio_proxy(
                     b"IntentGuard suppressed non-JSON-RPC output from the target server.\n",
                 )
                 continue
-            if not _is_jsonrpc_message(message):
+            if not is_jsonrpc_message(message):
                 _write_text(
                     diagnostics,
                     b"IntentGuard suppressed invalid JSON-RPC output from the target server.\n",
@@ -256,4 +238,6 @@ async def run_stdio_proxy(
             process.terminate()
             await process.wait()
         if event_publisher is not None:
-            await event_publisher({"type": "session_closed", "session_id": scope})
+                await event_publisher(
+                    {"type": "session_closed", "session_id": scope, "transport": "stdio"}
+                )

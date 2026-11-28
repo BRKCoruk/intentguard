@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "intentguard"
+name = "intentguard-mcp"
 version = "0.3.0"
 description = "Deterministic runtime security policy engine"
 readme = "README.md"

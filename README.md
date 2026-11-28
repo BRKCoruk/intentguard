@@ -1,6 +1,6 @@
 # IntentGuard
 
-[![PyPI](https://img.shields.io/pypi/v/intentguard.svg)](https://pypi.org/project/intentguard/)
+[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp.svg)](https://pypi.org/project/intentguard-mcp/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-6A5ACD)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -172,19 +172,20 @@ Python 3.11 veya üzeri gereklidir. Proje kökünde sanal ortamla kurulum:
 ### PyPI'dan kurulum
 
 ```console
-pip install intentguard
+pip install intentguard-mcp
 intentguard --help
 ```
 
 Kurulum yapmadan çalıştırmak için `uv` ile:
 
 ```console
-uvx intentguard --help
-uvx intentguard wrap --help
+uvx --from intentguard-mcp intentguard --help
+uvx --from intentguard-mcp intentguard wrap --help
 ```
 
 `pip install` sonrasında komutları doğrudan (`intentguard ...`), `uvx` ile
-kurulumsuz kullanımda ise `uvx intentguard ...` biçiminde çalıştırın.
+kurulumsuz kullanımda ise `uvx --from intentguard-mcp intentguard ...`
+biçiminde çalıştırın.
 
 ### Kaynak koddan / geliştirici kurulumu
 

@@ -1,5 +1,6 @@
 # IntentGuard
 
+[![PyPI](https://img.shields.io/pypi/v/intentguard.svg)](https://pypi.org/project/intentguard/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-6A5ACD)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -154,11 +155,38 @@ yalnızca loopback arayüzünde dinler ve HITL isteklerini tarayıcıya taşır.
 
 ## Runtime Monitor
 
-![IntentGuard Runtime Monitor](docs/dashboard.png)
+![IntentGuard v0.3.0 IT Karar Destek Paneli](docs/dashboard.png)
+
+v0.3.0 IT Karar Destek Paneli; risk rozetini, üç satırlık Türkçe karar özetini,
+oturum zaman çizelgesini ve `SECRET_TAINT` durumunda kilitli declassify
+seçeneğini gösterir.
+
+![IntentGuard Denetim Geçmişi (Audit Log)](docs/audit-log.png)
+
+Denetim Geçmişi sekmesi, kayıtları karar ve sunucu adına göre filtrelemeyi sağlar.
 
 ## Hızlı Başlangıç
 
 Python 3.11 veya üzeri gereklidir. Proje kökünde sanal ortamla kurulum:
+
+### PyPI'dan kurulum
+
+```console
+pip install intentguard
+intentguard --help
+```
+
+Kurulum yapmadan çalıştırmak için `uv` ile:
+
+```console
+uvx intentguard --help
+uvx intentguard wrap --help
+```
+
+`pip install` sonrasında komutları doğrudan (`intentguard ...`), `uvx` ile
+kurulumsuz kullanımda ise `uvx intentguard ...` biçiminde çalıştırın.
+
+### Kaynak koddan / geliştirici kurulumu
 
 ```console
 python -m venv .venv
@@ -257,7 +285,9 @@ politika; politika ve denetim dizinlerini (`policies/**`, `.intentguard/**`)
 yazmaya karşı korur, hassas
 desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı dosyalarını,
 güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`, `attachments` ve
-`external` yollarını kapsar.
+`external` yollarını kapsar. Yayın paketinde varsayılan politikanın kopyası
+`intentguard/policies/default_policy.yaml` olarak bulunur; depo ve paket
+kopyalarının senkronizasyonu testlerle doğrulanır.
 
 | Karar | Davranış |
 |---|---|

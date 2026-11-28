@@ -19,5 +19,9 @@ ENV/
 Thumbs.db
 AGENTS.md
 PROGRESS.md
-.github/
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/ci.yml
+!.github/workflows/publish.yml
 .vscode/

@@ -120,9 +120,20 @@ class PolicyEngine:
         if config is not None and policy_path is not None:
             raise ValueError("Provide either config or policy_path, not both.")
         if config is None:
-            selected_policy = Path(policy_path) if policy_path else Path("policies/default_policy.yaml")
-            if not selected_policy.is_absolute():
-                selected_policy = Path.cwd() / selected_policy
+            if policy_path is not None:
+                selected_policy = Path(policy_path)
+                if not selected_policy.is_absolute():
+                    selected_policy = Path.cwd() / selected_policy
+            else:
+                workspace_policy = Path.cwd() / "policies" / "default_policy.yaml"
+                packaged_policy = (
+                    Path(__file__).resolve().parents[1]
+                    / "policies"
+                    / "default_policy.yaml"
+                )
+                selected_policy = (
+                    workspace_policy if workspace_policy.is_file() else packaged_policy
+                )
             with selected_policy.open("r", encoding="utf-8") as policy_file:
                 loaded = yaml.safe_load(policy_file) or {}
             config = PolicyConfig.model_validate(loaded)

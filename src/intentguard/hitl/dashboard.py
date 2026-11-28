@@ -49,7 +49,7 @@ h2{font-size:14px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted
 gap:12px}.session:first-child{border-top:0}.id{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .badge{font-size:11px;font-weight:700;border-radius:999px;padding:4px 8px;white-space:nowrap}
 .CLEAN,.ALLOW,.ALLOW_ONCE,.DECLASSIFIED{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
-.SECRET_TAINT,.DENY,.DENIED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px 100px 1fr;
+.SECRET_TAINT,.DENY,.DENIED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px minmax(100px,max-content) 1fr;
 gap:12px;padding:11px 0;border-top:1px solid var(--line);align-items:start}.event:first-child{border-top:0}
 .reason,.muted{color:var(--muted);overflow-wrap:anywhere}.empty{color:var(--muted);padding:10px 0}
 .tabs{display:flex;gap:8px;margin-bottom:14px}.tab{background:#1b263d;color:var(--muted);border:1px solid var(--line)}
@@ -192,6 +192,7 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
  card.append(timeline);
  const raw=el('details','schema-change'),summaryRaw=el('summary','','Teknik Detaylar & Ham JSON');
  raw.append(summaryRaw,el('pre','',JSON.stringify(a.arguments,null,2)));card.append(raw);
+ approvals.append(card);
  const updateTimer=()=>{const left=Math.max(0,Math.ceil((Date.parse(a.expires_at)-Date.now())/1000));
  timer.textContent=`Otomatik ret: ${left} sn`};
  updateTimer();timers.set(a.approval_id,setInterval(updateTimer,1000));

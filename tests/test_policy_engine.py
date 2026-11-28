@@ -125,6 +125,36 @@ def test_default_policy_yaml_loads_network_and_interpreter_rules(tmp_path: Path)
     ]
 
 
+def test_packaged_default_policy_matches_repository_policy() -> None:
+    repository_policy = (
+        Path(__file__).resolve().parents[1] / "policies" / "default_policy.yaml"
+    )
+    packaged_policy = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "intentguard"
+        / "policies"
+        / "default_policy.yaml"
+    )
+
+    assert packaged_policy.read_bytes() == repository_policy.read_bytes()
+
+
+def test_default_policy_falls_back_to_packaged_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert not (tmp_path / "policies").exists()
+
+    engine = PolicyEngine(tmp_path)
+
+    network, _ = engine.evaluate(
+        PolicyRequest(action="tool_call", tool_name="fetch_web")
+    )
+    assert network == Decision.ASK_USER
+    assert engine.config.protected_paths == ["policies/**", ".intentguard/**"]
+
+
 def test_default_policy_protects_policy_and_audit_paths_in_clean_state(
     tmp_path: Path,
 ) -> None:

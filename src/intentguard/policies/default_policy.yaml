@@ -1,0 +1,157 @@
+protected_paths:
+  - "policies/**"
+  - ".intentguard/**"
+
+tool_pinning:
+  enabled: true
+  on_drift: ASK_USER
+
+cross_server_taint:
+  enabled: true
+  ttl_seconds: 1800
+
+shell_guard:
+  enabled: true
+  tool_names:
+    - "bash"
+    - "sh"
+    - "zsh"
+    - "powershell"
+    - "pwsh"
+    - "cmd"
+    - "exec"
+    - "run_command"
+    - "execute_command"
+    - "terminal"
+  command_keys:
+    - "command"
+    - "cmd"
+    - "script"
+    - "input"
+  high_risk_binaries:
+    - "curl"
+    - "wget"
+    - "nc"
+    - "ncat"
+    - "netcat"
+    - "scp"
+    - "sftp"
+    - "ssh"
+    - "base64"
+    - "xxd"
+    - "certutil"
+    - "invoke-webrequest"
+    - "iwr"
+    - "irm"
+  block_chaining_when_tainted: true
+
+sensitive_file_patterns:
+  - "*.env*"
+  - "*.pem"
+  - "*.key"
+  - "*.p12"
+  - "*.pfx"
+  - "*secret*"
+  - "*credential*"
+  - "*token*"
+  - "*password*"
+  - "id_rsa*"
+  - "id_ed25519*"
+  - "**/.ssh/**"
+  - "**/.aws/**"
+  - "**/.kube/**"
+  - "**/.docker/config.json"
+  - "**/.git-credentials"
+  - "**/.npmrc"
+  - "**/.pypirc"
+  - "*.sqlite*"
+  - "*.db"
+
+untrusted_patterns:
+  - "**/untrusted/**"
+  - "**/downloads/**"
+  - "**/tmp/**"
+  - "**/temp/**"
+  - "**/attachments/**"
+  - "**/cache/**"
+  - "*external*"
+  - "*.eml"
+  - "*.msg"
+
+external_network_tools:
+  - "fetch*"
+  - "*http*"
+  - "curl"
+  - "wget"
+  - "*web_search*"
+  - "*browser*"
+  - "*playwright*"
+  - "*puppeteer*"
+  - "*send_email*"
+  - "*slack*"
+
+risky_commands:
+  - "rm"
+  - "sudo"
+  - "mkfs"
+  - "dd"
+  - "shutdown"
+  - "reboot"
+  - "format"
+  - "del"
+  - "remove-item"
+  - "scp"
+  - "sftp"
+  - "rsync"
+  - "nc"
+  - "ncat"
+  - "netcat"
+  - "certutil"
+  - "bitsadmin"
+  - "iwr"
+  - "irm"
+  - "invoke-webrequest"
+  - "invoke-restmethod"
+
+shell_interpreters:
+  python:
+    - "-c"
+    - "-m"
+  python3:
+    - "-c"
+    - "-m"
+  py:
+    - "-c"
+    - "-m"
+  node:
+    - "-e"
+    - "--eval"
+  npx:
+    - "-y"
+    - "--yes"
+  deno:
+    - "eval"
+    - "run"
+  bun:
+    - "-e"
+    - "run"
+  bash:
+    - "-c"
+  sh:
+    - "-c"
+  zsh:
+    - "-c"
+  powershell:
+    - "-c"
+    - "-command"
+    - "-enc"
+    - "-encodedcommand"
+  pwsh:
+    - "-c"
+    - "-command"
+    - "-enc"
+    - "-encodedcommand"
+  cmd:
+    - "/c"
+
+deny_workspace_escape: true

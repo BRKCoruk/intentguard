@@ -13,6 +13,7 @@ from intentguard.hitl.dashboard import (
     DashboardApprovalClient,
     DashboardHub,
     DashboardServer,
+    _DASHBOARD_HTML,
     build_decision_brief,
 )
 from intentguard.proxy.interceptor import MCPInterceptor
@@ -25,6 +26,10 @@ class EventSink:
 
     async def send_json(self, payload: dict[str, object]) -> None:
         self.messages.append(payload)
+
+
+def test_approval_cards_are_appended_to_approvals_container() -> None:
+    assert "approvals.append(card);" in _DASHBOARD_HTML
 
 
 def test_build_decision_brief_summarizes_risk_shell_and_drift() -> None:

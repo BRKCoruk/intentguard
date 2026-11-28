@@ -1,6 +1,6 @@
 # IntentGuard
 
-[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp.svg)](https://pypi.org/project/intentguard-mcp/)
+[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp?v=0.4.0)](https://pypi.org/project/intentguard-mcp/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-6A5ACD)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)

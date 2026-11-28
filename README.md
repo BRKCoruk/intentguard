@@ -40,7 +40,9 @@ yetkilerini ortadan kaldırmaz; politika, araç adları ve araç argümanları
 anlaşılamayabilir. Üretim ortamında MCP sunucusuna en az ayrıcalık verin ve
 politikaları kendi araçlarınızın şemasına göre gözden geçirin.
 
-## v0.2.0 Güvenlik Özellikleri
+## Özellikler
+
+### Temel güvenlik ve HITL korumaları
 
 - **Multi-Layer Canary & Obfuscation Detection:** Sıfır genişlikli Unicode
   karakterleri normalize edilir; tam metin, URL query parametreleri ve gömülü
@@ -64,7 +66,7 @@ politikaları kendi araçlarınızın şemasına göre gözden geçirin.
   temizlemez. `tool_pinning.on_drift`, varsayılan `ASK_USER` yanında katı
   `DENY` modunu da destekler.
 
-## Cross-Server Taint & Provenance
+### Cross-Server Taint & Provenance (v0.3.0)
 
 Aynı SQLite denetim veritabanını kullanan ayrı `intentguard wrap` süreçleri
 taint durumunu varsayılan olarak paylaşır (`cross_server_taint.enabled: true`,
@@ -85,7 +87,7 @@ verilmezse hedef komut veya betikten türetilir:
 intentguard wrap --server-name filesystem --dashboard 8765 -- <mcp-server-komutu> [argümanlar...]
 ```
 
-## Shell & CLI Guard
+### Shell & CLI Guard (v0.3.0)
 
 Shell benzeri MCP araçlarının (`bash`, `powershell`, `exec`, `run_command` vb.)
 komutları token'lara ayrılarak incelenir. Komut içindeki kanonik yollar da
@@ -96,24 +98,19 @@ reddedilir. Taint'li komut zincirleri/yönlendirmeleri de denetlenir. HITL
 isteklerinde ikili adı, çıkarılan yollar, zincirleme bilgisi ve anlaşılır neden
 gösterilir.
 
-## v0.3.0
+### IT-Friendly Web HITL Decision Support (v0.3.0)
 
-- **Cross-Server Taint Sharing & Provenance Trail:** Aynı SQLite veritabanını
-  kullanan `intentguard wrap` süreçleri taint seviyelerini TTL süresi boyunca
-  paylaşır ve kaynak sunucu/araç/yol bilgisini provenance olarak kaydeder.
-  `--server-name` okunabilir sunucu adı sağlar; varsayılan TTL 1800 saniyedir.
-- **Shell / Command Semantic Guard:** `shlex` tabanlı çözümleme komut ikilisini,
-  yol argümanlarını ve pipe/yönlendirme gibi zincirleme işlemleri belirler.
-  Korunan yollar ve hassas dosya kuralları kabuk komutları için de uygulanır.
-- **IT-Friendly Web HITL Decision Support:** Risk rozetleri, üç parçalı insan
-  dili özeti, kritik parametreler ve son beş etkinliğin oturum zaman çizelgesi
-  onay kararını destekler. Filtrelenebilir Denetim Geçmişi sekmesi karar ve
-  sunucu adına göre arama sunar; yüksek riskli izinlerde iki adımlı onay ister.
-- **MCP Config Automation & Audit Verification:** `intentguard install` ve
-  `intentguard uninstall`, Claude Desktop/Cursor (`mcpServers`) ve VS Code
-  (`servers`) JSON yapılandırmalarını yedekleyip sarmalar veya geri yükler.
-  `intentguard audit verify`, SQLite denetim kayıtlarının SHA-256 hash zincirini
-  doğrular.
+Risk rozetleri, üç parçalı insan dili özeti, kritik parametreler ve son beş
+etkinliğin oturum zaman çizelgesi onay kararını destekler. Filtrelenebilir
+Denetim Geçmişi sekmesi karar ve sunucu adına göre arama sunar; yüksek riskli
+izinlerde yanlış tıklamayı önlemek için iki adımlı onay ister.
+
+### Yapılandırma otomasyonu ve audit doğrulaması (v0.3.0)
+
+`intentguard install` ve `intentguard uninstall`, Claude Desktop/Cursor
+(`mcpServers`) ve VS Code (`servers`) JSON yapılandırmalarını yedekleyip
+sarmalar veya geri yükler. `intentguard audit verify`, SQLite denetim
+kayıtlarının SHA-256 hash zincirini doğrular.
 
 ```console
 intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml
@@ -220,16 +217,17 @@ güvenli biçimde reddedilir. `npx` örneği için Node.js/npm kurulu olmalı ve
 ### VS Code MCP yapılandırması
 
 `.vscode/mcp.json` içine aşağıdaki sunucu tanımını ekleyebilir veya depodaki
-örneği kullanabilirsiniz:
+örneği kullanabilirsiniz. Önce `pip install intentguard-mcp` ile kurun ve
+VS Code'un `intentguard` komutunu PATH üzerinden bulabildiğini doğrulayın:
 
 ```json
 {
   "servers": {
     "intentguard-fs": {
       "type": "stdio",
-      "command": "python",
+      "command": "intentguard",
       "args": [
-        "-m", "intentguard.cli", "wrap", "--dashboard", "8765", "--",
+        "wrap", "--dashboard", "8765", "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem",
         "${workspaceFolder}"
       ]
@@ -238,9 +236,12 @@ güvenli biçimde reddedilir. `npx` örneği için Node.js/npm kurulu olmalı ve
 }
 ```
 
-VS Code'un `python` komutunu IntentGuard'ın kurulu olduğu ortama çözebildiğini
-doğrulayın. Bu yapılandırma örneği Node.js üzerinden filesystem MCP sunucusunu
-başlatır; npm paketini ilk çalıştırmada indirebilir.
+Dashboard `127.0.0.1:8765` üzerinde dinler; portun boş olduğundan emin olun.
+Bu yapılandırma örneği Node.js üzerinden filesystem MCP sunucusunu başlatır;
+npm paketini ilk çalıştırmada indirebilir. `intentguard` PATH'te değilse
+`command: "python"` ve `"-m", "intentguard.cli"` biçimini kullanabilir; tek
+seferlik çalıştırma için `uvx --from intentguard-mcp intentguard wrap ...`
+seçeneği de vardır.
 
 ### Denetim ve demo
 

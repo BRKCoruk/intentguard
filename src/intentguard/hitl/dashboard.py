@@ -21,7 +21,7 @@ from urllib.request import Request as URLRequest, urlopen
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from intentguard.storage.audit_db import AuditDB
 
@@ -47,14 +47,14 @@ h2{font-size:14px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted
 .session{padding:12px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;
 gap:12px}.session:first-child{border-top:0}.id{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .badge{font-size:11px;font-weight:700;border-radius:999px;padding:4px 8px;white-space:nowrap}
-.CLEAN,.ALLOW{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
-.SECRET_TAINT,.DENY{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px 100px 1fr;
+.CLEAN,.ALLOW,.ALLOW_ONCE,.DECLASSIFIED{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
+.SECRET_TAINT,.DENY,.DENIED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px 100px 1fr;
 gap:12px;padding:11px 0;border-top:1px solid var(--line);align-items:start}.event:first-child{border-top:0}
 .reason{color:var(--muted);overflow-wrap:anywhere}.empty{color:var(--muted);padding:10px 0}
 .pending{margin-bottom:18px}.approval{border:1px solid #55451e;border-radius:10px;padding:16px;margin-top:12px;
 background:linear-gradient(130deg,#241f19,#171c2a)}.approval-head{display:flex;justify-content:space-between;
 align-items:center;gap:12px}.approval-meta{color:var(--muted);font-size:13px;margin:8px 0}
-.approval-reason{color:#f3d996;margin:10px 0}.approval pre{white-space:pre-wrap;overflow-wrap:anywhere;
+.approval-reason{color:#f3d996;margin:10px 0}.schema-change{margin-top:12px}.approval pre{white-space:pre-wrap;overflow-wrap:anywhere;
 max-height:220px;overflow:auto;background:#0a0e19;border:1px solid var(--line);padding:12px;border-radius:8px;
 font:12px/1.5 ui-monospace,monospace;color:#d4def0}.approval-actions{display:flex;gap:9px;margin-top:12px}
 button{border:0;border-radius:8px;padding:8px 14px;font-weight:700;cursor:pointer}
@@ -96,23 +96,45 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
  card.append(el('div','approval-meta',`Taint state: ${a.taint_state}`));
  card.append(el('div','approval-reason',a.reason));
  const params=el('pre','',JSON.stringify(a.arguments,null,2));card.append(params);
- const actions=el('div','approval-actions'),approve=el('button','approve','Approve'),deny=el('button','deny','Deny');
- approve.type='button';deny.type='button';actions.append(approve,deny);card.append(actions);approvals.append(card);
+ const actions=el('div','approval-actions'),approve=el('button','approve','Approve Once'),
+ deny=el('button','deny','Deny'),buttons=[approve,deny];
+ approve.type='button';deny.type='button';actions.append(approve);
+ if(a.available_decisions&&a.available_decisions.includes('DECLASSIFY')){
+  const declassify=el('button','approve','Approve & Declassify');declassify.type='button';
+  actions.append(declassify);buttons.push(declassify);
+  declassify.addEventListener('click',()=>sendDecision('DECLASSIFY'))}
+ if(a.available_decisions&&a.available_decisions.includes('APPROVE_REPIN')){
+  const repin=el('button','approve','Approve & Re-pin');repin.type='button';
+  actions.append(repin);buttons.push(repin);
+  repin.addEventListener('click',()=>sendDecision('APPROVE_REPIN'))}
+ actions.append(deny);card.append(actions);approvals.append(card);
+ if(a.old_schema&&a.new_schema){
+  const diff=el('div','schema-diff');
+  for(const key of ['description','inputSchema']){
+   if(JSON.stringify(a.old_schema[key])===JSON.stringify(a.new_schema[key]))continue;
+   const section=el('section','schema-change'),title=el('strong','',key);
+   section.append(title,el('div','approval-meta','Pinned version'),
+    el('pre','',JSON.stringify(a.old_schema[key]??null,null,2)),
+    el('div','approval-meta','Candidate version'),
+    el('pre','',JSON.stringify(a.new_schema[key]??null,null,2)));
+   diff.append(section)}
+  card.append(diff)}
  const updateTimer=()=>{const left=Math.max(0,Math.ceil((Date.parse(a.expires_at)-Date.now())/1000));
  timer.textContent=`Auto-deny in ${left}s`};
  updateTimer();timers.set(a.approval_id,setInterval(updateTimer,1000));
- const sendDecision=async decision=>{approve.disabled=true;deny.disabled=true;
+ const sendDecision=async decision=>{for(const button of buttons)button.disabled=true;
  try{const response=await fetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decision`,{
  method:'POST',headers:{'Content-Type':'application/json','X-IntentGuard-Token':csrf},
  body:JSON.stringify({decision})});
  if(!response.ok)throw new Error(`Decision rejected (${response.status})`);
- }catch(error){timer.textContent=error.message;approve.disabled=false;deny.disabled=false}};
- approve.addEventListener('click',()=>sendDecision('approve'));deny.addEventListener('click',()=>sendDecision('deny'))}
+ }catch(error){timer.textContent=error.message;for(const button of buttons)button.disabled=false}};
+ approve.addEventListener('click',()=>sendDecision('ALLOW_ONCE'));
+ deny.addEventListener('click',()=>sendDecision('DENY'))}
 function showApprovals(items){for(const timer of timers.values())clearInterval(timer);timers.clear();
  approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty','No pending approvals'));return}
  for(const item of items)addApproval(item)}
-async function refresh(){const [s,e]=await Promise.all([fetch('/api/state'),fetch('/api/events')]);
- showSessions((await s.json()).sessions);showEvents((await e.json()).events)}
+async function refresh(){const [s,e,a]=await Promise.all([fetch('/api/state'),fetch('/api/events'),fetch('/api/approvals')]);
+ showSessions((await s.json()).sessions);showEvents((await e.json()).events);showApprovals((await a.json()).approvals)}
 const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(csrf)}`);
 ws.onopen=()=>{document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent='Live'};
 ws.onclose=()=>{document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent='Reconnecting';setTimeout(()=>location.reload(),2500)};
@@ -132,10 +154,23 @@ class ApprovalSubmission(BaseModel):
     taint_state: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"]
     reason: str = Field(min_length=1, max_length=4096)
     timeout_sec: int = Field(ge=1, le=3600)
+    server_id: str | None = None
+    candidate_hash: str | None = None
+    old_schema: dict[str, object] | None = None
+    new_schema: dict[str, object] | None = None
 
 
 class ApprovalDecision(BaseModel):
-    decision: Literal["approve", "deny"]
+    decision: Literal["ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN", "DENY"]
+
+    @field_validator("decision", mode="before")
+    @classmethod
+    def support_legacy_decisions(cls, value: object) -> object:
+        if value == "approve":
+            return "ALLOW_ONCE"
+        if value == "deny":
+            return "DENY"
+        return value
 
 
 class DashboardEvent(BaseModel):
@@ -143,10 +178,23 @@ class DashboardEvent(BaseModel):
     session_id: str = Field(min_length=1, max_length=256)
     state: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
     tool_name: str | None = Field(default=None, max_length=256)
-    decision: Literal["ALLOW", "DENY", "ASK_USER"] | None = None
+    decision: Literal[
+        "ALLOW",
+        "DENY",
+        "ASK_USER",
+        "ALLOW_ONCE",
+        "DECLASSIFIED",
+        "DENIED",
+        "APPROVE_REPIN",
+        "TOOL_SCHEMA_DRIFT",
+        "TOOL_SCHEMA_DRIFT_DENIED",
+        "TOOL_SCHEMA_REPINNED",
+    ] | None = None
     reason: str | None = Field(default=None, max_length=4096)
     resource_uri: str | None = Field(default=None, max_length=4096)
     record_audit: bool = True
+    state_before: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
+    state_after: Literal["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"] | None = None
 
 
 @dataclass
@@ -163,23 +211,50 @@ class PendingApproval:
     future: asyncio.Future[str]
     timeout_task: asyncio.Task[None] | None = None
     waiters: int = 0
+    audit_recorded: bool = False
+    server_id: str | None = None
+    candidate_hash: str | None = None
+    old_schema: dict[str, object] | None = None
+    new_schema: dict[str, object] | None = None
 
     def public_data(self) -> dict[str, object]:
-        return {
+        if self.reason == "TOOL_SCHEMA_DRIFT":
+            decisions = ["ALLOW_ONCE", "APPROVE_REPIN", "DENY"]
+        else:
+            decisions = ["ALLOW_ONCE", "DENY"]
+            if self.taint_state == "UNTRUSTED_INPUT":
+                decisions.insert(1, "DECLASSIFY")
+        data: dict[str, object] = {
             "approval_id": self.approval_id,
             "session_id": self.session_id,
             "tool_name": self.tool_name,
             "arguments": self.arguments,
             "taint_state": self.taint_state,
+            "available_decisions": decisions,
             "reason": self.reason,
             "timeout_sec": self.timeout_sec,
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
         }
+        if self.server_id is not None:
+            data["server_id"] = self.server_id
+        if self.candidate_hash is not None:
+            data["candidate_hash"] = self.candidate_hash
+        if self.old_schema is not None:
+            data["old_schema"] = self.old_schema
+        if self.new_schema is not None:
+            data["new_schema"] = self.new_schema
+        return data
 
 
 class DashboardUnavailable(ConnectionError):
     """The dashboard approval API could not be reached."""
+
+
+@dataclass(frozen=True)
+class ApprovalResult:
+    decision: str
+    audit_recorded: bool
 
 
 class DashboardApprovalClient:
@@ -218,7 +293,7 @@ class DashboardApprovalClient:
         except (OSError, ValueError) as error:
             raise DashboardUnavailable("Could not publish an event to the dashboard.") from error
 
-    async def request_approval(self, payload: dict[str, object]) -> bool:
+    async def request_approval(self, payload: dict[str, object]) -> ApprovalResult:
         approval_id = str(payload["approval_id"])
         try:
             await asyncio.to_thread(
@@ -241,16 +316,24 @@ class DashboardApprovalClient:
                 self.timeout_sec + 5,
             )
         except (OSError, ValueError):
-            await self._best_effort_deny(approval_id)
-            return False
-        approved = result.get("decision") == "approve"
+            audited = await self._best_effort_deny(approval_id)
+            return ApprovalResult("DENY", audited)
+        decision = result.get("decision")
+        audit_recorded = result.get("audit_recorded") == "true"
         session_id = payload.get("session_id")
         tool_name = payload.get("tool_name")
-        if isinstance(session_id, str) and isinstance(tool_name, str):
-            decision = "ALLOW" if approved else "DENY"
-            key = (session_id, tool_name, decision)
+        if audit_recorded and isinstance(session_id, str) and isinstance(tool_name, str):
+            audit_decision = {
+                "ALLOW_ONCE": "ALLOW_ONCE",
+                "DECLASSIFY": "DECLASSIFIED",
+                "APPROVE_REPIN": "APPROVE_REPIN",
+                "DENY": "DENIED",
+            }.get(decision, "DENIED")
+            key = (session_id, tool_name, audit_decision)
             self._approval_decisions[key] = self._approval_decisions.get(key, 0) + 1
-        return approved
+        if decision in {"ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN", "DENY"}:
+            return ApprovalResult(decision, audit_recorded)
+        return ApprovalResult("DENY", audit_recorded)
 
     @staticmethod
     def _decision_key(
@@ -269,7 +352,7 @@ class DashboardApprovalClient:
             return None
         return session_id, tool_name, decision
 
-    async def _best_effort_deny(self, approval_id: str) -> None:
+    async def _best_effort_deny(self, approval_id: str) -> bool:
         try:
             await asyncio.to_thread(
                 self._request_json,
@@ -278,12 +361,13 @@ class DashboardApprovalClient:
                 {"decision": "deny"},
                 2,
             )
+            return True
         except (OSError, ValueError):
             sys.stderr.write(
                 "IntentGuard dashboard: could not submit fail-closed approval cancellation.\n"
             )
             sys.stderr.flush()
-            return
+            return False
 
     def _request_json(
         self,
@@ -386,6 +470,8 @@ class DashboardHub:
                 "decision": record.decision,
                 "reason": record.reason,
                 "session_state": record.session_state,
+                "session_state_before": record.session_state_before,
+                "session_state_after": record.session_state_after,
             }
             for record in records
         ]
@@ -440,6 +526,10 @@ class DashboardHub:
                 created_at=now,
                 expires_at=now + timedelta(seconds=submission.timeout_sec),
                 future=future,
+                server_id=submission.server_id,
+                candidate_hash=submission.candidate_hash,
+                old_schema=submission.old_schema,
+                new_schema=submission.new_schema,
             )
             with AuditDB(self.database_path) as database:
                 database.record_approval_request(
@@ -464,40 +554,64 @@ class DashboardHub:
     async def resolve_approval(
         self, approval_id: str, decision: str, reason: str | None = None
     ) -> bool | None:
-        if decision not in {"approve", "deny"}:
-            raise ValueError("Approval decision must be 'approve' or 'deny'.")
+        decision = {"approve": "ALLOW_ONCE", "deny": "DENY"}.get(decision, decision)
+        if decision not in {"ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN", "DENY"}:
+            raise ValueError(
+                "Approval decision must be ALLOW_ONCE, DECLASSIFY, APPROVE_REPIN, or DENY."
+            )
         async with self._approval_lock:
             approval = self._approvals.get(approval_id)
             if approval is None:
                 return None
             if approval.future.done():
                 return False
+            if decision == "DECLASSIFY" and approval.reason == "TOOL_SCHEMA_DRIFT":
+                raise ValueError(
+                    "Schema drift approvals cannot declassify the session."
+                )
+            if decision == "APPROVE_REPIN" and (
+                approval.reason != "TOOL_SCHEMA_DRIFT"
+                or approval.server_id is None
+                or approval.candidate_hash is None
+            ):
+                raise ValueError("Re-pinning is only valid for a pending schema drift.")
             requested_decision = decision
             resolution_reason = reason or (
                 "Approved through the local dashboard."
-                if decision == "approve"
+                if decision in {"ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN"}
                 else "Rejected through the local dashboard."
             )
             try:
                 with AuditDB(self.database_path) as database:
                     persisted = database.resolve_approval(
-                        approval_id, decision, resolution_reason
+                        approval_id,
+                        decision,
+                        resolution_reason,
+                        server_id=approval.server_id,
+                        candidate_hash=approval.candidate_hash,
                     )
             except sqlite3.Error as error:
                 persisted = False
-                decision = "deny"
+                decision = "DENY"
                 resolution_reason = "Audit storage failed; approval denied."
                 sys.stderr.write(
                     f"IntentGuard dashboard: could not persist approval decision: {error}\n"
                 )
                 sys.stderr.flush()
             if not persisted:
-                decision = "deny"
-                if requested_decision == "approve":
+                decision = "DENY"
+                if requested_decision != "DENY":
                     resolution_reason = (
                         "Approval could not be durably recorded; request denied."
                     )
+            approval.audit_recorded = persisted
             approval.future.set_result(decision)
+            resolved_state = (
+                "CLEAN"
+                if decision == "DECLASSIFY" and persisted
+                else approval.taint_state
+            )
+            self._sessions[approval.session_id] = resolved_state
             timeout_task = approval.timeout_task
             if timeout_task is not None and timeout_task is not asyncio.current_task():
                 timeout_task.cancel()
@@ -509,7 +623,7 @@ class DashboardHub:
                 "tool_name": approval.tool_name,
                 "decision": decision,
                 "reason": resolution_reason,
-                "state": approval.taint_state,
+                "state": resolved_state,
             }
         )
         return persisted
@@ -522,7 +636,11 @@ class DashboardHub:
             approval.waiters += 1
         try:
             decision = await asyncio.shield(approval.future)
-            return {"approval_id": approval_id, "decision": decision}
+            return {
+                "approval_id": approval_id,
+                "decision": decision,
+                "audit_recorded": str(approval.audit_recorded).lower(),
+            }
         finally:
             async with self._approval_lock:
                 approval.waiters -= 1
@@ -532,7 +650,7 @@ class DashboardHub:
     async def _expire_approval(self, approval_id: str, timeout_sec: int) -> None:
         await asyncio.sleep(timeout_sec)
         await self.resolve_approval(
-            approval_id, "deny", "Approval timed out; request denied."
+            approval_id, "DENY", "Approval timed out; request denied."
         )
 
     def snapshot(self) -> dict[str, object]:
@@ -572,6 +690,10 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
     async def audit_events() -> dict[str, object]:
         return {"events": hub.recent_events()}
 
+    @app.get("/api/approvals")
+    async def pending_approvals() -> dict[str, object]:
+        return {"approvals": hub.pending_approvals()}
+
     @app.post("/api/events", status_code=202)
     async def publish_event(event: DashboardEvent) -> dict[str, str]:
         payload = event.model_dump(exclude_none=True)
@@ -593,7 +715,9 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                         event.tool_name,
                         event.decision,
                         event.reason,
-                        event.state,
+                        event.state_after or event.state,
+                        event.state_before or event.state,
+                        event.state_after or event.state,
                     )
         await hub.publish_event(payload)
         return {"status": "accepted"}
@@ -619,7 +743,12 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
     async def decide_approval(
         approval_id: str, decision: ApprovalDecision
     ) -> dict[str, str]:
-        resolved = await hub.resolve_approval(approval_id, decision.decision)
+        try:
+            resolved = await hub.resolve_approval(approval_id, decision.decision)
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         if resolved is None:
             raise HTTPException(status_code=404, detail="Approval request not found.")
         if not resolved:

@@ -44,5 +44,7 @@ class TaintStateMachine:
     def declassify(self, scope: str, user_approved: bool) -> None:
         if not user_approved:
             raise PermissionError("User approval is required to declassify tainted state.")
+        if self.get_state(scope) == TaintState.SECRET_TAINT:
+            raise PermissionError("SECRET_TAINT sessions cannot be declassified.")
         self._states[scope] = TaintState.CLEAN
         self._reasons[scope] = ["Taint cleared with explicit user approval."]

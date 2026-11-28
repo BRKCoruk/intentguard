@@ -36,7 +36,9 @@ class TtyPrompt:
 
         close_output = output_stream is not input_stream
         try:
-            output_stream.write(f"IntentGuard approval required: {reason}\nAllow? [y/N] ")
+            output_stream.write(
+                f"IntentGuard approval required: {reason}\nApprove once? [y/N] "
+            )
             output_stream.flush()
             answer = input_stream.readline()
             return answer.strip().lower() in {"y", "yes"}
@@ -51,7 +53,4 @@ class TtyPrompt:
         scope: str,
         state: TaintStateMachine,
     ) -> bool:
-        approved = await asyncio.to_thread(self._ask, reason)
-        if approved:
-            state.declassify(scope, user_approved=True)
-        return approved
+        return await asyncio.to_thread(self._ask, reason)

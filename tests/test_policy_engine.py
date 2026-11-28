@@ -82,3 +82,21 @@ def test_default_policy_yaml_loads_network_and_interpreter_rules(tmp_path: Path)
 
     assert network == Decision.ASK_USER
     assert inline_code == Decision.ASK_USER
+
+
+def test_default_policy_protects_policy_and_audit_paths_in_clean_state(
+    tmp_path: Path,
+) -> None:
+    engine = PolicyEngine(tmp_path)
+
+    for path in (
+        tmp_path / "policies" / "default_policy.yaml",
+        tmp_path / ".intentguard" / "audit.sqlite3",
+    ):
+        for action in ("write_file", "edit_file", "move_file", "delete_file"):
+            decision, _ = engine.evaluate(
+                PolicyRequest(scope="clean", action=action, path=str(path))
+            )
+            assert decision == Decision.DENY
+
+    assert engine.state.get_state("clean") == TaintState.CLEAN

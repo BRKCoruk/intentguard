@@ -18,7 +18,7 @@ from intentguard.proxy.interceptor import (
     DashboardApprovalRequester,
     MCPInterceptor,
 )
-from intentguard.storage.audit_db import AuditDB
+from intentguard.storage.audit_db import AuditDB, server_id_for_command
 
 
 def _reject_json_constant(value: str) -> None:
@@ -124,6 +124,7 @@ async def run_stdio_proxy(
         prompt=prompt,
         event_publisher=event_publisher,
         dashboard_approval=dashboard_approval,
+        server_id=server_id_for_command(command),
     )
     queue: asyncio.Queue[bytes | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from intentguard.engine.canary import CanaryStore
-from intentguard.engine.canonicalizer import canonicalize_path, is_sensitive_path
+from intentguard.engine.canonicalizer import (
+    canonicalize_path,
+    is_sensitive_path,
+    matches_path_patterns,
+)
 from intentguard.engine.shell_ast import analyze_shell
 from intentguard.engine.state import TaintState, TaintStateMachine
 
@@ -21,15 +25,22 @@ class Decision(str, Enum):
     ASK_USER = "ASK_USER"
 
 
+class ToolPinningConfig(BaseModel):
+    enabled: bool = True
+    on_drift: Literal["ASK_USER", "DENY"] = "ASK_USER"
+
+
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    protected_paths: list[str] = Field(default_factory=list)
     sensitive_file_patterns: list[str] = Field(default_factory=list)
     untrusted_patterns: list[str] = Field(default_factory=list)
     external_network_tools: list[str] = Field(default_factory=list)
     risky_commands: list[str] = Field(default_factory=list)
     shell_interpreters: dict[str, list[str]] = Field(default_factory=dict)
     deny_workspace_escape: bool = True
+    tool_pinning: ToolPinningConfig = Field(default_factory=ToolPinningConfig)
 
 
 class PolicyRequest(BaseModel):
@@ -86,6 +97,14 @@ class PolicyEngine:
             path_result = canonicalize_path(request.path, self.workspace)
             if self.config.deny_workspace_escape and not path_result.allowed:
                 return Decision.DENY, path_result.reason
+            if request.action in {"write_file", "edit_file", "move_file", "delete_file"} and (
+                matches_path_patterns(
+                    path_result.canonical_path,
+                    self.workspace,
+                    self.config.protected_paths,
+                )
+            ):
+                return Decision.DENY, "Target path is protected by policy."
             if request.action == "read_file" and is_sensitive_path(
                 path_result.canonical_path, self.config.sensitive_file_patterns
             ):

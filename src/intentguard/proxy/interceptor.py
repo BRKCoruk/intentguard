@@ -11,25 +11,36 @@ from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 from urllib.parse import unquote, urlparse
 
-from intentguard.engine.canonicalizer import canonicalize_path, is_sensitive_path
+from intentguard.engine.canonicalizer import (
+    canonicalize_path,
+    is_sensitive_path,
+    matches_path_patterns,
+)
 from intentguard.engine.policy_engine import Decision, PolicyEngine, PolicyRequest
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
-from intentguard.hitl.dashboard import DashboardUnavailable
+from intentguard.hitl.dashboard import ApprovalResult, DashboardUnavailable
 from intentguard.hitl.tty_prompt import TtyPrompt
-from intentguard.storage.audit_db import AuditDB
+from intentguard.storage.audit_db import (
+    AuditDB,
+    ToolPinRecord,
+    canonical_tool_schema,
+    server_id_for_command,
+)
 
 
 class ApprovalPrompt(Protocol):
     async def confirm(
         self, reason: str, scope: str, state: TaintStateMachine
-    ) -> bool: ...
+    ) -> bool | str: ...
 
 
 class DashboardApprovalRequester(Protocol):
     timeout_sec: int
 
-    async def request_approval(self, payload: dict[str, object]) -> bool: ...
+    async def request_approval(
+        self, payload: dict[str, object]
+    ) -> ApprovalResult | bool | str: ...
 
 
 @dataclass(frozen=True)
@@ -55,6 +66,7 @@ class MCPInterceptor:
         prompt: ApprovalPrompt | None = None,
         event_publisher: Callable[[dict[str, object]], Awaitable[None]] | None = None,
         dashboard_approval: DashboardApprovalRequester | None = None,
+        server_id: str | None = None,
     ) -> None:
         self.engine = engine
         self.workspace = Path(workspace)
@@ -64,12 +76,19 @@ class MCPInterceptor:
         self.prompt = prompt or TtyPrompt()
         self.event_publisher = event_publisher
         self.dashboard_approval = dashboard_approval
+        self.server_id = server_id or server_id_for_command()
         self.pending: dict[str | int, PendingToolCall] = {}
+        self.pending_tool_lists: set[str | int] = set()
 
     async def handle_client_message(
         self, message: dict[str, object]
     ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
         method = message.get("method")
+        if method == "tools/list":
+            request_id = message.get("id")
+            if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+                self.pending_tool_lists.add(request_id)
+            return message, None
         if method == "tools/call":
             return await self._handle_tool_call(message)
         if method == "resources/read":
@@ -115,6 +134,15 @@ class MCPInterceptor:
                         request_id, tool_name, resolution.reason
                     )
                     return None, rejection
+                if matches_path_patterns(
+                    resolution.canonical_path,
+                    self.workspace,
+                    self.engine.config.protected_paths,
+                ):
+                    rejection = await self._record_rejection(
+                        request_id, tool_name, "Target path is protected by policy."
+                    )
+                    return None, rejection
 
         if (
             isinstance(request_id, (str, int))
@@ -141,7 +169,24 @@ class MCPInterceptor:
             )
             return None, self._error_response(request_id, -32600, duplicate_reason)
 
+        drift_pin: ToolPinRecord | None = None
+        if self.engine.config.tool_pinning.enabled and operation == "tool_call":
+            observed_pin = self.audit_db.get_tool_pin(self.server_id, tool_name)
+            if observed_pin is not None and observed_pin.status == "DRIFT_DETECTED":
+                if self.engine.config.tool_pinning.on_drift == "DENY":
+                    rejection = await self._record_rejection(
+                        request_id,
+                        tool_name,
+                        "Tool schema drift detected; blocked by policy.",
+                        audit_decision="TOOL_SCHEMA_DRIFT_DENIED",
+                    )
+                    return None, rejection
+                drift_pin = observed_pin
+
         state_at_request = self.engine.state.get_state(self.scope)
+        state_before_decision = state_at_request
+        approval_choice: str | None = None
+        approval_audited = False
         policy_action = operation if operation in {"read_file", "write_file"} else "tool_call"
         policy_path = path
         if operation == "read_file":
@@ -174,37 +219,108 @@ class MCPInterceptor:
                 command=command,
             )
         )
-        if operation == "write_file" and state_at_request != TaintState.CLEAN:
-            decision = Decision.ASK_USER
-            reason = "Writing files from tainted state requires explicit approval."
-
+        if drift_pin is not None and decision != Decision.DENY:
+            drift_reason = "TOOL_SCHEMA_DRIFT"
+            drift_info = self._tool_schema_drift(drift_pin)
+            drift_choice, drift_audited = await self._request_user_approval(
+                drift_reason,
+                tool_name,
+                arguments,
+                schema_drift=drift_info,
+            )
+            if drift_choice not in {"ALLOW_ONCE", "APPROVE_REPIN", "DENY"}:
+                drift_choice = "DENY"
+            if drift_choice == "DENY":
+                decision = Decision.DENY
+                reason = "User denied the tool schema drift."
+                approval_choice = drift_choice
+                approval_audited = drift_audited
+            else:
+                if drift_choice == "APPROVE_REPIN" and not drift_audited:
+                    repinned = self.audit_db.repin_tool_schema(
+                        self.server_id,
+                        tool_name,
+                        drift_pin.candidate_hash or "",
+                        self.scope,
+                        state_at_request.name,
+                    )
+                    if not repinned:
+                        decision = Decision.DENY
+                        reason = "Tool schema candidate changed before it could be re-pinned."
+                        approval_choice = "DENY"
+                        approval_audited = False
+                    else:
+                        await self._record_approval_choice(
+                            drift_choice,
+                            tool_name,
+                            drift_reason,
+                            state_at_request.name,
+                        )
+                        drift_audited = True
+                if decision != Decision.DENY and decision == Decision.ASK_USER:
+                    if not drift_audited:
+                        await self._record_approval_choice(
+                            drift_choice,
+                            tool_name,
+                            drift_reason,
+                            state_at_request.name,
+                        )
+                    approval_choice = None
+                    approval_audited = False
+                    state_before_decision = self.engine.state.get_state(self.scope)
+                elif decision != Decision.DENY:
+                    approval_choice = drift_choice
+                    approval_audited = drift_audited
         if decision == Decision.ASK_USER:
-            approved = await self._request_user_approval(
+            state_before_decision = self.engine.state.get_state(self.scope)
+            approval_choice, approval_audited = await self._request_user_approval(
                 reason, tool_name, arguments
             )
-            if approved:
-                self.engine.state.declassify(self.scope, user_approved=True)
+            if approval_choice == "ALLOW_ONCE":
                 decision = Decision.ALLOW
-                reason = f"{reason} User approved."
+                reason = f"{reason} User approved this request once."
+            elif approval_choice == "DECLASSIFY":
+                try:
+                    self.engine.state.declassify(self.scope, user_approved=True)
+                except PermissionError as error:
+                    approval_choice = "DENY"
+                    decision = Decision.DENY
+                    reason = str(error)
+                else:
+                    decision = Decision.ALLOW
+                    reason = f"{reason} User approved and declassified the session."
             else:
                 decision = Decision.DENY
-                reason = f"{reason} User rejected or no terminal was available."
+                approval_choice = "DENY"
+                reason = f"{reason} User denied the request or approval was unavailable."
 
-        self.audit_db.record_decision(
-            self.scope,
-            tool_name,
-            decision.value,
-            reason,
-            self.engine.state.get_state(self.scope).name,
-        )
+        state_after_decision = self.engine.state.get_state(self.scope)
+        audit_decision = {
+            "ALLOW_ONCE": "ALLOW_ONCE",
+            "DECLASSIFY": "DECLASSIFIED",
+            "APPROVE_REPIN": "APPROVE_REPIN",
+            "DENY": "DENIED",
+        }.get(approval_choice, decision.value)
+        if not approval_audited:
+            self.audit_db.record_decision(
+                self.scope,
+                tool_name,
+                audit_decision,
+                reason,
+                state_after_decision.name,
+                state_before_decision.name,
+                state_after_decision.name,
+            )
         await self._publish_event(
             {
                 "type": "decision",
                 "session_id": self.scope,
                 "tool_name": tool_name,
-                "decision": decision.value,
+                "decision": audit_decision,
                 "reason": reason,
-                "state": self.engine.state.get_state(self.scope).name,
+                "state": state_after_decision.name,
+                "state_before": state_before_decision.name,
+                "state_after": state_after_decision.name,
             }
         )
         if decision == Decision.DENY:
@@ -301,34 +417,59 @@ class MCPInterceptor:
                 request_id, "resources/read", reason
             )
 
+        state_before_decision = self.engine.state.get_state(self.scope)
+        approval_choice: str | None = None
+        approval_audited = False
         if decision == Decision.ASK_USER:
-            approved = await self._request_user_approval(
+            state_before_decision = self.engine.state.get_state(self.scope)
+            approval_choice, approval_audited = await self._request_user_approval(
                 reason, "resources/read", {"uri": uri}
             )
-            if approved:
-                self.engine.state.declassify(self.scope, user_approved=True)
+            if approval_choice == "ALLOW_ONCE":
                 decision = Decision.ALLOW
-                reason = f"{reason} User approved."
+                reason = f"{reason} User approved this request once."
+            elif approval_choice == "DECLASSIFY":
+                try:
+                    self.engine.state.declassify(self.scope, user_approved=True)
+                except PermissionError as error:
+                    approval_choice = "DENY"
+                    decision = Decision.DENY
+                    reason = str(error)
+                else:
+                    decision = Decision.ALLOW
+                    reason = f"{reason} User approved and declassified the session."
             else:
                 decision = Decision.DENY
-                reason = f"{reason} User rejected or no terminal was available."
+                approval_choice = "DENY"
+                reason = f"{reason} User denied the request or approval was unavailable."
 
-        self.audit_db.record_decision(
-            self.scope,
-            "resources/read",
-            decision.value,
-            reason,
-            self.engine.state.get_state(self.scope).name,
-        )
+        state_after_decision = self.engine.state.get_state(self.scope)
+        audit_decision = {
+            "ALLOW_ONCE": "ALLOW_ONCE",
+            "DECLASSIFY": "DECLASSIFIED",
+            "DENY": "DENIED",
+        }.get(approval_choice, decision.value)
+        if not approval_audited:
+            self.audit_db.record_decision(
+                self.scope,
+                "resources/read",
+                audit_decision,
+                reason,
+                state_after_decision.name,
+                state_before_decision.name,
+                state_after_decision.name,
+            )
         await self._publish_event(
             {
                 "type": "decision",
                 "session_id": self.scope,
                 "tool_name": "resources/read",
                 "resource_uri": uri,
-                "decision": decision.value,
+                "decision": audit_decision,
                 "reason": reason,
-                "state": self.engine.state.get_state(self.scope).name,
+                "state": state_after_decision.name,
+                "state_before": state_before_decision.name,
+                "state_after": state_after_decision.name,
             }
         )
         if decision == Decision.DENY:
@@ -352,10 +493,17 @@ class MCPInterceptor:
         response_id = message.get("id")
         if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
             return message
+        if response_id in self.pending_tool_lists:
+            self.pending_tool_lists.discard(response_id)
+            if "error" not in message:
+                result = message.get("result")
+                tools = result.get("tools") if isinstance(result, dict) else None
+                if isinstance(tools, list):
+                    await self._observe_tool_list(tools)
+            return message
         pending = self.pending.pop(response_id, None)
         if pending is None or "error" in message:
             return message
-
         result = message.get("result")
         if not isinstance(result, dict) or result.get("isError") is True:
             return message
@@ -462,13 +610,99 @@ class MCPInterceptor:
         )
         return message
 
+    async def _observe_tool_list(self, tools: list[object]) -> None:
+        if not self.engine.config.tool_pinning.enabled:
+            return
+        for tool in tools:
+            if (
+                not isinstance(tool, dict)
+                or not isinstance(tool.get("name"), str)
+                or not tool["name"]
+            ):
+                continue
+            tool_name = tool["name"]
+            tool_hash, schema_json = canonical_tool_schema(tool)
+            pin, drift_started = self.audit_db.observe_tool_schema(
+                self.server_id, tool_name, tool_hash, schema_json
+            )
+            if pin.status != "DRIFT_DETECTED" or not drift_started:
+                continue
+            state = self.engine.state.get_state(self.scope).name
+            reason = f"Tool schema drift detected for '{tool_name}'."
+            self.audit_db.record_decision(
+                self.scope,
+                tool_name,
+                "TOOL_SCHEMA_DRIFT",
+                reason,
+                state,
+                state,
+                state,
+            )
+            await self._publish_event(
+                {
+                    "type": "decision",
+                    "session_id": self.scope,
+                    "tool_name": tool_name,
+                    "decision": "TOOL_SCHEMA_DRIFT",
+                    "reason": reason,
+                    "state": state,
+                    "state_before": state,
+                    "state_after": state,
+                }
+            )
+
+    @staticmethod
+    def _tool_schema_drift(pin: ToolPinRecord) -> dict[str, object]:
+        if pin.candidate_hash is None or pin.candidate_schema_json is None:
+            raise ValueError("Drifted tool pins require a candidate schema.")
+        return {
+            "server_id": pin.server_id,
+            "candidate_hash": pin.candidate_hash,
+            "old_schema": json.loads(pin.pinned_schema_json),
+            "new_schema": json.loads(pin.candidate_schema_json),
+        }
+
+    async def _record_approval_choice(
+        self, choice: str, tool_name: str, reason: str, state: str
+    ) -> None:
+        audit_decision = {
+            "ALLOW_ONCE": "ALLOW_ONCE",
+            "APPROVE_REPIN": "APPROVE_REPIN",
+            "DENY": "DENIED",
+        }[choice]
+        self.audit_db.record_decision(
+            self.scope,
+            tool_name,
+            audit_decision,
+            reason,
+            state,
+            state,
+            state,
+        )
+        await self._publish_event(
+            {
+                "type": "decision",
+                "session_id": self.scope,
+                "tool_name": tool_name,
+                "decision": audit_decision,
+                "reason": reason,
+                "state": state,
+                "state_before": state,
+                "state_after": state,
+            }
+        )
+
     async def _publish_event(self, event: dict[str, object]) -> None:
         if self.event_publisher is not None:
             await self.event_publisher(event)
 
     async def _request_user_approval(
-        self, reason: str, tool_name: str, arguments: dict[str, object]
-    ) -> bool:
+        self,
+        reason: str,
+        tool_name: str,
+        arguments: dict[str, object],
+        schema_drift: dict[str, object] | None = None,
+    ) -> tuple[str, bool]:
         if self.dashboard_approval is not None:
             request = {
                 "approval_id": uuid.uuid4().hex,
@@ -479,20 +713,42 @@ class MCPInterceptor:
                 "reason": reason,
                 "timeout_sec": self.dashboard_approval.timeout_sec,
             }
+            if schema_drift is not None:
+                request.update(schema_drift)
             try:
-                return await self.dashboard_approval.request_approval(request)
+                response = await self.dashboard_approval.request_approval(request)
+                if isinstance(response, ApprovalResult):
+                    return self._normalize_approval_decision(response.decision), (
+                        response.audit_recorded
+                    )
+                return self._normalize_approval_decision(response), False
             except DashboardUnavailable:
                 pass
-        return await self.prompt.confirm(reason, self.scope, self.engine.state)
+        response = await self.prompt.confirm(reason, self.scope, self.engine.state)
+        return self._normalize_approval_decision(response), False
+
+    @staticmethod
+    def _normalize_approval_decision(response: bool | str) -> str:
+        if response is True or response == "approve":
+            return "ALLOW_ONCE"
+        if response is False or response == "deny":
+            return "DENY"
+        if response in {"ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN", "DENY"}:
+            return response
+        return "DENY"
 
     async def _record_rejection(
-        self, request_id: object, tool_name: str, reason: str
+        self,
+        request_id: object,
+        tool_name: str,
+        reason: str,
+        audit_decision: str = Decision.DENY.value,
     ) -> dict[str, object] | None:
         state = self.engine.state.get_state(self.scope).name
         self.audit_db.record_decision(
             self.scope,
             tool_name,
-            Decision.DENY.value,
+            audit_decision,
             reason,
             state,
         )
@@ -501,7 +757,7 @@ class MCPInterceptor:
                 "type": "decision",
                 "session_id": self.scope,
                 "tool_name": tool_name,
-                "decision": Decision.DENY.value,
+                "decision": audit_decision,
                 "reason": reason,
                 "state": state,
             }

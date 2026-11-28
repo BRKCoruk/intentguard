@@ -23,8 +23,10 @@ riskleri azaltmayı hedefler:
   uygulanır. Yanıt içeriklerinden çıkarılan yüksek entropili sırlar Canary
   parmak izleri olarak izlenir.
 - **Kodlama ile gizleme:** Canary denetimi ham, ters çevrilmiş, Base64 ve Hex
-  varyantlarını kapsar; dışarı giden parametrelerde bu varyantların bulunması
-  engellenir.
+  varyantlarının yanı sıra görünmez Unicode temizliği, URL/query içinden yük
+  ayıklama ve sınırlı çok katmanlı çözümlemeyi kapsar.
+- **Araç şeması rug-pull saldırıları:** MCP araç açıklaması veya parametre
+  şeması değişirse değişiklik saptanır ve kullanıcı incelemesine sunulur.
 - **Komut enjeksiyonu:** Token tabanlı kabuk analizi pipe, subshell,
   yönlendirme, `eval` ve `python -c` / `node -e` gibi yorumlayıcı bayraklarını
   değerlendirir. Kirli oturumlarda ilgili riskli işlemler reddedilir.
@@ -36,6 +38,30 @@ yetkilerini ortadan kaldırmaz; politika, araç adları ve araç argümanları
 üzerinden denetim yapar. Bilinmeyen veya özel araçların semantiği otomatik olarak
 anlaşılamayabilir. Üretim ortamında MCP sunucusuna en az ayrıcalık verin ve
 politikaları kendi araçlarınızın şemasına göre gözden geçirin.
+
+## v0.2.0 Güvenlik Özellikleri
+
+- **Multi-Layer Canary & Obfuscation Detection:** Sıfır genişlikli Unicode
+  karakterleri normalize edilir; tam metin, URL query parametreleri ve gömülü
+  token adayları denetlenir. Sınırlı BFS çözücü (`max_depth=3`,
+  `max_variants=64`) zincirleme Base64, URL-encoding, Hex ve reverse
+  gizlemelerini açarak canary ve yüksek entropili sır eşleşmelerini arar.
+- **Self-Protection (`protected_paths`):** Hedef yollar kanonikleştirildikten
+  sonra politika kalıplarıyla eşleştirilir. `policies/**` ve
+  `.intentguard/**` yollarına yazma, düzenleme, taşıma ve silme işlemleri,
+  oturum `CLEAN` olsa bile reddedilir.
+- **Granular Web HITL (`Approve Once` vs `Approve & Declassify`):**
+  `Approve Once` yalnızca bekleyen çağrıya izin verir ve oturum taint'ini
+  değiştirmez. `Approve & Declassify`, yalnızca `UNTRUSTED_INPUT` oturumunda
+  taint'i temizler. `SECRET_TAINT` durumunda declassify hem arayüzden
+  sunulmaz hem de backend tarafından reddedilir.
+- **Tool Schema Pinning:** İlk `tools/list` yanıtındaki araç adı, açıklama,
+  parametre şeması ve varsa annotations kanonik JSON üzerinden SHA-256 ile
+  SQLite'a sabitlenir (TOFU). Sonraki değişiklikler `TOOL_SCHEMA_DRIFT` olarak
+  kaydedilir; Web HITL eski/yeni açıklama ve şema farkını göstererek
+  `Approve & Re-pin` veya `DENY` seçeneği sunar. Re-pin mevcut oturum taint'ini
+  temizlemez. `tool_pinning.on_drift`, varsayılan `ASK_USER` yanında katı
+  `DENY` modunu da destekler.
 
 ## Mimari
 
@@ -169,8 +195,9 @@ pytest -v
 Varsayılan kurallar [`policies/default_policy.yaml`](policies/default_policy.yaml)
 dosyasındadır. `protected_paths`, `sensitive_file_patterns`,
 `untrusted_patterns`, `external_network_tools`, `risky_commands` ve yorumlayıcı
-bayrakları buradan yapılandırılır. Varsayılan politika; politika ve denetim
-dizinlerini (`policies/**`, `.intentguard/**`) yazmaya karşı korur, hassas
+bayrakları ile `tool_pinning` davranışı buradan yapılandırılır. Varsayılan
+politika; politika ve denetim dizinlerini (`policies/**`, `.intentguard/**`)
+yazmaya karşı korur, hassas
 desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı dosyalarını,
 güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`, `attachments` ve
 `external` yollarını kapsar.
@@ -182,8 +209,13 @@ güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`, `attachments` ve
 | `DENY` | İstek hedefe iletilmez; istemciye JSON-RPC hata yanıtı verilir ve karar denetim kaydına yazılır. Canary eşleşmeleri ve taint'li oturumdaki dış ağ erişimi bu kapsamdadır. |
 
 Web üzerinden verilen açık onay, mevcut oturum kapsamındaki taint durumunu
-`declassify()` ile temizler ve onaylanan isteğin iletilmesine izin verir.
-Zaman aşımı veya dashboard erişilemezliği güvenli başarısızlıkla sonuçlanır.
+otomatik olarak temizlemez. `Approve Once` yalnızca bekleyen çağrıyı geçirir;
+sonraki çağrılar yeniden politika denetimine girer. `Approve & Declassify`
+yalnızca `UNTRUSTED_INPUT` durumunda oturumu `CLEAN` yapabilir; `SECRET_TAINT`
+hiçbir HITL onayıyla temizlenemez. Eski `approve` kararları güvenli varsayılan
+olarak `Approve Once` davranışına eşlenir. Şema drift onayı ayrıca
+`Approve & Re-pin` ile yalnızca gözlemlenen şemayı günceller. Zaman aşımı veya
+dashboard erişilemezliği güvenli başarısızlıkla sonuçlanır.
 Onay, MCP sunucusunun kendi dosya sistemi veya ağ yetkilerini genişletmemelidir;
 MCP sunucularını mümkün olan en dar yetkilerle çalıştırın.
 

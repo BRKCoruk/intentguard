@@ -2,6 +2,10 @@ protected_paths:
   - "policies/**"
   - ".intentguard/**"
 
+tool_pinning:
+  enabled: true
+  on_drift: ASK_USER
+
 sensitive_file_patterns:
   - "*.env*"
   - "*.pem"

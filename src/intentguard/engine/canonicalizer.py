@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,4 +83,29 @@ def is_sensitive_path(path: str | os.PathLike[str], patterns: list[str], home: s
                     return True
             except ValueError:
                 continue
+    return False
+
+
+def matches_path_patterns(
+    canonical_path: str | os.PathLike[str],
+    workspace: str | os.PathLike[str],
+    patterns: list[str],
+) -> bool:
+    """Match configured globs against a canonical path or its workspace-relative path."""
+    normalized_path = os.path.normcase(os.path.normpath(os.fspath(canonical_path))).replace(
+        os.sep, "/"
+    )
+    try:
+        relative_path = os.path.relpath(os.fspath(canonical_path), os.fspath(workspace))
+    except ValueError:
+        relative_path = os.fspath(canonical_path)
+    normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(
+        os.sep, "/"
+    )
+    for configured in patterns:
+        pattern = os.path.normcase(configured).replace("\\", "/")
+        if fnmatch.fnmatchcase(normalized_path, pattern) or fnmatch.fnmatchcase(
+            normalized_relative, pattern
+        ):
+            return True
     return False

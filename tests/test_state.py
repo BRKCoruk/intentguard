@@ -13,7 +13,7 @@ def test_taint_transitions_are_monotonic_and_scope_isolated() -> None:
     assert state.get_state("session-b") == TaintState.CLEAN
 
 
-def test_declassify_requires_approval_and_only_clears_selected_scope() -> None:
+def test_declassify_requires_approval_and_only_clears_untrusted_scope() -> None:
     state = TaintStateMachine()
     state.mark_secret("session-a")
     state.mark_untrusted("session-b")
@@ -21,6 +21,11 @@ def test_declassify_requires_approval_and_only_clears_selected_scope() -> None:
     with pytest.raises(PermissionError):
         state.declassify("session-a", user_approved=False)
 
-    state.declassify("session-a", user_approved=True)
-    assert state.get_state("session-a") == TaintState.CLEAN
+    with pytest.raises(PermissionError, match="SECRET_TAINT"):
+        state.declassify("session-a", user_approved=True)
+
+    assert state.get_state("session-a") == TaintState.SECRET_TAINT
     assert state.get_state("session-b") == TaintState.UNTRUSTED_INPUT
+
+    state.declassify("session-b", user_approved=True)
+    assert state.get_state("session-b") == TaintState.CLEAN

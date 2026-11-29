@@ -14,6 +14,16 @@ _BASE64_CANDIDATE = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
 _HEX_CANDIDATE = re.compile(r"(?i)(?:0x)?(?:[0-9a-f]{2}:?){3,}")
 _URL_ENCODED_CANDIDATE = re.compile(r"(?:%[0-9a-fA-F]{2}){2,}")
 _INVISIBLE_CHARACTERS = str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff")
+_PATH_EXTENSION = re.compile(
+    r"\.(?:c|cc|cpp|cs|css|csv|db|env|go|html?|ini|java|js|json|key|log|"
+    r"md|p12|pem|pfx|php|py|rb|rs|sh|sql|sqlite3?|toml|ts|tsx|txt|xml|yaml|yml)$",
+    re.IGNORECASE,
+)
+_SECRET_CONTEXT = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:secret|token|key|password)(?:[^A-Za-z0-9]|$)",
+    re.IGNORECASE,
+)
+_LOWERCASE_GIT_SHA = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
 _MAX_DEPTH = 3
 _MAX_VARIANTS = 64
 
@@ -120,6 +130,14 @@ class CanaryStore:
         added = 0
         for match in _CANDIDATE.finditer(text):
             token = match.group(0)
+            if _is_path_candidate(text, match.start(), match.end()):
+                continue
+            context = text[max(0, match.start() - 48) : match.end() + 48]
+            if (
+                _LOWERCASE_GIT_SHA.fullmatch(token)
+                and not _SECRET_CONTEXT.search(context)
+            ):
+                continue
             candidates = token.split("=") if "=" in token else (token,)
             for secret in candidates:
                 if len(secret) < min_length or _entropy(secret) < min_entropy:
@@ -154,3 +172,14 @@ class CanaryStore:
             if any(variant and variant in haystack for variant in self._variants):
                 return True
         return False
+
+
+def _is_path_candidate(text: str, start: int, end: int) -> bool:
+    left = re.search(r"""[^\s"'<>]*$""", text[:start])
+    right = re.match(r"""[^\s"'<>]*""", text[end : end + 32])
+    value = (
+        (left.group(0) if left else "")
+        + text[start:end]
+        + (right.group(0) if right else "")
+    ).rstrip(".,;)")
+    return bool(("/" in value or "\\" in value) and _PATH_EXTENSION.search(value))

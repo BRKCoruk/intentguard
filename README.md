@@ -1,6 +1,6 @@
 # IntentGuard
 
-[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp?v=0.4.0)](https://pypi.org/project/intentguard-mcp/)
+[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp?v=0.4.1)](https://pypi.org/project/intentguard-mcp/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-6A5ACD)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -336,8 +336,11 @@ pytest -v
 
 ## Güvenlik Politikası
 
-Varsayılan kurallar [`policies/default_policy.yaml`](policies/default_policy.yaml)
-dosyasındadır. `protected_paths`, `sensitive_file_patterns`,
+Varsayılan kurallar paket içindeki
+[`intentguard/policies/default_policy.yaml`](src/intentguard/policies/default_policy.yaml)
+dosyasından yüklenir; çalışma dizinindeki dosya otomatik seçilmez. `--policy`
+ile açıkça belirtilen dosya kullanılabilir. Aktif politika dosyası ve
+`.intentguard/**` her durumda yazmaya karşı korunur. `protected_paths`, `sensitive_file_patterns`,
 `untrusted_patterns`, `external_network_tools`, `risky_commands` ve yorumlayıcı
 bayrakları ile `tool_pinning` davranışı buradan yapılandırılır. Varsayılan
 politika; politika ve denetim dizinlerini (`policies/**`, `.intentguard/**`)
@@ -365,7 +368,12 @@ dashboard erişilemezliği güvenli başarısızlıkla sonuçlanır.
 Onay, MCP sunucusunun kendi dosya sistemi veya ağ yetkilerini genişletmemelidir;
 MCP sunucularını mümkün olan en dar yetkilerle çalıştırın.
 
-Dashboard yalnızca `127.0.0.1` üzerinde dinler. Karar API'si CSRF token'ı ve
+Dashboard yalnızca `127.0.0.1` üzerinde dinler; HTTP proxy `Host` başlığında
+yalnızca `127.0.0.1` ve `localhost` değerlerini (isteğe bağlı portla) kabul eder.
+Dashboard token'ı
+`.intentguard/dashboard.token` dosyasına yazılır; ana sayfa token içeren
+`?token=...` URL'si veya `Authorization: Bearer`, `X-CSRF-Token` ya da
+`X-IntentGuard-Token` başlığı olmadan açılmaz. Karar API'si CSRF token'ı ve
 Origin denetimi kullanır; token'ı paylaşmayın. Audit veritabanı varsayılan olarak
 çalışma alanındaki `.intentguard/audit.sqlite3` konumuna yazılır.
 

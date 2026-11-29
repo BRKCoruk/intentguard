@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -198,6 +199,26 @@ def _format_sse_event(
 
 def _jsonrpc_error(request_id: object, code: int, message: str) -> dict[str, object]:
     return Interceptor._error_response(request_id, code, message)
+
+
+def _is_allowed_host_header(value: str | None) -> bool:
+    if not value or value.endswith(":"):
+        return False
+    try:
+        parsed = urlsplit("//" + value)
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        hostname in {"127.0.0.1", "localhost"}
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.path
+        and not parsed.query
+        and not parsed.fragment
+        and (port is None or 0 < port < 65536)
+    )
 
 
 class _DenyWithoutDashboard:
@@ -692,6 +713,13 @@ def create_http_proxy_app(
         ],
         lifespan=lifespan,
     )
+
+    async def validate_host_header(request: Request, call_next):
+        if not _is_allowed_host_header(request.headers.get("host")):
+            return Response("Forbidden", status_code=403)
+        return await call_next(request)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=validate_host_header)
     return app
 
 

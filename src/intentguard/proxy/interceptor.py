@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from intentguard.engine.policy_engine import Decision, PolicyEngine, PolicyReque
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
 from intentguard.hitl.dashboard import ApprovalResult, DashboardUnavailable
+from intentguard.shell_guard import analyze_command, is_secret_source_command
 from intentguard.hitl.tty_prompt import TtyPrompt
 from intentguard.storage.audit_db import (
     AuditDB,
@@ -276,6 +278,24 @@ class Interceptor:
             return await self._handle_tool_call(message)
         if method == "resources/read":
             return await self._handle_resource_read(message)
+        if method in {"prompts/get", "resources/subscribe"}:
+            request_id = message.get("id")
+            if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+                self._sync_shared_taint()
+                if request_id in self.pending:
+                    reason = "A request with this JSON-RPC id is already pending."
+                    rejection = await self._record_rejection(
+                        request_id, str(method), reason
+                    )
+                    return None, rejection
+                self.pending[request_id] = PendingToolCall(
+                    kind="prompt" if method == "prompts/get" else "subscription",
+                    tool_name=method,
+                    arguments={},
+                    operation=method,
+                    path=None,
+                    state_at_request=self.engine.state.get_state(self.scope),
+                )
         return message, None
 
     async def _handle_tool_call(
@@ -292,8 +312,21 @@ class Interceptor:
         operation = self._operation(tool_name, arguments)
         paths = self._paths_from_arguments(arguments)
         path = paths[0] if paths else None
+        read_only_tool = self._is_read_only_tool(tool_name)
+        file_read_tool = self._is_file_read_tool(tool_name)
 
-        if operation == "read_file":
+        for candidate in paths:
+            resolution = canonicalize_path(candidate, self.workspace)
+            if (
+                self.engine._is_protected_path(resolution.canonical_path)
+                and not read_only_tool
+            ):
+                rejection = await self._record_rejection(
+                    request_id, tool_name, "Target path is protected by policy."
+                )
+                return None, rejection
+
+        if operation == "read_file" or file_read_tool:
             for read_path in paths:
                 state_before_read = self.engine.state.get_state(self.scope)
                 try:
@@ -387,9 +420,27 @@ class Interceptor:
         state_before_decision = state_at_request
         approval_choice: str | None = None
         approval_audited = False
-        policy_action = operation if operation in {"read_file", "write_file"} else "tool_call"
+        sensitive_read_path = next(
+            (
+                candidate
+                for candidate in paths
+                if file_read_tool
+                and is_sensitive_path(
+                    canonicalize_path(candidate, self.workspace).canonical_path,
+                    self.engine.config.sensitive_file_patterns,
+                )
+            ),
+            None,
+        )
+        policy_action = (
+            "read_file"
+            if operation == "read_file" or sensitive_read_path is not None
+            else operation
+            if operation == "write_file"
+            else "tool_call"
+        )
         policy_path = path
-        if operation == "read_file":
+        if operation == "read_file" or sensitive_read_path is not None:
             policy_path = next(
                 (
                     candidate
@@ -439,18 +490,6 @@ class Interceptor:
                         tool_name,
                         first_sensitive_path,
                     )
-        sensitive_read_path = next(
-            (
-                candidate
-                for candidate in paths
-                if operation == "read_file"
-                and is_sensitive_path(
-                    canonicalize_path(candidate, self.workspace).canonical_path,
-                    self.engine.config.sensitive_file_patterns,
-                )
-            ),
-            None,
-        )
         if sensitive_read_path is not None:
             self._persist_shared_taint(
                 TaintState.SECRET_TAINT,
@@ -588,7 +627,10 @@ class Interceptor:
                 kind="tool",
                 tool_name=tool_name,
                 arguments=arguments,
-                operation=operation,
+                # Normalize generic read-tool responses through the same checks.
+                operation="read_file"
+                if operation == "read_file" or sensitive_read_path is not None
+                else operation,
                 path=path,
                 state_at_request=state_at_request,
                 paths=paths,
@@ -795,6 +837,28 @@ class Interceptor:
         return message, None
 
     async def handle_server_message(self, message: dict[str, object]) -> dict[str, object]:
+        if message.get("method") == "sampling/createMessage":
+            request_id = message.get("id")
+            self._sync_shared_taint()
+            if self.engine.state.get_state(self.scope) == TaintState.SECRET_TAINT:
+                reason = "Sampling is blocked while the session is SECRET_TAINT."
+                rejection = await self._record_rejection(
+                    request_id, "sampling/createMessage", reason
+                )
+                return rejection or self._error_response(request_id, -32001, reason)
+            if self.engine.canaries.contains(message.get("params")):
+                rejection = await self._record_rejection(
+                    request_id,
+                    "sampling/createMessage",
+                    "Sampling request contains a sensitive canary.",
+                )
+                return rejection or self._error_response(
+                    request_id,
+                    -32001,
+                    "Sampling request contains a sensitive canary.",
+                )
+            return message
+
         response_id = message.get("id")
         if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
             return message
@@ -814,8 +878,15 @@ class Interceptor:
             )
 
         response_payload = message.get("result", message.get("error"))
-        for text in self._collect_strings(response_payload):
-            self.engine.canaries.extract(text)
+        response_result = message.get("result")
+        if (
+            pending is not None
+            and "error" not in message
+            and not (isinstance(response_result, dict) and response_result.get("isError") is True)
+            and self._is_secret_response_source(pending)
+        ):
+            for text in self._collect_strings(response_payload):
+                self.engine.canaries.extract(text)
 
         if response_id in self.pending_tool_lists:
             self.pending_tool_lists.discard(response_id)
@@ -838,6 +909,19 @@ class Interceptor:
             self._record_tool_activity(
                 pending.tool_name, pending.decision, pending.reason
             )
+            return message
+
+        if pending.kind in {"prompt", "subscription"}:
+            if self._collect_strings(result):
+                self.engine.state.mark_untrusted(
+                    self.scope,
+                    f"Content was received from {pending.tool_name}.",
+                )
+                self._persist_shared_taint(
+                    TaintState.UNTRUSTED_INPUT,
+                    pending.tool_name,
+                    None,
+                )
             return message
 
         if pending.kind == "resource":
@@ -1254,32 +1338,107 @@ class Interceptor:
     @staticmethod
     def _paths_from_arguments(arguments: dict[str, object]) -> tuple[str, ...]:
         paths: list[str] = []
-        for key in (
-            "path",
-            "file_path",
-            "filepath",
-            "filePath",
-            "filename",
-            "file_name",
-            "paths",
-            "source",
-            "destination",
-            "from",
-            "to",
-        ):
-            value = arguments.get(key)
-            candidates = value if key == "paths" and isinstance(value, list) else [value]
-            for candidate in candidates:
-                if not isinstance(candidate, str) or not candidate:
-                    continue
-                resolved = (
-                    Interceptor._file_uri_path(candidate)
-                    if candidate.startswith("file://")
-                    else candidate
-                )
-                if resolved is not None and resolved not in paths:
-                    paths.append(resolved)
+
+        def collect(value: object, key: str = "") -> None:
+            if isinstance(value, dict):
+                for child_key, child in value.items():
+                    collect(child, str(child_key).lower())
+                return
+            if isinstance(value, (list, tuple)):
+                for child in value:
+                    collect(child, key)
+                return
+            if not isinstance(value, str) or not value:
+                return
+            if key in {"command", "cmd", "script", "input", "content", "contents", "text", "body"}:
+                return
+            if value.lower().startswith(("http://", "https://")):
+                return
+            path_key = any(
+                marker in key
+                for marker in ("path", "file", "filename", "folder", "directory", "target", "source", "destination")
+            )
+            path_value = (
+                "/" in value
+                or "\\" in value
+                or value.startswith((".", "~"))
+                or bool(re.search(
+                    r"\.(?:env|pem|key|p12|pfx|json|ya?ml|txt|py|js|ts|md|db|sqlite3?)$",
+                    value,
+                    re.IGNORECASE,
+                ))
+            )
+            if not path_key and not path_value:
+                return
+            resolved = (
+                Interceptor._file_uri_path(value)
+                if value.startswith("file://")
+                else value
+            )
+            if resolved is not None and resolved not in paths:
+                paths.append(resolved)
+
+        collect(arguments)
         return tuple(paths)
+
+    @staticmethod
+    def _is_read_only_tool(tool_name: str) -> bool:
+        normalized = tool_name.lower().replace("-", "_")
+        if not normalized.startswith(("read_", "get_", "view_", "list_", "search_")):
+            return False
+        return not any(
+            word in normalized.split("_")
+            for word in {"write", "set", "update", "delete", "remove", "move", "create", "edit", "patch", "replace"}
+        )
+
+    @staticmethod
+    def _is_file_read_tool(tool_name: str) -> bool:
+        normalized = tool_name.lower().replace("-", "_")
+        return normalized.startswith(
+            ("read_", "get_file", "view_file", "open_file", "search_file")
+        )
+
+    def _is_secret_response_source(self, pending: PendingToolCall) -> bool:
+        if pending.kind == "resource" and pending.path is not None:
+            path = canonicalize_path(pending.path, self.workspace).canonical_path
+            if is_sensitive_path(path, self.engine.config.sensitive_file_patterns):
+                return True
+        if pending.operation == "read_file" and any(
+            is_sensitive_path(
+                canonicalize_path(path, self.workspace).canonical_path,
+                self.engine.config.sensitive_file_patterns,
+            )
+            for path in pending.paths
+        ):
+            return True
+        if pending.kind == "tool":
+            command = next(
+                (
+                    pending.arguments[key]
+                    for key in self.engine.config.shell_guard.command_keys
+                    if isinstance(pending.arguments.get(key), str)
+                ),
+                "",
+            )
+            if is_secret_source_command(command):
+                self.engine.state.mark_secret(self.scope)
+                self._persist_shared_taint(
+                    TaintState.SECRET_TAINT, pending.tool_name, None
+                )
+                return True
+            analysis = analyze_command(
+                command,
+                {name.lower() for name in self.engine.config.shell_guard.high_risk_binaries},
+            )
+            if any(
+                is_sensitive_path(
+                    canonicalize_path(path, self.workspace).canonical_path,
+                    self.engine.config.sensitive_file_patterns,
+                )
+                for path in analysis.extracted_paths
+            ):
+                return True
+        return False
 
     def _matches_untrusted_path(self, canonical_path: str) -> bool:
         normalized_path = os.path.normcase(os.path.normpath(canonical_path)).replace(

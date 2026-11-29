@@ -7,6 +7,7 @@ import hmac
 from html.parser import HTMLParser
 import ipaddress
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -589,9 +590,14 @@ class DashboardApprovalClient:
         self._approval_decisions: dict[tuple[str, str, str], int] = {}
 
     @classmethod
-    async def connect(cls, port: int, timeout_sec: int = 60) -> DashboardApprovalClient:
+    async def connect(
+        cls,
+        port: int,
+        timeout_sec: int = 60,
+        token_path: str | Path | None = None,
+    ) -> DashboardApprovalClient:
         try:
-            token = await asyncio.to_thread(_fetch_dashboard_token, port)
+            token = await asyncio.to_thread(_fetch_dashboard_token, port, token_path)
         except (OSError, ValueError) as error:
             raise DashboardUnavailable("Could not connect to the dashboard.") from error
         return cls(port, token, timeout_sec)
@@ -723,12 +729,20 @@ class _DashboardTokenParser(HTMLParser):
                 self.token = token
 
 
-def _fetch_dashboard_token(port: int) -> str:
+def _fetch_dashboard_token(
+    port: int, token_path: str | Path | None = None
+) -> str:
     if not 0 < port < 65536:
         raise ValueError("Dashboard port must be between 1 and 65535.")
+    token_file = Path(token_path) if token_path is not None else (
+        Path.cwd() / ".intentguard" / "dashboard.token"
+    )
+    token = token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        raise ValueError("Dashboard token file is empty.")
     request = URLRequest(
         f"http://127.0.0.1:{port}/",
-        headers={"Accept": "text/html"},
+        headers={"Accept": "text/html", "X-IntentGuard-Token": token},
     )
     with urlopen(request, timeout=5) as response:
         page = response.read(1_000_000).decode("utf-8")
@@ -1045,6 +1059,17 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
 
     @app.middleware("http")
     async def protect_approval_routes(request: Request, call_next):
+        if request.method == "GET" and request.url.path == "/":
+            provided_token = (
+                request.query_params.get("token", "")
+                or request.headers.get("X-CSRF-Token", "")
+                or request.headers.get("X-IntentGuard-Token", "")
+            )
+            authorization = request.headers.get("Authorization", "")
+            if authorization.startswith("Bearer "):
+                provided_token = authorization[7:]
+            if not hmac.compare_digest(provided_token, hub.csrf_token):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
         approval_wait = request.url.path.endswith("/wait")
         if request.method == "POST" or approval_wait:
             provided_token = request.headers.get("X-IntentGuard-Token", "")
@@ -1238,6 +1263,18 @@ class DashboardServer:
     async def start(self) -> None:
         if self._task is not None:
             raise RuntimeError("Dashboard server has already been started.")
+        token_directory = self.hub.database_path.parent
+        if token_directory.name != ".intentguard":
+            token_directory = token_directory / ".intentguard"
+        token_directory.mkdir(parents=True, exist_ok=True)
+        token_path = token_directory / "dashboard.token"
+        descriptor = os.open(
+            token_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
+            token_file.write(self.hub.csrf_token)
         self._task = asyncio.create_task(self._server.serve())
         for _ in range(200):
             if self._server.started:

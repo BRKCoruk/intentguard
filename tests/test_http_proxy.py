@@ -121,7 +121,7 @@ async def _run_with_app(app, upstream_client, scenario) -> None:
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
-            base_url="http://intentguard.test",
+            base_url="http://127.0.0.1",
         ) as client:
             await scenario(client)
     await upstream_client.aclose()
@@ -465,6 +465,50 @@ def test_http_proxy_rejects_unlisted_upstream_host(tmp_path: Path) -> None:
                 "https://not-allowed.example/mcp",
                 allowed_upstream=["allowed.example"],
             )
+
+
+def test_http_proxy_rejects_dns_rebinding_host_header(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        received: list[dict] = []
+
+        async def upstream(request):
+            received.append(await request.json())
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}
+            )
+
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            _, app, upstream_client = await _make_clients(
+                tmp_path, database, upstream
+            )
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://127.0.0.1",
+                ) as client:
+                    rejected = await client.post(
+                        "/mcp",
+                        headers={"Host": "attacker.example"},
+                        json=_rpc_call("calculate"),
+                    )
+                    malformed = await client.post(
+                        "/mcp",
+                        headers={"Host": "127.0.0.1:8766/attacker"},
+                        json=_rpc_call("calculate"),
+                    )
+                    accepted = await client.post(
+                        "/mcp",
+                        headers={"Host": "localhost:8766"},
+                        json=_rpc_call("calculate"),
+                    )
+            await upstream_client.aclose()
+
+        assert rejected.status_code == 403
+        assert malformed.status_code == 403
+        assert accepted.status_code == 200
+        assert len(received) == 1
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(

@@ -40,11 +40,53 @@ _PATH_COMMANDS = {
 }
 _SHELLS = {"bash", "sh", "zsh", "cmd", "powershell", "pwsh"}
 _SHELL_COMMAND_FLAGS = {"-c", "/c", "-command", "--command"}
-_COMMAND_WRAPPERS = {"command", "doas", "env", "nohup", "sudo"}
+_COMMAND_WRAPPERS = {
+    "command",
+    "doas",
+    "env",
+    "ionice",
+    "nice",
+    "nohup",
+    "stdbuf",
+    "sudo",
+    "time",
+    "timeout",
+    "xargs",
+}
 _WRAPPER_OPTIONS_WITH_VALUES = {
     "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt"},
     "doas": {"-u", "--user"},
     "env": {"-u", "--unset", "-C", "--chdir"},
+    "ionice": {"-c", "-n", "-p", "-t", "-u"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {
+        "-i",
+        "-o",
+        "-e",
+        "--input",
+        "--output",
+        "--error",
+    },
+    "time": {"-f", "--format", "-o", "--output"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
+    "xargs": {
+        "-a",
+        "--arg-file",
+        "-d",
+        "--delimiter",
+        "-E",
+        "--eof",
+        "-I",
+        "--replace",
+        "-L",
+        "--max-lines",
+        "-n",
+        "--max-args",
+        "-P",
+        "--max-procs",
+        "-s",
+        "--max-chars",
+    },
 }
 _PATH_SUFFIXES = {
     ".cfg",
@@ -119,9 +161,29 @@ def analyze_command(
             if binary:
                 binaries.append(binary)
                 if binary in _COMMAND_WRAPPERS:
-                    wrapped = _wrapped_binary(tokens, index + 1, binary)
-                    if wrapped is not None:
+                    wrapped_tokens = tokens
+                    wrapped_start = index + 1
+                    wrapped_by = binary
+                    while wrapped_by in _COMMAND_WRAPPERS:
+                        wrapped = _wrapped_binary(
+                            wrapped_tokens, wrapped_start, wrapped_by
+                        )
+                        if wrapped is None:
+                            break
                         binaries.append(wrapped)
+                        wrapped_index = next(
+                            (
+                                position
+                                for position in range(wrapped_start, len(wrapped_tokens))
+                                if _binary_name(wrapped_tokens[position]) == wrapped
+                            ),
+                            None,
+                        )
+                        if wrapped_index is None:
+                            break
+                        command_positions.add(wrapped_index)
+                        wrapped_by = wrapped
+                        wrapped_start = wrapped_index + 1
 
     path_command_positions = {
         index
@@ -168,6 +230,83 @@ def analyze_command(
         has_chaining=has_chaining,
         parse_error=parse_error or syntax.parse_error,
     )
+
+
+def is_secret_taint_risky(command: str, analysis: ShellCommandAnalysis) -> bool:
+    """Detect sensitive command families that must not run in a secret-tainted scope."""
+    tokens = list(analyze_shell(command).tokens)
+    if not tokens:
+        try:
+            tokens = shlex.split(command, posix=True)
+        except ValueError:
+            tokens = _fallback_split(command)
+
+    for index, token in enumerate(tokens):
+        if _binary_name(token) == "git" and "git" in analysis.binaries:
+            subcommand_index = index + 1
+            while subcommand_index < len(tokens) and tokens[subcommand_index].startswith("-"):
+                subcommand_index += 2 if "=" not in tokens[subcommand_index] else 1
+            if subcommand_index < len(tokens) and tokens[subcommand_index].lower() in {
+                "push",
+                "remote",
+            }:
+                return True
+
+    blocked_binaries = {"ssh", "scp", "rsync", "nc", "ncat", "netcat"}
+    if any(binary in blocked_binaries for binary in analysis.binaries):
+        return True
+
+    script_suffixes = (".py", ".js", ".mjs", ".cjs", ".rb", ".pl", ".php")
+    interpreters = {"python", "python2", "python3", "py", "node", "ruby", "perl", "php"}
+    for index, token in enumerate(tokens):
+        interpreter = _binary_name(token)
+        if interpreter not in interpreters or interpreter not in analysis.binaries:
+            continue
+        for argument in tokens[index + 1 :]:
+            if argument in _CHAIN_OPERATORS:
+                break
+            if argument in {"-c", "-e", "--eval"}:
+                break
+            if argument.startswith("-"):
+                continue
+            if argument.lower().endswith(script_suffixes):
+                return True
+            break
+    return False
+
+
+def is_secret_source_command(command: str) -> bool:
+    """Identify shell commands whose output contains environment credentials."""
+    try:
+        tokens = analyze_shell(command).tokens
+    except ValueError:
+        tokens = tuple(_fallback_split(command))
+    command_positions = {0} if tokens else set()
+    for index, token in enumerate(tokens):
+        if token in _CHAIN_OPERATORS and index + 1 < len(tokens):
+            command_positions.add(index + 1)
+    for index in command_positions:
+        binary = _binary_name(tokens[index])
+        remaining = tokens[index + 1 :]
+        if binary == "printenv":
+            return True
+        if binary == "env" and not any(
+            not token.startswith("-")
+            and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token)
+            for token in remaining
+        ):
+            return True
+        if binary == "set" and not remaining:
+            return True
+        if binary == "gh":
+            remaining = [
+                token.lower()
+                for token in tokens[index + 1 : index + 3]
+                if token not in _CHAIN_OPERATORS
+            ]
+            if remaining == ["auth", "token"]:
+                return True
+    return False
 
 
 def _fallback_split(command: str) -> list[str]:
@@ -245,6 +384,7 @@ def _wrapped_binary(
     tokens: tuple[str, ...], start: int, wrapper: str
 ) -> str | None:
     skip_next = False
+    skipped_timeout_duration = False
     for token in tokens[start:]:
         if skip_next:
             skip_next = False
@@ -253,6 +393,9 @@ def _wrapped_binary(
             return None
         if token in _WRAPPER_OPTIONS_WITH_VALUES.get(wrapper, set()):
             skip_next = True
+            continue
+        if wrapper == "timeout" and not token.startswith("-") and not skipped_timeout_duration:
+            skipped_timeout_duration = True
             continue
         if token.startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
             continue

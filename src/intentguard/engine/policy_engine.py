@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import fnmatch
 import os
+import re
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,7 +21,11 @@ from intentguard.engine.canonicalizer import (
 )
 from intentguard.engine.shell_ast import analyze_shell
 from intentguard.engine.state import TaintState, TaintStateMachine
-from intentguard.shell_guard import ShellCommandAnalysis, analyze_command
+from intentguard.shell_guard import (
+    ShellCommandAnalysis,
+    analyze_command,
+    is_secret_taint_risky,
+)
 
 
 class Decision(str, Enum):
@@ -125,18 +130,24 @@ class PolicyEngine:
                 if not selected_policy.is_absolute():
                     selected_policy = Path.cwd() / selected_policy
             else:
-                workspace_policy = Path.cwd() / "policies" / "default_policy.yaml"
-                packaged_policy = (
+                selected_policy = (
                     Path(__file__).resolve().parents[1]
                     / "policies"
                     / "default_policy.yaml"
                 )
-                selected_policy = (
-                    workspace_policy if workspace_policy.is_file() else packaged_policy
-                )
             with selected_policy.open("r", encoding="utf-8") as policy_file:
                 loaded = yaml.safe_load(policy_file) or {}
             config = PolicyConfig.model_validate(loaded)
+            self._active_policy_path = selected_policy.resolve()
+        else:
+            self._active_policy_path = None
+        config = config.model_copy(
+            update={
+                "protected_paths": list(
+                    dict.fromkeys([*config.protected_paths, ".intentguard/**"])
+                )
+            }
+        )
         self.config = config
         self.state = TaintStateMachine()
         self.canaries = CanaryStore()
@@ -182,6 +193,14 @@ class PolicyEngine:
 
             if shell_analysis.parse_error:
                 reason = "Shell command could not be parsed safely."
+                metadata["plain_reason"] = reason
+                return Decision.DENY, reason
+
+            if (
+                state == TaintState.SECRET_TAINT
+                and is_secret_taint_risky(shell_command or "", shell_analysis)
+            ):
+                reason = "Sensitive shell command is blocked while the session is SECRET_TAINT."
                 metadata["plain_reason"] = reason
                 return Decision.DENY, reason
 
@@ -237,11 +256,7 @@ class PolicyEngine:
             if self.config.deny_workspace_escape and not path_result.allowed:
                 return Decision.DENY, path_result.reason
             if request.action in {"write_file", "edit_file", "move_file", "delete_file"} and (
-                matches_path_patterns(
-                    path_result.canonical_path,
-                    self.workspace,
-                    self.config.protected_paths,
-                )
+                self._is_protected_path(path_result.canonical_path)
             ):
                 return Decision.DENY, "Target path is protected by policy."
             if request.action == "read_file" and is_sensitive_path(
@@ -308,6 +323,15 @@ class PolicyEngine:
 
         return Decision.ALLOW, "No policy rule blocked this request."
 
+    def _is_protected_path(self, path: str) -> bool:
+        if matches_path_patterns(path, self.workspace, self.config.protected_paths):
+            return True
+        return (
+            self._active_policy_path is not None
+            and os.path.normcase(os.path.realpath(path))
+            == os.path.normcase(os.fspath(self._active_policy_path))
+        )
+
     def _shell_command_context(
         self, request: PolicyRequest
     ) -> tuple[ShellCommandAnalysis | None, str | None, dict[str, object] | None]:
@@ -365,11 +389,28 @@ class PolicyEngine:
                 canonical_path, self.workspace, self.config.protected_paths
             ):
                 protected.append(canonical_path)
-            if is_sensitive_path(
-                canonical_path, self.config.sensitive_file_patterns
-            ):
+            if self._is_sensitive_shell_path(canonical_path):
                 sensitive.append(canonical_path)
         return protected, sensitive, outside_workspace
+
+    def _is_sensitive_shell_path(self, path: str) -> bool:
+        candidates = [path]
+        while candidates:
+            candidate = candidates.pop()
+            match = re.search(r"\[([^\]]+)\]", candidate)
+            if match:
+                choices = match.group(1).replace("-", "")
+                candidates.extend(
+                    candidate[: match.start()] + choice + candidate[match.end() :]
+                    for choice in choices[:64]
+                )
+                continue
+            materialized = candidate.replace("*", "secret").replace("?", "x")
+            if is_sensitive_path(
+                materialized, self.config.sensitive_file_patterns
+            ):
+                return True
+        return False
 
     @staticmethod
     def _shell_metadata(analysis: ShellCommandAnalysis) -> dict[str, object]:

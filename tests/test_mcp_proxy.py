@@ -151,6 +151,159 @@ def test_env_read_canary_blocks_following_fetch_before_server_dispatch(tmp_path:
     asyncio.run(scenario())
 
 
+def test_listing_response_does_not_create_canaries_and_generic_path_is_protected(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret_like = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "listing")
+        request = {
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {"name": "list_files", "arguments": {"directory": "."}},
+        }
+        forwarded, local = await interceptor.handle_client_message(request)
+        assert forwarded is not None and local is None
+        response = await interceptor.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "result": {"files": [secret_like, "src/tokenizer.py"]},
+            }
+        )
+        assert response["result"]["files"][0] == secret_like
+        assert not interceptor.engine.canaries.contains(secret_like)
+
+        blocked, rejection = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "str_replace_editor",
+                    "arguments": {
+                        "options": {"target": ".intentguard/audit.sqlite3"}
+                    },
+                },
+            }
+        )
+        assert blocked is None
+        assert rejection is not None
+        assert rejection["error"]["code"] == -32001
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_generic_sensitive_read_extracts_canary_and_taints_scope(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "generic-read")
+        request = {
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "get_file_contents",
+                "arguments": {"target": ".env"},
+            },
+        }
+        forwarded, local = await interceptor.handle_client_message(request)
+        assert forwarded is not None and local is None
+        await interceptor.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 33,
+                "result": {"content": [{"type": "text", "text": secret}]},
+            }
+        )
+
+        assert interceptor.engine.state.get_state("generic-read") == TaintState.SECRET_TAINT
+        assert interceptor.engine.canaries.contains(secret)
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_prompts_and_subscriptions_taint_responses_and_sampling_is_blocked(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "mcp-methods")
+        for request_id, method in ((41, "prompts/get"), (42, "resources/subscribe")):
+            forward, local = await interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": method,
+                    "params": {"name": "remote"},
+                }
+            )
+            assert forward is not None and local is None
+            await interceptor.handle_server_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"content": [{"type": "text", "text": "external"}]},
+                }
+            )
+            assert interceptor.engine.state.get_state("mcp-methods") == TaintState.UNTRUSTED_INPUT
+
+        interceptor.engine.state.mark_secret("mcp-methods")
+        response = await interceptor.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "sampling/createMessage",
+                "params": {"messages": []},
+            }
+        )
+        assert response["error"]["code"] == -32001
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_environment_command_output_becomes_secret_taint_and_canary(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "env-output")
+        forwarded, local = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "bash",
+                    "arguments": {"command": "printenv"},
+                },
+            }
+        )
+        assert forwarded is not None and local is None
+        await interceptor.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 51,
+                "result": {"content": [{"type": "text", "text": secret}]},
+            }
+        )
+
+        assert interceptor.engine.state.get_state("env-output") == TaintState.SECRET_TAINT
+        assert interceptor.engine.canaries.contains(secret)
+        database.close()
+
+    asyncio.run(scenario())
+
+
 def test_glob_external_tool_is_blocked_for_secret_and_taints_approved_response(
     tmp_path: Path,
 ) -> None:

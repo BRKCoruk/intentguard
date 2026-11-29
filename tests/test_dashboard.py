@@ -118,9 +118,14 @@ def test_dashboard_http_and_live_websocket_endpoints(tmp_path: Path) -> None:
             {"type": "session", "session_id": "session-1", "state": "UNTRUSTED_INPUT"}
         )
         await server.start()
+        token_path = tmp_path / ".intentguard" / "dashboard.token"
+        assert token_path.read_text(encoding="utf-8") == server.hub.csrf_token
         try:
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
-                page = await client.get("/")
+                unauthorized = await client.get("/")
+                page = await client.get(
+                    "/", params={"token": server.hub.csrf_token}
+                )
                 state = (await client.get("/api/state")).json()
                 events = (await client.get("/api/events")).json()["events"]
             async with websockets.connect(
@@ -140,6 +145,7 @@ def test_dashboard_http_and_live_websocket_endpoints(tmp_path: Path) -> None:
             await server.stop()
 
         assert page.status_code == 200
+        assert unauthorized.status_code == 403
         assert "/ws" in page.text
         assert state["sessions"] == [
             {"session_id": "session-1", "state": "UNTRUSTED_INPUT"}
@@ -181,7 +187,10 @@ def test_authenticated_api_accepts_demo_events_and_logs_decisions(tmp_path: Path
             port = port_socket.getsockname()[1]
         server = DashboardServer(tmp_path / "demo-events.sqlite3", port=port)
         await server.start()
-        client = await DashboardApprovalClient.connect(port)
+        client = await DashboardApprovalClient.connect(
+            port,
+            token_path=tmp_path / ".intentguard" / "dashboard.token",
+        )
         try:
             await client.publish_event(
                 {"type": "session", "session_id": "demo-session", "state": "CLEAN"}
@@ -231,7 +240,7 @@ def test_approval_queue_csrf_websocket_resolution_and_timeout(tmp_path: Path) ->
         headers = {"X-IntentGuard-Token": token}
         try:
             async with httpx.AsyncClient(base_url=origin) as client:
-                page = await client.get("/")
+                page = await client.get("/", headers={"Authorization": f"Bearer {server.hub.csrf_token}"})
                 assert f'content="{token}"' in page.text
                 assert "Bekleyen Onaylar" in page.text
                 assert "Denetim Geçmişi (Audit Log)" in page.text
@@ -429,7 +438,12 @@ def test_secret_taint_approval_hides_and_rejects_declassify(tmp_path: Path) -> N
                     "/api/approvals", json=approval, headers=headers
                 )
                 pending = (await client.get("/api/approvals")).json()["approvals"]
-                page = (await client.get("/")).text
+                page = (
+                    await client.get(
+                        "/",
+                        headers={"X-CSRF-Token": server.hub.csrf_token},
+                    )
+                ).text
                 rejected = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
                     json={"decision": "DECLASSIFY"},
@@ -650,7 +664,12 @@ def test_schema_drift_approval_exposes_diff_and_repins(tmp_path: Path) -> None:
                     "/api/approvals", json=approval, headers=headers
                 )
                 pending = (await client.get("/api/approvals")).json()["approvals"]
-                page = (await client.get("/")).text
+                page = (
+                    await client.get(
+                        "/",
+                        headers={"X-IntentGuard-Token": server.hub.csrf_token},
+                    )
+                ).text
                 declassify = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
                     json={"decision": "DECLASSIFY"},

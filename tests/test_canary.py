@@ -23,6 +23,16 @@ def test_low_entropy_content_does_not_create_canaries() -> None:
     assert not store.contains("a" * 40)
 
 
+def test_file_paths_and_unannotated_git_shas_are_not_canaries() -> None:
+    store = CanaryStore()
+    secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+    commit_sha = "0123456789abcdef0123456789abcdef01234567"
+
+    assert store.extract(f"C:\\work\\{secret}.pem") == 0
+    assert store.extract(f"commit {commit_sha}") == 0
+    assert store.extract(f"token={commit_sha}") == 1
+
+
 def test_base64_canary_embedded_in_url_query_is_detected() -> None:
     secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
     payload = base64.b64encode(secret.encode()).decode()

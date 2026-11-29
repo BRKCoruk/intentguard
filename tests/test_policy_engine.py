@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from intentguard.engine.canonicalizer import is_sensitive_path
 from intentguard.engine.policy_engine import Decision, PolicyConfig, PolicyEngine, PolicyRequest
 from intentguard.engine.state import TaintState
 
@@ -153,6 +154,44 @@ def test_default_policy_falls_back_to_packaged_copy(
     )
     assert network == Decision.ASK_USER
     assert engine.config.protected_paths == ["policies/**", ".intentguard/**"]
+
+
+def test_default_policy_ignores_workspace_policy_and_tokenizer_is_not_sensitive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_policy = tmp_path / "policies" / "default_policy.yaml"
+    local_policy.parent.mkdir()
+    local_policy.write_text(
+        "protected_paths: []\nsensitive_file_patterns: []\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    engine = PolicyEngine(tmp_path)
+
+    assert "*.pem" in engine.config.sensitive_file_patterns
+    assert not any(
+        pattern == "*token*" for pattern in engine.config.sensitive_file_patterns
+    )
+    assert not is_sensitive_path(
+        str(tmp_path / "tokenizer.py"),
+        engine.config.sensitive_file_patterns,
+    )
+    assert engine.config.protected_paths.count(".intentguard/**") == 1
+
+
+def test_explicit_policy_and_intentguard_paths_remain_protected(
+    tmp_path: Path,
+) -> None:
+    active_policy = tmp_path / "custom-policy.yaml"
+    active_policy.write_text("protected_paths: []\n", encoding="utf-8")
+    engine = PolicyEngine(tmp_path, policy_path=active_policy)
+
+    for path in (active_policy, tmp_path / ".intentguard" / "audit.sqlite3"):
+        decision, _ = engine.evaluate(
+            PolicyRequest(scope="protected", action="write_file", path=str(path))
+        )
+        assert decision == Decision.DENY
 
 
 def test_default_policy_protects_policy_and_audit_paths_in_clean_state(

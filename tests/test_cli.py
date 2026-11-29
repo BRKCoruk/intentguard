@@ -9,8 +9,8 @@ from intentguard.cli import main
 from intentguard.storage.audit_db import AuditDB
 
 
-def test_package_version_is_040() -> None:
-    assert __version__ == "0.4.0"
+def test_package_version_is_041() -> None:
+    assert __version__ == "0.4.1"
 
 
 @pytest.mark.parametrize("help_flag", ["-h", "--help"])

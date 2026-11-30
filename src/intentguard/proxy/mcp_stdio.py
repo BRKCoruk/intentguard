@@ -19,7 +19,9 @@ from intentguard.proxy.interceptor import (
     Interceptor,
 )
 from intentguard.proxy.jsonrpc import (
+    JSONRPC_BATCH_UNSUPPORTED_MESSAGE,
     encode_message,
+    is_jsonrpc_batch,
     is_jsonrpc_message,
     reject_json_constant,
 )
@@ -168,6 +170,13 @@ async def run_stdio_proxy(
                     )
                 )
                 continue
+            if is_jsonrpc_batch(message):
+                await emit(
+                    Interceptor._error_response(
+                        None, -32600, JSONRPC_BATCH_UNSUPPORTED_MESSAGE
+                    )
+                )
+                continue
             if not is_jsonrpc_message(message):
                 request_id = (
                     message.get("id")
@@ -184,11 +193,13 @@ async def run_stdio_proxy(
                 continue
             assert isinstance(message, dict)
             forward, local_response = await interceptor.handle_client_message(message)
+            synthetic_error = interceptor.pop_synthetic_upstream_error()
             if local_response is not None:
                 await emit(local_response)
-            if forward is not None:
+            outbound = forward if forward is not None else synthetic_error
+            if outbound is not None:
                 try:
-                    process.stdin.write(encode_message(forward))
+                    process.stdin.write(encode_message(outbound))
                     await process.stdin.drain()
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -204,6 +215,12 @@ async def run_stdio_proxy(
                 _write_text(
                     diagnostics,
                     b"IntentGuard suppressed non-JSON-RPC output from the target server.\n",
+                )
+                continue
+            if is_jsonrpc_batch(message):
+                _write_text(
+                    diagnostics,
+                    b"IntentGuard suppressed unsupported JSON-RPC batch output from the target server.\n",
                 )
                 continue
             if not is_jsonrpc_message(message):

@@ -71,7 +71,12 @@ politikaları kendi araçlarınızın şemasına göre gözden geçirin.
   `resources/unsubscribe`, `notifications/*` parametrelerine ve sunucu
   kaynaklı isteklere (`sampling/createMessage`, `elicitation/create`,
   `roots/list`) verilen istemci yanıtlarına da uygulanır; sunucu kaynaklı
-  istek ID'leri ayrı eşlemede tutulur.
+  istek ID'leri ayrı eşlemede tutulur. Sunucu kaynaklı bir isteğe verilen
+  istemci yanıtı canary nedeniyle engellendiğinde, yanıt bekleyen MCP
+  sunucusunun asılı kalmasını önlemek için upstream'e ham içerik yerine
+  sentetik bir JSON-RPC `-32001` hata yanıtı iletilir. JSON-RPC 2.0 batch
+  (dizi) istekleri MCP 2025-06 ile uyumlu olarak fail-closed `-32600` ile
+  reddedilir.
 - **Self-Protection (`no_access_paths` ve `protected_paths`):** Hedef yollar
   kanonikleştirildikten sonra politika kalıplarıyla eşleştirilir.
   `no_access_paths` (`policies/**`, aktif `--policy` dosyası, `.intentguard/**`,
@@ -217,6 +222,13 @@ pinning, audit ve Web HITL denetiminden geçirir. Legacy `event: endpoint`
 adresleri yerel proxy yoluna yeniden yazılır ve upstream origin'i doğrulanır.
 Varsayılan dinleme adresi yalnızca yerel makinedir (`127.0.0.1:8766`);
 HTTPS upstream bağlantılarında TLS sertifikası doğrulaması açıktır.
+`create_http_proxy_app`, oturum belleğinin sınırsız büyümesini önlemek için
+varsayılan `session_ttl_seconds=3600.0` ve `max_sessions=256` sınırlarıyla
+boşta kalan oturumları TTL ve LRU üzerinden temizler (çıkarılan oturumların
+`SECRET_TAINT` dahil taint durumu korunur); kopan veya iptal edilen Legacy SSE
+bağlantıları yalnızca kendi oturum kayıtlarını temizler. İstemciden gelen
+JSON-RPC 2.0 batch (dizi) istekleri MCP 2025-06 spesifikasyonuyla uyumlu
+biçimde `-32600` hatasıyla fail-closed reddedilir.
 
 ```console
 intentguard proxy --target http://127.0.0.1:8080/mcp --dashboard 8765

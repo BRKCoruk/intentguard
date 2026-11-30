@@ -112,6 +112,7 @@ class Interceptor:
         self.pending: dict[str | int, PendingToolCall] = {}
         self.server_pending: dict[str | int, PendingServerRequest] = {}
         self.pending_tool_lists: set[str | int] = set()
+        self.synthetic_upstream_error: dict[str, object] | None = None
         self._tool_annotations: dict[str, dict[str, object]] = {}
         self._local_taint_floor = self.engine.state.get_state(scope)
         self._last_shared_taint_level = TaintState.CLEAN
@@ -332,9 +333,15 @@ class Interceptor:
         )
         return None, (None if drop else rejection)
 
+    def pop_synthetic_upstream_error(self) -> dict[str, object] | None:
+        error = self.synthetic_upstream_error
+        self.synthetic_upstream_error = None
+        return error
+
     async def handle_client_message(
         self, message: dict[str, object]
     ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        self.synthetic_upstream_error = None
         method = message.get("method")
         if not isinstance(method, str):
             if "id" in message and ("result" in message or "error" in message):
@@ -349,12 +356,46 @@ class Interceptor:
                 method_label = (
                     server_req.method if server_req is not None else "client/response"
                 )
-                payload = message.get("result", message.get("error"))
-                if self.engine.canaries.contains(
-                    payload,
-                    secret_tainted=self._is_secret_tainted(),
-                    scope=self.scope,
-                ):
+                payload_candidates = [
+                    message[key] for key in ("result", "error") if key in message
+                ]
+                payload_has_canary = any(
+                    self.engine.canaries.contains(
+                        candidate,
+                        secret_tainted=self._is_secret_tainted(),
+                        scope=self.scope,
+                    )
+                    for candidate in payload_candidates
+                )
+                id_has_canary = (
+                    not payload_has_canary
+                    and server_req is None
+                    and self.engine.canaries.contains(
+                        response_id,
+                        secret_tainted=self._is_secret_tainted(),
+                        scope=self.scope,
+                    )
+                )
+                if payload_has_canary or id_has_canary:
+                    if (
+                        server_req is not None
+                        and isinstance(response_id, (str, int))
+                        and not isinstance(response_id, bool)
+                        and not self.engine.canaries.contains(
+                            response_id,
+                            secret_tainted=self._is_secret_tainted(),
+                            scope=self.scope,
+                            record=False,
+                        )
+                    ):
+                        self.synthetic_upstream_error = self._error_response(
+                            response_id,
+                            -32001,
+                            (
+                                f"Client response to '{method_label}' was blocked "
+                                "because it contains sensitive data."
+                            ),
+                        )
                     return await self._reject_outbound_canary(
                         None,
                         method_label,

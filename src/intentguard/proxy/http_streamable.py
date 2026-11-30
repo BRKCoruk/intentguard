@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
@@ -19,11 +21,13 @@ from starlette.routing import Route
 
 from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
-from intentguard.engine.state import TaintStateMachine
+from intentguard.engine.state import TaintState, TaintStateMachine
 from intentguard.hitl.dashboard import is_allowed_host_header as _is_allowed_host_header
 from intentguard.proxy.interceptor import DashboardApprovalRequester, Interceptor
 from intentguard.proxy.jsonrpc import (
+    JSONRPC_BATCH_UNSUPPORTED_MESSAGE,
     encode_message,
+    is_jsonrpc_batch,
     is_jsonrpc_message,
     reject_json_constant,
 )
@@ -220,17 +224,124 @@ def create_http_proxy_app(
     allowed_upstream: Iterable[str] | None = None,
     upstream_client: httpx.AsyncClient | None = None,
     event_publisher: Callable[[dict[str, object]], Awaitable[None]] | None = None,
+    session_ttl_seconds: float = 3600.0,
+    max_sessions: int = 256,
 ) -> Starlette:
     """Create a Streamable HTTP app; an injected client is useful for ASGI tests."""
+    if (
+        isinstance(session_ttl_seconds, bool)
+        or not isinstance(session_ttl_seconds, (int, float))
+        or not math.isfinite(session_ttl_seconds)
+        or session_ttl_seconds <= 0
+    ):
+        raise ValueError("session_ttl_seconds must be a positive finite number.")
+    if (
+        isinstance(max_sessions, bool)
+        or not isinstance(max_sessions, int)
+        or max_sessions < 1
+    ):
+        raise ValueError("max_sessions must be a positive integer.")
     target_url = _validate_target(target_url, allowed_upstream)
     parsed_target = urlsplit(target_url)
     derived_name = f"{parsed_target.hostname}{parsed_target.path or '/'}"
     stable_server_name = server_name or derived_name
     server_id = server_id_for_command([target_url])
     sessions: dict[str, Interceptor] = {}
+    session_last_seen: dict[str, tuple[float, int]] = {}
     legacy_message_endpoints: dict[str, str] = {}
     legacy_interceptors: dict[str, Interceptor] = {}
+    legacy_last_seen: dict[str, tuple[float, int]] = {}
+    access_seq = 0
     legacy_sse_url = _legacy_sse_target(target_url)
+
+    def next_access_stamp() -> tuple[float, int]:
+        nonlocal access_seq
+        access_seq += 1
+        return time.monotonic(), access_seq
+
+    def evict_http_session(session_id: str) -> None:
+        evicted = sessions.pop(session_id, None)
+        session_last_seen.pop(session_id, None)
+        if evicted is not None and evicted.scope != session_id:
+            taint = engine.state.get_state(evicted.scope)
+            if taint == TaintState.SECRET_TAINT:
+                engine.state.mark_secret(
+                    session_id,
+                    f"Preserved SECRET_TAINT from evicted session scope '{evicted.scope}'.",
+                )
+            elif taint == TaintState.UNTRUSTED_INPUT:
+                engine.state.mark_untrusted(
+                    session_id,
+                    f"Preserved UNTRUSTED_INPUT from evicted session scope '{evicted.scope}'.",
+                )
+
+    def purge_expired_sessions(now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        expired_http = [
+            sid
+            for sid in sessions
+            if current - session_last_seen.get(sid, (0.0, 0))[0] >= session_ttl_seconds
+        ]
+        for sid in expired_http:
+            evict_http_session(sid)
+        expired_legacy = [
+            sid
+            for sid in legacy_interceptors
+            if current - legacy_last_seen.get(sid, (0.0, 0))[0] >= session_ttl_seconds
+        ]
+        for sid in expired_legacy:
+            legacy_interceptors.pop(sid, None)
+            legacy_message_endpoints.pop(sid, None)
+            legacy_last_seen.pop(sid, None)
+        for sid in list(legacy_message_endpoints):
+            if sid not in legacy_interceptors:
+                legacy_message_endpoints.pop(sid, None)
+
+    def evict_overflow_sessions(
+        protected_http: str | None = None,
+        protected_legacy: str | None = None,
+    ) -> None:
+        while len(sessions) + len(legacy_interceptors) > max_sessions:
+            candidates: list[tuple[tuple[float, int], str, str]] = []
+            for sid in sessions:
+                if sid != protected_http:
+                    candidates.append(
+                        (session_last_seen.get(sid, (0.0, 0)), "http", sid)
+                    )
+            for sid in legacy_interceptors:
+                if sid != protected_legacy:
+                    candidates.append(
+                        (legacy_last_seen.get(sid, (0.0, 0)), "sse", sid)
+                    )
+            if not candidates:
+                break
+            _, kind, victim = min(candidates, key=lambda item: item[0])
+            if kind == "http":
+                evict_http_session(victim)
+            else:
+                legacy_interceptors.pop(victim, None)
+                legacy_message_endpoints.pop(victim, None)
+                legacy_last_seen.pop(victim, None)
+
+    def touch_http_session(session_id: str, interceptor: Interceptor) -> None:
+        purge_expired_sessions()
+        stamp = next_access_stamp()
+        sessions[session_id] = interceptor
+        session_last_seen[session_id] = stamp
+        evict_overflow_sessions(protected_http=session_id)
+
+    def touch_legacy_session(
+        session_id: str,
+        interceptor: Interceptor,
+        endpoint: str | None = None,
+    ) -> None:
+        purge_expired_sessions()
+        stamp = next_access_stamp()
+        legacy_interceptors[session_id] = interceptor
+        legacy_last_seen[session_id] = stamp
+        if endpoint is not None:
+            legacy_message_endpoints[session_id] = endpoint
+        evict_overflow_sessions(protected_legacy=session_id)
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -249,9 +360,16 @@ def create_http_proxy_app(
     def interceptor_for(
         session_id: str | None, transport: str = "http"
     ) -> Interceptor:
+        purge_expired_sessions()
         active_sessions = legacy_interceptors if transport == "sse" else sessions
         if session_id and session_id in active_sessions:
-            return active_sessions[session_id]
+            interceptor = active_sessions[session_id]
+            stamp = next_access_stamp()
+            if transport == "sse":
+                legacy_last_seen[session_id] = stamp
+            else:
+                session_last_seen[session_id] = stamp
+            return interceptor
         scope = (
             session_id
             if transport != "sse" and session_id
@@ -271,8 +389,51 @@ def create_http_proxy_app(
             transport=transport,
         )
         if session_id and transport != "sse":
-            sessions[session_id] = interceptor
+            touch_http_session(session_id, interceptor)
         return interceptor
+
+    async def forward_synthetic_error(
+        request: Request,
+        upstream_url: str,
+        synthetic_error: dict[str, object],
+        request_id: object,
+    ) -> Response:
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        headers = {
+            key: value
+            for key, value in _upstream_request_headers(request.headers).items()
+            if key.lower() != "content-type"
+        }
+        headers["content-type"] = "application/json"
+        try:
+            upstream_response = await client.send(
+                client.build_request(
+                    "POST",
+                    upstream_url,
+                    headers=headers,
+                    content=encode_message(synthetic_error).rstrip(b"\n"),
+                ),
+                stream=True,
+            )
+        except httpx.RequestError:
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id, -32002, "The upstream MCP server is unavailable."
+                ),
+                status_code=502,
+            )
+        try:
+            await upstream_response.aread()
+        except httpx.RequestError:
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id, -32002, "The upstream response was interrupted."
+                ),
+                status_code=502,
+            )
+        finally:
+            await upstream_response.aclose()
+        return Response(status_code=202)
 
     async def post_mcp(request: Request) -> Response:
         request_id: object = None
@@ -286,6 +447,10 @@ def create_http_proxy_app(
                 _jsonrpc_error(None, -32700, "Parse error: expected a JSON-RPC message.")
             )
 
+        if is_jsonrpc_batch(message):
+            return JSONResponse(
+                _jsonrpc_error(None, -32600, JSONRPC_BATCH_UNSUPPORTED_MESSAGE)
+            )
         if not is_jsonrpc_message(message):
             if isinstance(message, dict):
                 candidate_id = message.get("id")
@@ -300,9 +465,14 @@ def create_http_proxy_app(
         session_id = request.headers.get("mcp-session-id")
         interceptor = interceptor_for(session_id)
         forward, local_response = await interceptor.handle_client_message(message)
+        synthetic_error = interceptor.pop_synthetic_upstream_error()
         if local_response is not None:
             return JSONResponse(local_response)
         if forward is None:
+            if synthetic_error is not None:
+                return await forward_synthetic_error(
+                    request, target_url, synthetic_error, request_id
+                )
             return Response(status_code=202)
 
         client: httpx.AsyncClient = request.app.state.upstream_client
@@ -323,7 +493,7 @@ def create_http_proxy_app(
         response_headers = _upstream_response_headers(upstream_response.headers)
         upstream_session_id = upstream_response.headers.get("mcp-session-id")
         if upstream_session_id:
-            sessions[upstream_session_id] = interceptor
+            touch_http_session(upstream_session_id, interceptor)
         content_type = (
             upstream_response.headers.get("content-type", "")
             .split(";", 1)[0]
@@ -370,6 +540,15 @@ def create_http_proxy_app(
                 _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
                 status_code=502,
             )
+        if is_jsonrpc_batch(response_message):
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32603,
+                    "JSON-RPC batch responses are not supported by IntentGuard.",
+                ),
+                status_code=502,
+            )
         if not is_jsonrpc_message(response_message):
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
@@ -385,6 +564,7 @@ def create_http_proxy_app(
         )
 
     async def delete_mcp(request: Request) -> Response:
+        purge_expired_sessions()
         session_id = request.headers.get("mcp-session-id")
         client: httpx.AsyncClient = request.app.state.upstream_client
         try:
@@ -400,7 +580,7 @@ def create_http_proxy_app(
             body = await upstream_response.aread()
             response_headers = _upstream_response_headers(upstream_response.headers)
             if session_id:
-                sessions.pop(session_id, None)
+                evict_http_session(session_id)
             return Response(
                 content=body,
                 status_code=upstream_response.status_code,
@@ -462,8 +642,7 @@ def create_http_proxy_app(
                 )
                 if client_session_id and client_session_id != session_id:
                     raise ValueError("Upstream endpoint session does not match the client session.")
-                legacy_message_endpoints[session_id] = resolved
-                legacy_interceptors[session_id] = interceptor
+                touch_legacy_session(session_id, interceptor, resolved)
                 first_endpoint = (session_id, proxy_endpoint, metadata)
                 break
         except ValueError:
@@ -481,6 +660,9 @@ def create_http_proxy_app(
             return Response(status_code=502)
 
         async def event_stream() -> AsyncIterator[bytes]:
+            owned_sessions: set[str] = {first_endpoint[0]}
+            completed_cleanly = False
+
             async def encode_event(
                 event_name: str | None,
                 data: str | None,
@@ -510,10 +692,16 @@ def create_http_proxy_app(
                             ),
                             True,
                         )
-                    legacy_message_endpoints[session_id] = resolved
-                    legacy_interceptors[session_id] = interceptor
+                    touch_legacy_session(session_id, interceptor, resolved)
+                    owned_sessions.add(session_id)
                     data = proxy_endpoint
-                elif event_name == "message":
+                elif event_name == "message" or (
+                    event_name is None and data is not None
+                ):
+                    stamp = next_access_stamp()
+                    for sid in owned_sessions:
+                        if legacy_interceptors.get(sid) is interceptor:
+                            legacy_last_seen[sid] = stamp
                     try:
                         message = json.loads(
                             data or "",
@@ -557,6 +745,7 @@ def create_http_proxy_app(
                     yield frame
                     if stop:
                         return
+                completed_cleanly = True
             except httpx.RequestError:
                 error_message = _jsonrpc_error(
                     None,
@@ -569,6 +758,12 @@ def create_http_proxy_app(
                     [],
                 )
             finally:
+                if not completed_cleanly:
+                    for sid in owned_sessions:
+                        if legacy_interceptors.get(sid) is interceptor:
+                            legacy_message_endpoints.pop(sid, None)
+                            legacy_interceptors.pop(sid, None)
+                            legacy_last_seen.pop(sid, None)
                 await upstream_response.aclose()
 
         return StreamingResponse(
@@ -589,6 +784,10 @@ def create_http_proxy_app(
             return JSONResponse(
                 _jsonrpc_error(None, -32700, "Parse error: expected a JSON-RPC message.")
             )
+        if is_jsonrpc_batch(message):
+            return JSONResponse(
+                _jsonrpc_error(None, -32600, JSONRPC_BATCH_UNSUPPORTED_MESSAGE)
+            )
         if not is_jsonrpc_message(message):
             if isinstance(message, dict):
                 candidate_id = message.get("id")
@@ -599,6 +798,7 @@ def create_http_proxy_app(
             )
         assert isinstance(message, dict)
         request_id = message.get("id")
+        purge_expired_sessions()
         session_id = request.query_params.get("sessionId")
         endpoint = legacy_message_endpoints.get(session_id or "")
         interceptor = legacy_interceptors.get(session_id or "")
@@ -607,11 +807,18 @@ def create_http_proxy_app(
                 _jsonrpc_error(request_id, -32004, "Unknown legacy SSE session."),
                 status_code=404,
             )
+        if session_id:
+            legacy_last_seen[session_id] = next_access_stamp()
 
         forward, local_response = await interceptor.handle_client_message(message)
+        synthetic_error = interceptor.pop_synthetic_upstream_error()
         if local_response is not None:
             return JSONResponse(local_response)
         if forward is None:
+            if synthetic_error is not None:
+                return await forward_synthetic_error(
+                    request, endpoint, synthetic_error, request_id
+                )
             return Response(status_code=202)
 
         client: httpx.AsyncClient = request.app.state.upstream_client
@@ -673,6 +880,15 @@ def create_http_proxy_app(
                 _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
                 status_code=502,
             )
+        if is_jsonrpc_batch(response_message):
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32603,
+                    "JSON-RPC batch responses are not supported by IntentGuard.",
+                ),
+                status_code=502,
+            )
         if not is_jsonrpc_message(response_message):
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
@@ -696,6 +912,9 @@ def create_http_proxy_app(
         ],
         lifespan=lifespan,
     )
+    app.state.sessions = sessions
+    app.state.legacy_interceptors = legacy_interceptors
+    app.state.legacy_message_endpoints = legacy_message_endpoints
 
     async def validate_host_header(request: Request, call_next):
         if not _is_allowed_host_header(request.headers.get("host")):

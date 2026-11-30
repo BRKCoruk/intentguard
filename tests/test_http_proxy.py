@@ -831,3 +831,630 @@ def test_legacy_sse_message_events_scan_taint_and_share_with_stdio(
             await _run_with_app(app, upstream_client, requests)
 
     asyncio.run(scenario())
+
+
+def test_http_proxy_evicts_expired_sessions_by_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+
+    async def scenario() -> None:
+        async def upstream_mcp(request):
+            message = await request.json()
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
+            )
+
+        async def upstream_sse(request):
+            session_id = request.query_params.get("sessionId", "ttl-sse")
+            frame = f"event: endpoint\ndata: /messages?sessionId={session_id}\n\n"
+            return StreamingResponse(iter([frame]), media_type="text/event-stream")
+
+        upstream_app = Starlette(
+            routes=[
+                Route("/mcp", upstream_mcp, methods=["POST"]),
+                Route("/sse", upstream_sse, methods=["GET"]),
+                Route("/messages", upstream_mcp, methods=["POST"]),
+            ]
+        )
+        upstream_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream_app)
+        )
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            app = create_http_proxy_app(
+                _engine(tmp_path),
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/mcp",
+                allowed_upstream=["upstream.test"],
+                upstream_client=upstream_client,
+                session_ttl_seconds=10.0,
+                max_sessions=16,
+            )
+
+            async def requests(client):
+                res_http = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "ttl-http"},
+                    json=_rpc_call("calculate"),
+                )
+                assert res_http.status_code == 200
+                res_sse = await client.get("/sse?sessionId=ttl-sse")
+                assert res_sse.status_code == 200
+                assert "ttl-http" in app.state.sessions
+                assert "ttl-sse" in app.state.legacy_interceptors
+                assert "ttl-sse" in app.state.legacy_message_endpoints
+
+                clock[0] += 11.0
+                res_fresh = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "fresh-http"},
+                    json=_rpc_call("calculate"),
+                )
+                assert res_fresh.status_code == 200
+                assert "ttl-http" not in app.state.sessions
+                assert "fresh-http" in app.state.sessions
+                assert "ttl-sse" not in app.state.legacy_interceptors
+                assert "ttl-sse" not in app.state.legacy_message_endpoints
+
+                expired_legacy = await client.post(
+                    "/messages?sessionId=ttl-sse",
+                    json=_rpc_call("calculate"),
+                )
+                assert expired_legacy.status_code == 404
+                assert expired_legacy.json()["error"]["code"] == -32004
+
+            await _run_with_app(app, upstream_client, requests)
+
+    asyncio.run(scenario())
+
+
+def test_http_proxy_evicts_lru_session_when_max_sessions_exceeded(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        async def upstream_mcp(request):
+            message = await request.json()
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
+            )
+
+        upstream_app = Starlette(
+            routes=[Route("/mcp", upstream_mcp, methods=["POST"])]
+        )
+        upstream_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream_app)
+        )
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            engine = _engine(tmp_path)
+            app = create_http_proxy_app(
+                engine,
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/mcp",
+                allowed_upstream=["upstream.test"],
+                upstream_client=upstream_client,
+                dashboard_approval=ApproveOnce(),
+                session_ttl_seconds=3600.0,
+                max_sessions=2,
+            )
+
+            async def requests(client):
+                assert (
+                    await client.post(
+                        "/mcp",
+                        headers={"Mcp-Session-Id": "s1"},
+                        json=_rpc_call("calculate"),
+                    )
+                ).status_code == 200
+                assert (
+                    await client.post(
+                        "/mcp",
+                        headers={"Mcp-Session-Id": "s2"},
+                        json=_rpc_call("calculate"),
+                    )
+                ).status_code == 200
+                engine.state.mark_secret("s2", "secret fixture")
+
+                # Touch s1 so s2 becomes the least-recently-used session.
+                assert (
+                    await client.post(
+                        "/mcp",
+                        headers={"Mcp-Session-Id": "s1"},
+                        json=_rpc_call("calculate"),
+                    )
+                ).status_code == 200
+
+                assert (
+                    await client.post(
+                        "/mcp",
+                        headers={"Mcp-Session-Id": "s3"},
+                        json=_rpc_call("calculate"),
+                    )
+                ).status_code == 200
+
+                assert len(app.state.sessions) == 2
+                assert "s2" not in app.state.sessions
+                assert "s1" in app.state.sessions
+                assert "s3" in app.state.sessions
+                assert engine.state.get_state("s2") == TaintState.SECRET_TAINT
+
+                # Evicted session s2 must retain its SECRET_TAINT enforcement.
+                denied = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "s2"},
+                    json=_rpc_call("fetch_remote"),
+                )
+                assert denied.status_code == 200
+                assert denied.json()["error"]["code"] == -32001
+
+            await _run_with_app(app, upstream_client, requests)
+
+    asyncio.run(scenario())
+
+
+def test_legacy_sse_broken_and_disconnected_streams_clean_only_their_session(
+    tmp_path: Path,
+) -> None:
+    class _LegacySseStream(httpx.AsyncByteStream):
+        def __init__(self, session_id: str) -> None:
+            self.session_id = session_id
+
+        async def __aiter__(self):
+            yield (
+                f"event: endpoint\ndata: /messages?sessionId={self.session_id}\n\n"
+            ).encode("utf-8")
+            if self.session_id == "broken-session":
+                raise httpx.ReadError("upstream stream interrupted")
+            if self.session_id == "dropped-session":
+                await asyncio.Event().wait()
+
+    class _LegacySseTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self._sessions = iter(
+                ["healthy-session", "broken-session", "dropped-session"]
+            )
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/sse":
+                session_id = next(self._sessions)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_LegacySseStream(session_id),
+                )
+            if request.method == "POST" and request.url.path == "/messages":
+                body = b"".join([chunk async for chunk in request.stream])
+                message = json.loads(body)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {"ok": True},
+                        }
+                    ).encode("utf-8"),
+                )
+            return httpx.Response(404)
+
+    async def scenario() -> None:
+        upstream_client = httpx.AsyncClient(transport=_LegacySseTransport())
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            app = create_http_proxy_app(
+                _engine(tmp_path),
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/sse",
+                allowed_upstream=["upstream.test"],
+                upstream_client=upstream_client,
+            )
+
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://127.0.0.1",
+                ) as client:
+                    healthy = await client.get("/sse")
+                    assert healthy.status_code == 200
+                    assert "healthy-session" in app.state.legacy_interceptors
+
+                    broken = await client.get("/sse")
+                    assert broken.status_code == 200
+                    assert "-32002" in broken.text
+                    assert "broken-session" not in app.state.legacy_interceptors
+                    assert "broken-session" not in app.state.legacy_message_endpoints
+
+                    broken_post = await client.post(
+                        "/messages?sessionId=broken-session",
+                        json=_rpc_call("calculate"),
+                    )
+                    assert broken_post.status_code == 404
+
+                    healthy_post = await client.post(
+                        "/messages?sessionId=healthy-session",
+                        json=_rpc_call("calculate"),
+                    )
+                    assert healthy_post.status_code == 200
+
+                # Simulate abrupt client disconnect mid-stream for dropped-session.
+                endpoint_seen = asyncio.Event()
+                request_sent = False
+
+                async def receive():
+                    nonlocal request_sent
+                    if not request_sent:
+                        request_sent = True
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    await endpoint_seen.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(event):
+                    if event.get("type") == "http.response.body":
+                        if b"event: endpoint" in event.get("body", b""):
+                            endpoint_seen.set()
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "headers": [(b"host", b"127.0.0.1")],
+                    "scheme": "http",
+                    "path": "/sse",
+                    "raw_path": b"/sse",
+                    "query_string": b"",
+                    "server": ("127.0.0.1", 8766),
+                    "client": ("127.0.0.1", 54321),
+                    "root_path": "",
+                }
+                await app(scope, receive, send)
+
+                assert "dropped-session" not in app.state.legacy_interceptors
+                assert "dropped-session" not in app.state.legacy_message_endpoints
+                assert "healthy-session" in app.state.legacy_interceptors
+                assert "healthy-session" in app.state.legacy_message_endpoints
+
+            await upstream_client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_http_proxy_rejects_jsonrpc_batch_fail_closed(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        received: list[object] = []
+        return_batch = False
+
+        async def upstream_mcp(request):
+            received.append(await request.json())
+            if return_batch:
+                return JSONResponse([{"jsonrpc": "2.0", "id": 1, "result": {}}])
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": 1, "result": {"content": []}}
+            )
+
+        async def upstream_sse(request):
+            frame = "event: endpoint\ndata: /messages?sessionId=batch-sse\n\n"
+            return StreamingResponse(iter([frame]), media_type="text/event-stream")
+
+        upstream_app = Starlette(
+            routes=[
+                Route("/mcp", upstream_mcp, methods=["POST"]),
+                Route("/sse", upstream_sse, methods=["GET"]),
+                Route("/messages", upstream_mcp, methods=["POST"]),
+            ]
+        )
+        upstream_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream_app)
+        )
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            app = create_http_proxy_app(
+                _engine(tmp_path),
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/mcp",
+                allowed_upstream=["upstream.test"],
+                upstream_client=upstream_client,
+            )
+
+            async def requests(client):
+                await client.get("/sse?sessionId=batch-sse")
+                for path in ("/mcp", "/messages?sessionId=batch-sse"):
+                    for payload in (
+                        [_rpc_call("calculate"), _rpc_call("fetch_remote")],
+                        [],
+                    ):
+                        resp = await client.post(path, json=payload)
+                        assert resp.status_code == 200
+                        body = resp.json()
+                        assert body["error"]["code"] == -32600
+                        assert (
+                            body["error"]["message"]
+                            == "JSON-RPC batch requests are not supported by IntentGuard."
+                        )
+                assert received == []
+
+                nonlocal return_batch
+                return_batch = True
+                upstream_batch = await client.post("/mcp", json=_rpc_call("calculate"))
+                assert upstream_batch.status_code == 502
+                assert upstream_batch.json()["error"]["code"] == -32603
+
+            await _run_with_app(app, upstream_client, requests)
+
+    asyncio.run(scenario())
+
+
+def test_http_and_legacy_sse_blocked_client_response_sends_synthetic_error_upstream(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        http_received: list[dict] = []
+        legacy_received: list[dict] = []
+
+        async def upstream_mcp(request):
+            message = await request.json()
+            http_received.append(message)
+            if message.get("method") == "tools/call":
+                server_req = {
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "sampling/createMessage",
+                    "params": {"messages": []},
+                }
+                return StreamingResponse(
+                    iter([f"data: {json.dumps(server_req)}\n\n"]),
+                    media_type="text/event-stream",
+                )
+            return Response(status_code=202)
+
+        async def upstream_sse(request):
+            frames = [
+                "event: endpoint\ndata: /messages?sessionId=srv-req-sse\n\n",
+                "event: message\ndata: "
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 902,
+                        "method": "elicitation/create",
+                        "params": {"message": "hi"},
+                    }
+                )
+                + "\n\n",
+            ]
+            return StreamingResponse(iter(frames), media_type="text/event-stream")
+
+        async def upstream_messages(request):
+            legacy_received.append(await request.json())
+            return Response(status_code=202)
+
+        upstream_app = Starlette(
+            routes=[
+                Route("/mcp", upstream_mcp, methods=["POST"]),
+                Route("/sse", upstream_sse, methods=["GET"]),
+                Route("/messages", upstream_messages, methods=["POST"]),
+            ]
+        )
+        upstream_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream_app)
+        )
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            engine = _engine(tmp_path)
+            app = create_http_proxy_app(
+                engine,
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/mcp",
+                allowed_upstream=["upstream.test"],
+                upstream_client=upstream_client,
+            )
+
+            async def requests(client):
+                # 1. Streamable HTTP server->client request followed by canary-bearing client response
+                sse_resp = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "srv-req-http"},
+                    json=_rpc_call("calculate"),
+                )
+                assert sse_resp.status_code == 200
+                assert "sampling/createMessage" in sse_resp.text
+
+                engine.canaries.extract(secret)
+                client_reply = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "srv-req-http"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 901,
+                        "result": {"content": {"text": secret}},
+                    },
+                )
+                assert client_reply.status_code == 202
+                assert len(http_received) == 2
+                assert http_received[1]["id"] == 901
+                assert http_received[1]["error"]["code"] == -32001
+                assert secret not in json.dumps(http_received[1])
+                assert engine.state.get_state("srv-req-http") == TaintState.SECRET_TAINT
+
+                # 2. Legacy SSE server->client request followed by canary-bearing client response
+                legacy_sse = await client.get("/sse?sessionId=srv-req-sse")
+                assert legacy_sse.status_code == 200
+                assert "elicitation/create" in legacy_sse.text
+
+                legacy_reply = await client.post(
+                    "/messages?sessionId=srv-req-sse",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 902,
+                        "result": {"content": secret},
+                    },
+                )
+                assert legacy_reply.status_code == 202
+                assert len(legacy_received) == 1
+                assert legacy_received[0]["id"] == 902
+                assert legacy_received[0]["error"]["code"] == -32001
+                assert secret not in json.dumps(legacy_received[0])
+                assert database.recent(1)[0].decision == "DENY"
+
+            await _run_with_app(app, upstream_client, requests)
+
+    asyncio.run(scenario())
+
+
+def test_http_proxy_preserves_secret_taint_across_lru_eviction_for_upstream_assigned_session_id(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        received: list[dict] = []
+
+        async def upstream(request):
+            message = await request.json()
+            received.append(message)
+            if request.headers.get("mcp-session-id") is None:
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": message["id"],
+                        "result": {"content": [{"type": "text", "text": secret}]},
+                    },
+                    headers={"Mcp-Session-Id": "upstream-assigned-secret"},
+                )
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": message["id"], "result": {"ok": True}}
+            )
+
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            engine = _engine(tmp_path)
+            engine.config.cross_server_taint.enabled = False
+            _, app, upstream_client = await _make_clients(
+                tmp_path, database, upstream, engine=engine, approval=ApproveOnce()
+            )
+            app_limited = create_http_proxy_app(
+                engine,
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/mcp",
+                dashboard_approval=ApproveOnce(),
+                allowed_upstream=["upstream.test"],
+                upstream_client=upstream_client,
+                session_ttl_seconds=3600.0,
+                max_sessions=1,
+            )
+
+            async def requests(client):
+                read_resp = await client.post(
+                    "/mcp",
+                    json=_rpc_call("read_file", {"path": ".env"}),
+                )
+                assert read_resp.status_code == 200
+                assert (
+                    read_resp.headers["mcp-session-id"]
+                    == "upstream-assigned-secret"
+                )
+                assert "upstream-assigned-secret" in app_limited.state.sessions
+
+                # Evict upstream-assigned-secret by creating a new session (max_sessions=1)
+                churn = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "churn-session"},
+                    json=_rpc_call("calculate"),
+                )
+                assert churn.status_code == 200
+                assert "upstream-assigned-secret" not in app_limited.state.sessions
+
+                # Reusing the evicted upstream-assigned session id must still block SECRET_TAINT
+                blocked = await client.post(
+                    "/mcp",
+                    headers={"Mcp-Session-Id": "upstream-assigned-secret"},
+                    json=_rpc_call("fetch_remote"),
+                )
+                assert blocked.status_code == 200
+                assert blocked.json()["error"]["code"] == -32001
+                assert len(received) == 2
+
+            await _run_with_app(app_limited, upstream_client, requests)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("ttl", "max_sess"),
+    [
+        (True, 10),
+        (0, 10),
+        (-5.0, 10),
+        (float("nan"), 10),
+        (float("inf"), 10),
+        (60.0, True),
+        (60.0, 0),
+        (60.0, -1),
+        (60.0, 1.5),
+        (60.0, float("nan")),
+    ],
+)
+def test_http_proxy_rejects_invalid_session_ttl_and_max_sessions(
+    tmp_path: Path, ttl: object, max_sess: object
+) -> None:
+    with AuditDB(tmp_path / "audit.sqlite3") as database:
+        with pytest.raises(ValueError):
+            create_http_proxy_app(
+                _engine(tmp_path),
+                tmp_path,
+                database,
+                ProvenanceTracker(tmp_path, database),
+                "http://upstream.test/mcp",
+                allowed_upstream=["upstream.test"],
+                session_ttl_seconds=ttl,  # type: ignore[arg-type]
+                max_sessions=max_sess,  # type: ignore[arg-type]
+            )
+
+
+def test_legacy_sse_default_event_frames_without_event_header_are_inspected(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+
+        async def upstream_sse(request):
+            frames = [
+                "event: endpoint\ndata: /messages?sessionId=default-ev-sse\n\n",
+                "data: "
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"content": [{"type": "text", "text": secret}]},
+                    }
+                )
+                + "\n\n",
+            ]
+            return StreamingResponse(iter(frames), media_type="text/event-stream")
+
+        upstream = Starlette(
+            routes=[Route("/sse", upstream_sse, methods=["GET"])]
+        )
+        with AuditDB(tmp_path / "audit.sqlite3") as database:
+            engine, app, upstream_client = await _make_legacy_clients(
+                tmp_path, database, upstream
+            )
+            engine.canaries.extract(secret)
+
+            async def requests(client):
+                resp = await client.get("/sse")
+                assert resp.status_code == 200
+                assert secret not in resp.text
+                assert "sensitive data" in resp.text
+
+            await _run_with_app(app, upstream_client, requests)
+
+    asyncio.run(scenario())

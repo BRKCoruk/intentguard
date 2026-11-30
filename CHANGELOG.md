@@ -19,6 +19,22 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
   dashboard portuyla çakışmayacak şekilde ayırır; `uninstall` temiz geri yükler.
 
 ### Düzeltilenler
+- **HTTP/SSE oturum TTL, LRU kapasite sınırı ve kopan SSE akışı temizliği:**
+  `create_http_proxy_app` içine `session_ttl_seconds: float = 3600.0` ve
+  `max_sessions: int = 256` parametreleri eklendi. Her Streamable HTTP ve
+  Legacy SSE oturumu için `last_seen` zaman damgası tutulur; süresi dolan
+  oturumlar temizlenir ve `max_sessions` sınırı aşılırsa en eski boşta kalan
+  oturum (LRU) çıkarılır (çıkarılan oturumların `TaintStateMachine` taint
+  durumu korunur). Kopan, iptal edilen veya reddedilen Legacy SSE bağlantıları
+  `finally` bloğunda yalnızca kendi `legacy_message_endpoints` ve
+  `legacy_interceptors` girişlerini temizler.
+- **Engellenen istemci→sunucu yanıtlarında sentetik `-32001` hata yanıtı:**
+  `sampling/createMessage`, `elicitation/create` ve `roots/list` gibi sunucu
+  kaynaklı isteklere verilen istemci yanıtları canary içerdiğinde yanıt sessizce
+  düşürülmek yerine `Interceptor.pop_synthetic_upstream_error()` üzerinden
+  `mcp_stdio` ve `http_streamable` proxy'leri aracılığıyla sunucuya aynı istek
+  ID'siyle sentetik JSON-RPC `-32001` hata yanıtı gönderilir; böylece sunucu
+  zaman aşımına kadar asılı kalmaz ve hassas veri sızdırılmaz.
 - **Dashboard bağlanma doğrulaması (fail-closed) ve atomik token yönetimi:**
   `DashboardServer.start()` önce `127.0.0.1:<port>` soketini bağlar, token'ı
   atomik olarak yazar ve `stop()` yalnızca kendi token'ını temizler.
@@ -33,6 +49,13 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
   (`"Etkin oturum yok"`, `"Henüz politika olayı yok"`) ile tutarlı hâle getirildi.
 
 ### Güvenlik
+- **JSON-RPC 2.0 batch isteklerinin fail-closed reddi:**
+  MCP 2025-06 spesifikasyonuyla uyumlu olarak hem `mcp_stdio` hem de
+  `http_streamable` (`/mcp` ve `/messages`) katmanlarında JSON-RPC batch (dizi)
+  istekleri `-32600` (`"JSON-RPC batch requests are not supported by IntentGuard."`)
+  hatasıyla deterministik ve fail-closed biçimde reddedilir; upstream'den gelen
+  batch yanıtları da HTTP proxy'de `502` / `-32603` ile, stdio'da ise tanı
+  günlüğüne düşürülerek engellenir.
 - **Çapraz sunucu canary paylaşımı (`shared_canaries` & `canary.salt`):**
   `AuditDB` içine TTL'li `shared_canaries` tablosu eklendi; tabloya hiçbir
   zaman ham sır veya çözülebilir kopya yazılmaz, yalnızca kullanıcıya özel

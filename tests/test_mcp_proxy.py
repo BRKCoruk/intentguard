@@ -2575,3 +2575,168 @@ def test_mcp_annotations_pinning_drift_and_allowlist_enforcement(tmp_path: Path)
         database.close()
 
     asyncio.run(scenario())
+
+
+def test_stdio_proxy_rejects_jsonrpc_batch_fail_closed(tmp_path: Path) -> None:
+    received_path = tmp_path / "received.jsonl"
+    server_script = (
+        "import json,sys;"
+        "from pathlib import Path;"
+        f"out=Path({str(received_path)!r});"
+        "\nfor line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    out.write_text(out.read_text() + line if out.exists() else line)\n"
+        "    msg=json.loads(line)\n"
+        "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'ok':True}}),flush=True)\n"
+    )
+    database = AuditDB(":memory:")
+    engine = _engine(tmp_path)
+    provenance = ProvenanceTracker(tmp_path, database)
+    client_input = io.BytesIO(
+        b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+    )
+    client_output = io.BytesIO()
+    diagnostics = io.BytesIO()
+
+    exit_code = asyncio.run(
+        run_stdio_proxy(
+            [sys.executable, "-u", "-c", server_script],
+            engine,
+            str(tmp_path),
+            database,
+            provenance,
+            "stdio-batch",
+            stdin_stream=client_input,
+            stdout_stream=client_output,
+            stderr_stream=diagnostics,
+        )
+    )
+
+    assert exit_code == 0
+    output_lines = client_output.getvalue().splitlines()
+    assert len(output_lines) == 2
+    batch_err = json.loads(output_lines[0])
+    assert batch_err["id"] is None
+    assert batch_err["error"]["code"] == -32600
+    assert (
+        batch_err["error"]["message"]
+        == "JSON-RPC batch requests are not supported by IntentGuard."
+    )
+    assert json.loads(output_lines[1]) == {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"ok": True},
+    }
+    received_lines = received_path.read_text(encoding="utf-8").splitlines()
+    assert len(received_lines) == 1
+    assert json.loads(received_lines[0])["id"] == 2
+    database.close()
+
+
+def test_blocked_client_response_sets_synthetic_error_and_unblocks_stdio_server(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+
+    async def unit_checks() -> None:
+        for rid, method in (
+            (601, "sampling/createMessage"),
+            (602, "elicitation/create"),
+            (603, "roots/list"),
+        ):
+            db = AuditDB(":memory:")
+            interceptor = _interceptor(tmp_path, db, f"unit-{rid}")
+            interceptor.engine.canaries.extract(secret)
+            srv_msg = await interceptor.handle_server_message(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": {"info": "ok"}}
+            )
+            assert "error" not in srv_msg
+            fwd, loc = await interceptor.handle_client_message(
+                {"jsonrpc": "2.0", "id": rid, "result": {"content": {"text": secret}}}
+            )
+            assert fwd is None and loc is None
+            err = interceptor.pop_synthetic_upstream_error()
+            assert err is not None
+            assert err["id"] == rid
+            assert err["error"]["code"] == -32001
+            assert secret not in json.dumps(err)
+            assert interceptor.pop_synthetic_upstream_error() is None
+            db.close()
+
+    asyncio.run(unit_checks())
+
+    received_file = tmp_path / "server_received.json"
+    server_script = (
+        "import json,sys;"
+        "from pathlib import Path;"
+        "print(json.dumps({'jsonrpc':'2.0','id':77,'method':'sampling/createMessage','params':{'messages':[]}}),flush=True);"
+        "line=sys.stdin.readline();"
+        f"Path({str(received_file)!r}).write_text(line,encoding='utf-8')"
+    )
+
+    read_fd, write_fd = os.pipe()
+    client_input = os.fdopen(read_fd, "rb", buffering=0)
+    sent_reply = False
+
+    class _ResponderStream(io.BytesIO):
+        def write(self, b: bytes) -> int:
+            nonlocal sent_reply
+            written = super().write(b)
+            if not sent_reply and b"sampling/createMessage" in b:
+                sent_reply = True
+                reply = (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 77,
+                            "result": {"content": {"text": secret}},
+                        }
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                os.write(write_fd, reply)
+                os.close(write_fd)
+            return written
+
+    client_output = _ResponderStream()
+    diagnostics = io.BytesIO()
+    database = AuditDB(":memory:")
+    engine = _engine(tmp_path)
+    engine.canaries.extract(secret)
+    provenance = ProvenanceTracker(tmp_path, database)
+
+    try:
+        exit_code = asyncio.run(
+            asyncio.wait_for(
+                run_stdio_proxy(
+                    [sys.executable, "-u", "-c", server_script],
+                    engine,
+                    str(tmp_path),
+                    database,
+                    provenance,
+                    "stdio-synthetic-err",
+                    stdin_stream=client_input,
+                    stdout_stream=client_output,
+                    stderr_stream=diagnostics,
+                ),
+                timeout=5.0,
+            )
+        )
+    finally:
+        client_input.close()
+        if not sent_reply:
+            os.close(write_fd)
+
+    assert exit_code == 0
+    assert received_file.exists()
+    received_msg = json.loads(received_file.read_text(encoding="utf-8"))
+    assert received_msg["jsonrpc"] == "2.0"
+    assert received_msg["id"] == 77
+    assert received_msg["error"]["code"] == -32001
+    assert secret not in json.dumps(received_msg)
+    assert engine.state.get_state("stdio-synthetic-err") == TaintState.SECRET_TAINT
+    assert database.recent(1)[0].decision == "DENY"
+    database.close()

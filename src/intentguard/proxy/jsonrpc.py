@@ -5,8 +5,17 @@ from __future__ import annotations
 import json
 
 
+JSONRPC_BATCH_UNSUPPORTED_MESSAGE = (
+    "JSON-RPC batch requests are not supported by IntentGuard."
+)
+
+
 def reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def is_jsonrpc_batch(message: object) -> bool:
+    return isinstance(message, list)
 
 
 def is_jsonrpc_message(message: object) -> bool:

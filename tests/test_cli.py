@@ -352,3 +352,219 @@ def test_http_proxy_shared_dashboard_and_connect_fail_closed(
             )
 
     asyncio.run(scenario())
+
+
+def test_policy_check_cli_validates_schema_and_warnings(tmp_path: Path, capsys) -> None:
+    # Default policy passes with 0 and no warnings
+    assert main(["policy", "check"]) == 0
+    default_out = capsys.readouterr()
+    assert "Policy valid" in default_out.out
+    assert "WARNING" not in default_out.out
+    assert default_out.err == ""
+
+    # Valid custom policy passes
+    valid_policy = tmp_path / "valid.yaml"
+    valid_policy.write_text(
+        "no_access_paths:\n  - '.intentguard/**'\nallowed_domains:\n  - api.github.com\n",
+        encoding="utf-8",
+    )
+    assert main(["policy", "check", "--policy", str(valid_policy)]) == 0
+    assert "Policy valid" in capsys.readouterr().out
+
+    # Unknown subkeys fail with exit code 1
+    for bad_content in (
+        "shell_guard:\n  bogus: 1\n",
+        "tool_pinning:\n  bogus: 1\n",
+        "cross_server_taint:\n  bogus: 1\n",
+        "allowed_domains:\n  - https://api.github.com\n",
+    ):
+        bad_policy = tmp_path / "bad.yaml"
+        bad_policy.write_text(bad_content, encoding="utf-8")
+        assert main(["policy", "check", "--policy", str(bad_policy)]) == 1
+        err_out = capsys.readouterr()
+        assert err_out.err.strip() != ""
+
+    # YAML syntax error and missing file fail with 1
+    syntax_err = tmp_path / "syntax.yaml"
+    syntax_err.write_text("shell_guard: [\n", encoding="utf-8")
+    assert main(["policy", "check", "--policy", str(syntax_err)]) == 1
+    assert capsys.readouterr().err.strip() != ""
+
+    assert main(["policy", "check", "--policy", str(tmp_path / "missing.yaml")]) == 1
+    assert capsys.readouterr().err.strip() != ""
+
+    # Warnings: overly broad pattern, empty no_access_paths, overlapping domains
+    warn_policy = tmp_path / "warn.yaml"
+    warn_policy.write_text(
+        """
+no_access_paths: []
+sensitive_file_patterns:
+  - "*token*"
+allowed_domains:
+  - "*.github.com"
+  - "api.github.com"
+""",
+        encoding="utf-8",
+    )
+    assert main(["policy", "check", "--policy", str(warn_policy)]) == 0
+    warn_out = capsys.readouterr()
+    assert "WARNING" in warn_out.out
+    assert "*token*" in warn_out.out
+    assert "no_access_paths" in warn_out.out
+    assert "api.github.com" in warn_out.out
+
+
+def test_policy_explain_cli_matches_engine_evaluate_across_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from intentguard.engine.policy_engine import PolicyEngine, PolicyRequest
+    from intentguard.engine.state import TaintState
+
+    monkeypatch.chdir(tmp_path)
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        """
+no_access_paths:
+  - ".intentguard/**"
+sensitive_file_patterns:
+  - "*.env*"
+external_network_tools:
+  - "fetch*"
+allowed_domains:
+  - "api.github.com"
+per_server_overrides:
+  github:
+    allowed_domains:
+      - "api.github.com"
+  strict:
+    allowed_domains:
+      - "docs.python.org"
+""",
+        encoding="utf-8",
+    )
+
+    for state_name in ("CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"):
+        engine = PolicyEngine(tmp_path, policy_path=policy_file)
+        if state_name == "UNTRUSTED_INPUT":
+            engine.state.mark_untrusted("s")
+        elif state_name == "SECRET_TAINT":
+            engine.state.mark_secret("s")
+
+        expected_decision, expected_reason = engine.evaluate(
+            PolicyRequest(
+                scope="s",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "https://api.github.com/repos"},
+                server_name="github",
+            )
+        )
+
+        exit_code = main(
+            [
+                "policy",
+                "explain",
+                "--policy",
+                str(policy_file),
+                "--tool",
+                "fetch",
+                "--action",
+                "tool_call",
+                "--args",
+                '{"url": "https://api.github.com/repos"}',
+                "--state",
+                state_name,
+                "--server-name",
+                "github",
+                "--json",
+            ]
+        )
+        assert exit_code == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["decision"] == expected_decision.value
+        assert payload["reason"] == expected_reason
+        assert payload["state"] == state_name
+        assert payload["server_name"] == "github"
+        assert payload["server_override_applied"] is True
+
+    # Human-readable output + disallowed domain under CLEAN + shell + annotations
+    assert (
+        main(
+            [
+                "policy",
+                "explain",
+                "--policy",
+                str(policy_file),
+                "--tool",
+                "fetch",
+                "--args",
+                '{"url": "https://evil.example/exfil"}',
+                "--state",
+                "CLEAN",
+                "--server-name",
+                "github",
+            ]
+        )
+        == 0
+    )
+    text_out = capsys.readouterr().out
+    assert "DENY" in text_out
+
+    assert (
+        main(
+            [
+                "policy",
+                "explain",
+                "--policy",
+                str(policy_file),
+                "--tool",
+                "custom_sync",
+                "--annotations",
+                '{"openWorldHint": true}',
+                "--args",
+                '{"url": "https://api.github.com/repos"}',
+                "--state",
+                "CLEAN",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    ann_payload = json.loads(capsys.readouterr().out)
+    assert ann_payload["decision"] == "ASK_USER"
+
+    assert (
+        main(
+            [
+                "policy",
+                "explain",
+                "--policy",
+                str(policy_file),
+                "--tool",
+                "bash",
+                "--action",
+                "shell",
+                "--command",
+                "pytest -q",
+                "--state",
+                "SECRET_TAINT",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    shell_payload = json.loads(capsys.readouterr().out)
+    assert shell_payload["decision"] == "DENY"
+
+    # Invalid JSON args/annotations fail with 1
+    assert (
+        main(["policy", "explain", "--tool", "fetch", "--args", "{bad"])
+        == 1
+    )
+    assert capsys.readouterr().err.strip() != ""
+    assert (
+        main(["policy", "explain", "--tool", "fetch", "--annotations", "[]"])
+        == 1
+    )
+    assert capsys.readouterr().err.strip() != ""
+    assert not (tmp_path / ".intentguard").exists()

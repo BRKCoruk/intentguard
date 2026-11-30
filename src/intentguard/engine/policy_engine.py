@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import Enum
+import ipaddress
 import itertools
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 import fnmatch
 import glob
 import os
 import re
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from intentguard.engine.canary import CanaryStore
 from intentguard.engine.canonicalizer import (
@@ -44,6 +46,193 @@ _UNRESOLVED_VAR_RE = re.compile(
 _HOME_VAR_RE = re.compile(r"\$\{HOME\}|\$HOME(?![A-Za-z0-9_])")
 _HOME_ASSIGN_RE = re.compile(r"(?:^|[;&|\s])HOME=")
 _MAX_GLOB_EXPANSIONS = 200
+_DOMAIN_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_EXPLICIT_URL_KEYS = frozenset(
+    {
+        "url",
+        "uri",
+        "href",
+        "target_url",
+        "base_url",
+        "webhook_url",
+        "callback_url",
+        "redirect_url",
+    }
+)
+_HTTP_URL_RE = re.compile(r"https?://[^\s\"'<>`]*", re.IGNORECASE)
+
+
+def _is_valid_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def normalize_domain_pattern(pattern: str) -> str:
+    """Normalize a domain allowlist entry for case-insensitive matching."""
+    return pattern.strip().lower().rstrip(".")
+
+
+def validate_domain_pattern(pattern: str) -> str | None:
+    """Return an error string if a domain pattern is invalid, else None."""
+    if not isinstance(pattern, str):
+        return "Domain pattern must be a string."
+    trimmed = pattern.strip()
+    if not trimmed:
+        return "Domain pattern cannot be empty."
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+        return f"Domain pattern {pattern!r} cannot contain whitespace or control characters."
+    if not trimmed.isascii():
+        return f"Domain pattern {pattern!r} must contain ASCII characters only."
+    for forbidden in ("://", "/", "\\", "@", "?", "#"):
+        if forbidden in trimmed:
+            return f"Domain pattern {pattern!r} must be a bare host or '*.domain', without '{forbidden}'."
+    if trimmed.startswith(".") or ".." in trimmed:
+        return f"Domain pattern {pattern!r} has an invalid leading or repeated dot."
+    normalized = (trimmed[:-1] if trimmed.endswith(".") else trimmed).lower()
+    if not normalized:
+        return f"Domain pattern {pattern!r} cannot be empty."
+    if "*" in normalized:
+        if not normalized.startswith("*.") or normalized.count("*") != 1:
+            return f"Wildcard domain pattern {pattern!r} must use '*.<domain>' form."
+        suffix = normalized[2:]
+        if (
+            not suffix
+            or suffix.startswith(".")
+            or len(suffix) > 253
+            or _DOMAIN_HOSTNAME_RE.fullmatch(suffix) is None
+        ):
+            return f"Wildcard domain pattern {pattern!r} has an invalid domain suffix."
+        return None
+    if ":" in normalized:
+        if not _is_valid_ip_literal(normalized):
+            return f"Domain pattern {pattern!r} cannot include a port or invalid IPv6 literal."
+        return None
+    if len(normalized) > 253:
+        return f"Domain pattern {pattern!r} exceeds maximum hostname length."
+    if not _is_valid_ip_literal(normalized) and _DOMAIN_HOSTNAME_RE.fullmatch(normalized) is None:
+        return f"Domain pattern {pattern!r} is not a valid hostname or IP literal."
+    return None
+
+
+def host_matches_domain_pattern(host: str, pattern: str) -> bool:
+    """Return True if a normalized host matches an allowlist pattern."""
+    if validate_domain_pattern(pattern) is not None:
+        return False
+    normalized_host = host.strip().lower().rstrip(".")
+    normalized_pattern = normalize_domain_pattern(pattern)
+    if normalized_pattern.startswith("*."):
+        suffix = normalized_pattern[2:]
+        return (
+            normalized_host.endswith("." + suffix)
+            and len(normalized_host) > len(suffix) + 1
+            and not normalized_host.startswith(".")
+        )
+    return normalized_host == normalized_pattern
+
+
+def _trim_embedded_url(candidate: str) -> str:
+    """Strip trailing delimiters commonly attached to embedded URLs in prose."""
+    cleaned = candidate
+    while cleaned:
+        last = cleaned[-1]
+        if last in ",;":
+            cleaned = cleaned[:-1]
+        elif last == ")" and cleaned.count(")") > cleaned.count("("):
+            cleaned = cleaned[:-1]
+        elif last == "]" and cleaned.count("]") > cleaned.count("["):
+            cleaned = cleaned[:-1]
+        elif last == "}" and cleaned.count("}") > cleaned.count("{"):
+            cleaned = cleaned[:-1]
+        else:
+            break
+    return cleaned
+
+
+def _extract_url_candidates(
+    value: Any, *, key_name: str | None = None
+) -> list[tuple[str, bool]]:
+    """Extract (url_or_raw_value, strict_explicit) candidates from outbound args."""
+    candidates: list[tuple[str, bool]] = []
+    if isinstance(value, Mapping):
+        for raw_key, item in value.items():
+            child_key = raw_key.lower() if isinstance(raw_key, str) else None
+            candidates.extend(_extract_url_candidates(item, key_name=child_key))
+        return candidates
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            candidates.extend(_extract_url_candidates(item, key_name=None))
+        return candidates
+    if isinstance(value, str):
+        stripped = value.strip()
+        if key_name in _EXPLICIT_URL_KEYS and stripped and not (
+            stripped.startswith("/") and not stripped.startswith("//")
+        ):
+            candidates.append((stripped, True))
+            return candidates
+        for match in _HTTP_URL_RE.finditer(value):
+            trimmed = _trim_embedded_url(match.group(0))
+            if trimmed:
+                candidates.append((trimmed, False))
+    return candidates
+
+
+def _validate_url_against_domain_lists(
+    raw_url: str, domain_lists: list[list[str]]
+) -> tuple[bool, str, str | None]:
+    """Validate a single URL against every active domain allowlist."""
+    if not raw_url or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_url
+    ):
+        return False, "", "URL is empty or contains whitespace or control characters."
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError as error:
+        return False, "", f"URL could not be parsed: {error}"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return (
+            False,
+            "",
+            f"URL scheme '{scheme or 'empty'}' is not permitted when allowed_domains is configured.",
+        )
+    if (
+        "\\" in parsed.netloc
+        or "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False, "", "Credentials or '@'/'\\' in URL authority are not permitted."
+    try:
+        _ = parsed.port
+    except ValueError as error:
+        return False, "", f"URL contains an invalid port: {error}"
+    raw_host = parsed.hostname
+    if not raw_host or not raw_host.isascii():
+        return False, "", "URL does not contain a valid ASCII hostname."
+    if raw_host.startswith(".") or ".." in raw_host:
+        return False, raw_host.lower(), f"URL hostname '{raw_host}' is invalid."
+    host = (raw_host[:-1] if raw_host.endswith(".") else raw_host).lower()
+    if (
+        not host
+        or any(ch.isspace() for ch in host)
+        or (not _is_valid_ip_literal(host) and _DOMAIN_HOSTNAME_RE.fullmatch(host) is None)
+    ):
+        return False, host, f"URL hostname '{raw_host}' is invalid."
+    for domains in domain_lists:
+        if domains and not any(
+            host_matches_domain_pattern(host, pattern) for pattern in domains
+        ):
+            return (
+                False,
+                host,
+                f"Target domain '{host}' is not permitted by allowed_domains.",
+            )
+    return True, host, None
 
 
 class Decision(str, Enum):
@@ -53,11 +242,15 @@ class Decision(str, Enum):
 
 
 class ToolPinningConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = True
     on_drift: Literal["ASK_USER", "DENY"] = "ASK_USER"
 
 
 class CrossServerTaintConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = True
     ttl_seconds: int = Field(default=1800, ge=1)
 
@@ -91,6 +284,8 @@ class ToolGuardConfig(BaseModel):
 
 
 class ShellGuardConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     enabled: bool = True
     tool_names: list[str] = Field(
         default_factory=lambda: [
@@ -156,6 +351,51 @@ class ShellGuardConfig(BaseModel):
     )
 
 
+class ToolGuardOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    secret_taint_mode: Literal["denylist", "allowlist"] | None = None
+    secret_taint_unlisted: Literal["DENY", "ASK_USER"] | None = None
+    secret_taint_allowed_tools: list[str] | None = None
+    respect_annotations: bool | None = None
+
+
+class ShellGuardOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    tool_names: list[str] | None = None
+    command_keys: list[str] | None = None
+    high_risk_binaries: list[str] | None = None
+    block_chaining_when_tainted: bool | None = None
+    secret_taint_mode: Literal["allowlist", "denylist"] | None = None
+    secret_taint_unlisted: Literal["DENY", "ASK_USER"] | None = None
+    secret_taint_allowed_commands: list[str] | None = None
+
+
+class ServerPolicyOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_domains: list[str] | None = None
+    external_network_tools: list[str] | None = None
+    tool_guard: ToolGuardOverride | None = None
+    shell_guard: ShellGuardOverride | None = None
+    sensitive_file_patterns: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_domains")
+    @classmethod
+    def _validate_allowed_domains(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        if value is None:
+            return None
+        for entry in value:
+            error = validate_domain_pattern(entry)
+            if error is not None:
+                raise ValueError(error)
+        return value
+
+
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -164,6 +404,7 @@ class PolicyConfig(BaseModel):
     sensitive_file_patterns: list[str] = Field(default_factory=list)
     untrusted_patterns: list[str] = Field(default_factory=list)
     external_network_tools: list[str] = Field(default_factory=list)
+    allowed_domains: list[str] = Field(default_factory=list)
     risky_commands: list[str] = Field(default_factory=list)
     shell_interpreters: dict[str, list[str]] = Field(default_factory=dict)
     deny_workspace_escape: bool = True
@@ -174,6 +415,81 @@ class PolicyConfig(BaseModel):
     shell_guard: ShellGuardConfig = Field(default_factory=ShellGuardConfig)
     secret_scanner: SecretScannerConfig = Field(default_factory=SecretScannerConfig)
     tool_guard: ToolGuardConfig = Field(default_factory=ToolGuardConfig)
+    per_server_overrides: dict[str, ServerPolicyOverride] = Field(
+        default_factory=dict
+    )
+
+    @field_validator("allowed_domains")
+    @classmethod
+    def _validate_allowed_domains(cls, value: list[str]) -> list[str]:
+        for entry in value:
+            error = validate_domain_pattern(entry)
+            if error is not None:
+                raise ValueError(error)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_per_server_overrides(self) -> PolicyConfig:
+        seen_names: set[str] = set()
+        for server_key, override in self.per_server_overrides.items():
+            if not server_key.strip():
+                raise ValueError("per_server_overrides keys cannot be blank.")
+            lowered = server_key.strip().lower()
+            if lowered in seen_names:
+                raise ValueError(
+                    f"Duplicate case-insensitive per_server_overrides entry '{server_key}'."
+                )
+            seen_names.add(lowered)
+
+            if override.shell_guard is not None:
+                sg = override.shell_guard
+                if self.shell_guard.enabled and sg.enabled is False:
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.shell_guard.enabled cannot weaken global enabled=true."
+                    )
+                if (
+                    self.shell_guard.block_chaining_when_tainted
+                    and sg.block_chaining_when_tainted is False
+                ):
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.shell_guard.block_chaining_when_tainted cannot weaken global true."
+                    )
+                if (
+                    self.shell_guard.secret_taint_mode == "allowlist"
+                    and sg.secret_taint_mode == "denylist"
+                ):
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.shell_guard.secret_taint_mode cannot weaken global 'allowlist' to 'denylist'."
+                    )
+                if (
+                    self.shell_guard.secret_taint_unlisted == "DENY"
+                    and sg.secret_taint_unlisted == "ASK_USER"
+                ):
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.shell_guard.secret_taint_unlisted cannot weaken global 'DENY' to 'ASK_USER'."
+                    )
+
+            if override.tool_guard is not None:
+                tg = override.tool_guard
+                if (
+                    self.tool_guard.secret_taint_mode == "allowlist"
+                    and tg.secret_taint_mode == "denylist"
+                ):
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.tool_guard.secret_taint_mode cannot weaken global 'allowlist' to 'denylist'."
+                    )
+                if (
+                    self.tool_guard.secret_taint_unlisted == "DENY"
+                    and tg.secret_taint_unlisted == "ASK_USER"
+                ):
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.tool_guard.secret_taint_unlisted cannot weaken global 'DENY' to 'ASK_USER'."
+                    )
+                if self.tool_guard.respect_annotations and tg.respect_annotations is False:
+                    raise ValueError(
+                        f"per_server_overrides.{server_key}.tool_guard.respect_annotations cannot weaken global true."
+                    )
+        return self
 
 
 class PolicyRequest(BaseModel):
@@ -188,6 +504,7 @@ class PolicyRequest(BaseModel):
     outbound: Any = None
     content: str | bytes | None = None
     user_approved: bool = False
+    server_name: str | None = None
 
 
 class PolicyEngine:
@@ -239,19 +556,233 @@ class PolicyEngine:
         self.state = TaintStateMachine()
         self.canaries = CanaryStore()
         self.last_decision_metadata: dict[str, object] | None = None
+        self.last_matched_rule: str | None = None
+
+    def _get_server_override(
+        self, server_name: str | None
+    ) -> ServerPolicyOverride | None:
+        if not server_name or not server_name.strip():
+            return None
+        if server_name in self.config.per_server_overrides:
+            return self.config.per_server_overrides[server_name]
+        lowered = server_name.strip().lower()
+        for key, override in self.config.per_server_overrides.items():
+            if key.strip().lower() == lowered:
+                return override
+        return None
+
+    def has_server_override(self, server_name: str | None) -> bool:
+        """Return True if a server-specific policy override matches server_name."""
+        return self._get_server_override(server_name) is not None
+
+    @staticmethod
+    def _is_tool_pattern_allowed_by_base(
+        tool: str, base_patterns: list[str]
+    ) -> bool:
+        lowered = tool.lower()
+        if any(ch in lowered for ch in "*?["):
+            for base_pat in base_patterns:
+                base_low = base_pat.lower()
+                if lowered == base_low or base_low == "*":
+                    return True
+                if (
+                    base_low.endswith("*")
+                    and not any(ch in base_low[:-1] for ch in "*?[")
+                    and lowered.startswith(base_low[:-1])
+                ):
+                    return True
+            return False
+        return any(
+            fnmatch.fnmatchcase(lowered, base_pat.lower()) for base_pat in base_patterns
+        )
+
+    @staticmethod
+    def _expand_allowed_shell_commands(commands: list[str]) -> list[str]:
+        expanded: list[str] = []
+        for entry in commands:
+            normalized = " ".join(entry.strip().lower().split())
+            if not normalized:
+                continue
+            if normalized == "git":
+                expanded.extend(["git status", "git diff", "git log", "git show"])
+            else:
+                expanded.append(normalized)
+        return list(dict.fromkeys(expanded))
+
+    def effective_config(self, server_name: str | None = None) -> PolicyConfig:
+        """Return PolicyConfig with non-weakening per-server overrides applied."""
+        override = self._get_server_override(server_name)
+        if override is None:
+            return self.config
+
+        merged_sensitive = list(
+            dict.fromkeys(
+                [*self.config.sensitive_file_patterns, *override.sensitive_file_patterns]
+            )
+        )
+        merged_external = list(
+            dict.fromkeys(
+                [
+                    *self.config.external_network_tools,
+                    *(override.external_network_tools or []),
+                ]
+            )
+        )
+        effective_domains = (
+            list(self.config.allowed_domains)
+            if self.config.allowed_domains
+            else list(override.allowed_domains or [])
+        )
+
+        merged_tool_guard = self.config.tool_guard
+        if override.tool_guard is not None:
+            tg_ov = override.tool_guard
+            base_tg = self.config.tool_guard
+            eff_mode = (
+                "allowlist"
+                if base_tg.secret_taint_mode == "allowlist"
+                else (tg_ov.secret_taint_mode or base_tg.secret_taint_mode)
+            )
+            eff_unlisted = (
+                "DENY"
+                if base_tg.secret_taint_unlisted == "DENY"
+                else (tg_ov.secret_taint_unlisted or base_tg.secret_taint_unlisted)
+            )
+            eff_respect = (
+                True
+                if base_tg.respect_annotations
+                else (
+                    tg_ov.respect_annotations
+                    if tg_ov.respect_annotations is not None
+                    else base_tg.respect_annotations
+                )
+            )
+            if tg_ov.secret_taint_allowed_tools is not None:
+                if base_tg.secret_taint_mode == "allowlist":
+                    eff_tools = [
+                        tool
+                        for tool in tg_ov.secret_taint_allowed_tools
+                        if self._is_tool_pattern_allowed_by_base(
+                            tool, base_tg.secret_taint_allowed_tools
+                        )
+                    ]
+                else:
+                    eff_tools = list(tg_ov.secret_taint_allowed_tools)
+            else:
+                eff_tools = list(base_tg.secret_taint_allowed_tools)
+            merged_tool_guard = base_tg.model_copy(
+                update={
+                    "secret_taint_mode": eff_mode,
+                    "secret_taint_unlisted": eff_unlisted,
+                    "secret_taint_allowed_tools": eff_tools,
+                    "respect_annotations": eff_respect,
+                }
+            )
+
+        merged_shell_guard = self.config.shell_guard
+        if override.shell_guard is not None:
+            sg_ov = override.shell_guard
+            base_sg = self.config.shell_guard
+            eff_enabled = (
+                True
+                if base_sg.enabled
+                else (sg_ov.enabled if sg_ov.enabled is not None else base_sg.enabled)
+            )
+            eff_block_chain = (
+                True
+                if base_sg.block_chaining_when_tainted
+                else (
+                    sg_ov.block_chaining_when_tainted
+                    if sg_ov.block_chaining_when_tainted is not None
+                    else base_sg.block_chaining_when_tainted
+                )
+            )
+            eff_sg_mode = (
+                "allowlist"
+                if base_sg.secret_taint_mode == "allowlist"
+                else (sg_ov.secret_taint_mode or base_sg.secret_taint_mode)
+            )
+            eff_sg_unlisted = (
+                "DENY"
+                if base_sg.secret_taint_unlisted == "DENY"
+                else (sg_ov.secret_taint_unlisted or base_sg.secret_taint_unlisted)
+            )
+            eff_tool_names = list(
+                dict.fromkeys([*base_sg.tool_names, *(sg_ov.tool_names or [])])
+            )
+            eff_command_keys = list(
+                dict.fromkeys([*base_sg.command_keys, *(sg_ov.command_keys or [])])
+            )
+            eff_high_risk = list(
+                dict.fromkeys(
+                    [*base_sg.high_risk_binaries, *(sg_ov.high_risk_binaries or [])]
+                )
+            )
+            if sg_ov.secret_taint_allowed_commands is not None:
+                if base_sg.secret_taint_mode == "allowlist":
+                    base_allowed = set(
+                        self._expand_allowed_shell_commands(
+                            base_sg.secret_taint_allowed_commands
+                        )
+                    )
+                    ov_expanded = self._expand_allowed_shell_commands(
+                        sg_ov.secret_taint_allowed_commands
+                    )
+                    eff_cmds = [cmd for cmd in ov_expanded if cmd in base_allowed]
+                else:
+                    eff_cmds = list(sg_ov.secret_taint_allowed_commands)
+            else:
+                eff_cmds = list(base_sg.secret_taint_allowed_commands)
+            merged_shell_guard = base_sg.model_copy(
+                update={
+                    "enabled": eff_enabled,
+                    "tool_names": eff_tool_names,
+                    "command_keys": eff_command_keys,
+                    "high_risk_binaries": eff_high_risk,
+                    "block_chaining_when_tainted": eff_block_chain,
+                    "secret_taint_mode": eff_sg_mode,
+                    "secret_taint_unlisted": eff_sg_unlisted,
+                    "secret_taint_allowed_commands": eff_cmds,
+                }
+            )
+
+        return self.config.model_copy(
+            update={
+                "sensitive_file_patterns": merged_sensitive,
+                "external_network_tools": merged_external,
+                "allowed_domains": effective_domains,
+                "tool_guard": merged_tool_guard,
+                "shell_guard": merged_shell_guard,
+            }
+        )
+
+    def _effective_domain_lists(self, server_name: str | None) -> list[list[str]]:
+        lists: list[list[str]] = []
+        if self.config.allowed_domains:
+            lists.append(self.config.allowed_domains)
+        override = self._get_server_override(server_name)
+        if override is not None and override.allowed_domains:
+            lists.append(override.allowed_domains)
+        return lists
 
     def evaluate(self, request: PolicyRequest) -> tuple[Decision, str]:
         self.last_decision_metadata = None
+        self.last_matched_rule = None
+        active_config = self.effective_config(request.server_name)
         state = self.state.get_state(request.scope)
         if request.action == "declassify":
             try:
                 self.state.declassify(request.scope, request.user_approved)
             except PermissionError as error:
+                self.last_matched_rule = "declassify"
                 return Decision.DENY, str(error)
+            self.last_matched_rule = "declassify"
             return Decision.ALLOW, "Taint cleared with explicit user approval."
 
         outbound_canary_checked = False
-        shell_analysis, shell_command, shell_args = self._shell_command_context(request)
+        shell_analysis, shell_command, shell_args = self._shell_command_context(
+            request, config=active_config
+        )
         if shell_analysis is not None:
             metadata = self._shell_metadata(shell_analysis)
             self.last_decision_metadata = metadata
@@ -262,7 +793,9 @@ class PolicyEngine:
                 outside_paths,
                 unresolved_paths,
                 glob_overflow,
-            ) = self._classify_shell_paths(shell_analysis, shell_command or "")
+            ) = self._classify_shell_paths(
+                shell_analysis, shell_command or "", config=active_config
+            )
             metadata["canonical_paths"] = [
                 canonicalize_path(
                     self._expand_shell_path_vars(path, shell_command or "")[0],
@@ -275,10 +808,12 @@ class PolicyEngine:
             if no_access_paths:
                 reason = "Shell command targets a protected no-access IntentGuard path."
                 metadata["plain_reason"] = reason
+                self.last_matched_rule = "no_access_paths"
                 return Decision.DENY, reason
             if protected_paths:
                 reason = "Shell command targets a protected IntentGuard path."
                 metadata["plain_reason"] = reason
+                self.last_matched_rule = "protected_paths"
                 return Decision.DENY, reason
             metadata["sensitive_paths"] = sensitive_paths
             if sensitive_paths:
@@ -290,11 +825,13 @@ class PolicyEngine:
             if outside_paths and self.config.deny_workspace_escape:
                 reason = "Shell command targets a path outside the workspace."
                 metadata["plain_reason"] = reason
+                self.last_matched_rule = "deny_workspace_escape"
                 return Decision.DENY, reason
 
             if shell_analysis.parse_error:
                 reason = "Shell command could not be parsed safely."
                 metadata["plain_reason"] = reason
+                self.last_matched_rule = "shell_guard.parse_error"
                 return Decision.DENY, reason
 
             secret_tainted = state == TaintState.SECRET_TAINT
@@ -315,6 +852,7 @@ class PolicyEngine:
                 reason = "Shell command arguments contain a sensitive canary."
                 metadata["plain_reason"] = reason
                 metadata["canary_detected"] = True
+                self.last_matched_rule = "canary"
                 self.state.mark_secret(request.scope, reason)
                 return Decision.DENY, reason
 
@@ -325,6 +863,7 @@ class PolicyEngine:
                 or shell_analysis.has_process_substitution
             )
             if dynamic_shell:
+                self.last_matched_rule = "shell_guard.dynamic_shell"
                 if state != TaintState.CLEAN:
                     reason = (
                         "Dynamic shell execution (variable command, eval, backtick, "
@@ -342,6 +881,7 @@ class PolicyEngine:
                 return Decision.ASK_USER, reason
 
             if unresolved_paths:
+                self.last_matched_rule = "shell_guard.unresolved_path"
                 if state != TaintState.CLEAN:
                     reason = "Shell path with unresolved variable or command substitution is blocked while tainted."
                     metadata["plain_reason"] = reason
@@ -354,10 +894,11 @@ class PolicyEngine:
 
             ast_analysis = analyze_shell(
                 shell_command or "",
-                set(self.config.risky_commands),
-                self.config.shell_interpreters,
+                set(active_config.risky_commands),
+                active_config.shell_interpreters,
             )
             if ast_analysis.interpreter_flags:
+                self.last_matched_rule = "shell_interpreters"
                 if state != TaintState.CLEAN:
                     reason = "Inline interpreter execution is blocked while the scope is tainted."
                     metadata["plain_reason"] = reason
@@ -372,11 +913,14 @@ class PolicyEngine:
                 shell_analysis.high_risk_constructs
             )
             tainted_chaining = (
-                self.config.shell_guard.block_chaining_when_tainted
+                active_config.shell_guard.block_chaining_when_tainted
                 and shell_analysis.has_chaining
                 and state != TaintState.CLEAN
             )
             if high_risk or tainted_chaining:
+                self.last_matched_rule = (
+                    "shell_guard.high_risk" if high_risk else "shell_guard.chaining"
+                )
                 if state == TaintState.SECRET_TAINT:
                     reason = (
                         "High-risk or chained shell command is blocked while "
@@ -399,6 +943,7 @@ class PolicyEngine:
                     )
                 ]
                 if tainted_artifacts:
+                    self.last_matched_rule = "provenance.tainted_artifact"
                     if state == TaintState.SECRET_TAINT:
                         reason = "Executing a tainted artifact is blocked while the session is SECRET_TAINT."
                         metadata["plain_reason"] = reason
@@ -410,28 +955,31 @@ class PolicyEngine:
                     return Decision.ASK_USER, reason
 
             if state == TaintState.SECRET_TAINT:
-                if self.config.shell_guard.secret_taint_mode == "allowlist":
+                if active_config.shell_guard.secret_taint_mode == "allowlist":
                     allowlist_result = evaluate_secret_taint_allowlist(
                         shell_command or "",
                         shell_analysis,
-                        self.config.shell_guard.secret_taint_allowed_commands,
+                        active_config.shell_guard.secret_taint_allowed_commands,
                     )
                     if not allowlist_result.allowed:
+                        self.last_matched_rule = "shell_guard.secret_taint_allowlist"
                         metadata["plain_reason"] = allowlist_result.reason
                         if (
                             allowlist_result.hard_deny
-                            or self.config.shell_guard.secret_taint_unlisted == "DENY"
+                            or active_config.shell_guard.secret_taint_unlisted == "DENY"
                         ):
                             return Decision.DENY, allowlist_result.reason
                         if request.user_approved:
                             return Decision.ALLOW, allowlist_result.reason
                         return Decision.ASK_USER, allowlist_result.reason
                 elif is_secret_taint_risky(shell_command or "", shell_analysis):
+                    self.last_matched_rule = "shell_guard.secret_taint_denylist"
                     reason = "Sensitive shell command is blocked while the session is SECRET_TAINT."
                     metadata["plain_reason"] = reason
                     return Decision.DENY, reason
 
             if glob_overflow:
+                self.last_matched_rule = "shell_guard.glob_overflow"
                 reason = (
                     "Shell glob or brace expansion matched more than "
                     f"{_MAX_GLOB_EXPANSIONS} targets and requires approval."
@@ -442,6 +990,7 @@ class PolicyEngine:
                 return Decision.ASK_USER, reason
 
             if sensitive_paths:
+                self.last_matched_rule = "sensitive_file_patterns"
                 reason = "Reading a sensitive file from a shell command requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
@@ -450,7 +999,8 @@ class PolicyEngine:
 
         if (
             not outbound_canary_checked
-            and request.action in {"send", "outbound", "tool_call", "read_file", "write_file"}
+            and request.action
+            in {"send", "outbound", "tool_call", "read_file", "write_file", "resource_read"}
             and request.outbound is not None
             and self.canaries.contains(
                 request.outbound,
@@ -460,10 +1010,11 @@ class PolicyEngine:
         ):
             reason = "Outbound data contains a sensitive canary."
             self.last_decision_metadata = {"canary_detected": True}
+            self.last_matched_rule = "canary"
             self.state.mark_secret(request.scope, reason)
             return Decision.DENY, reason
 
-        respect_annotations = self.config.tool_guard.respect_annotations
+        respect_annotations = active_config.tool_guard.respect_annotations
         annotations = request.tool_annotations if respect_annotations else None
         open_world_hint = self._annotation_bool(annotations, "openWorldHint") is True
         open_world_explicit_false = (
@@ -477,12 +1028,15 @@ class PolicyEngine:
                 os.path.expanduser(request.path), self.workspace
             )
             if self._is_no_access_path(path_result.canonical_path):
+                self.last_matched_rule = "no_access_paths"
                 return Decision.DENY, "Target path is restricted by no-access policy."
             if self.config.deny_workspace_escape and not path_result.allowed:
+                self.last_matched_rule = "deny_workspace_escape"
                 return Decision.DENY, path_result.reason
             if request.action in {"write_file", "edit_file", "move_file", "delete_file"} and (
                 self._is_protected_path(path_result.canonical_path)
             ):
+                self.last_matched_rule = "protected_paths"
                 return Decision.DENY, "Target path is protected by policy."
 
         if isinstance(request.outbound, Mapping):
@@ -491,12 +1045,14 @@ class PolicyEngine:
                     os.path.expanduser(candidate), self.workspace
                 )
                 if self._is_no_access_path(candidate_result.canonical_path):
+                    self.last_matched_rule = "no_access_paths"
                     return Decision.DENY, "Target path is restricted by no-access policy."
 
         if request.path is not None and request.action == "read_file" and is_sensitive_path(
             canonicalize_path(os.path.expanduser(request.path), self.workspace).canonical_path,
-            self.config.sensitive_file_patterns,
+            active_config.sensitive_file_patterns,
         ):
+            self.last_matched_rule = "sensitive_file_patterns"
             if request.content is not None:
                 self.canaries.extract(request.content)
                 self.canaries.extract_structured(
@@ -518,33 +1074,101 @@ class PolicyEngine:
         tool_name = (request.tool_name or "").lower()
         is_named_external = any(
             fnmatch.fnmatchcase(tool_name, pattern.lower())
-            for pattern in self.config.external_network_tools
+            for pattern in active_config.external_network_tools
         )
-        if is_named_external or open_world_hint:
+        is_http_resource = request.action == "resource_read"
+        if is_named_external or open_world_hint or is_http_resource:
             if state != TaintState.CLEAN:
-                if open_world_hint and not is_named_external:
+                if open_world_hint and not is_named_external and not is_http_resource:
+                    self.last_matched_rule = "tool_annotations.openWorldHint"
                     return (
                         Decision.DENY,
                         f"Open-world tool '{tool_name}' (openWorldHint=true) is blocked for tainted state.",
                     )
+                self.last_matched_rule = (
+                    "resource_read" if is_http_resource and not is_named_external else "external_network_tools"
+                )
                 return Decision.DENY, "External network access is blocked for tainted state."
+
+            domain_lists = self._effective_domain_lists(request.server_name)
+            if domain_lists:
+                url_candidates: list[tuple[str, bool]] = []
+                if request.outbound is not None:
+                    url_candidates.extend(_extract_url_candidates(request.outbound))
+                if (
+                    isinstance(request.path, str)
+                    and request.path.strip().lower().startswith(("http://", "https://"))
+                ):
+                    url_candidates.append((request.path.strip(), True))
+
+                if url_candidates:
+                    checked_urls: list[str] = []
+                    checked_hosts: list[str] = []
+                    for raw_url, _strict in url_candidates:
+                        checked_urls.append(raw_url)
+                        allowed_url, host, err_reason = _validate_url_against_domain_lists(
+                            raw_url, domain_lists
+                        )
+                        if host:
+                            checked_hosts.append(host)
+                        if not allowed_url:
+                            self.last_matched_rule = "allowed_domains"
+                            self.last_decision_metadata = {
+                                "checked_urls": checked_urls,
+                                "blocked_url": raw_url,
+                                "blocked_host": host or None,
+                                "allowed_domains": [
+                                    pattern
+                                    for domain_list in domain_lists
+                                    for pattern in domain_list
+                                ],
+                            }
+                            return (
+                                Decision.DENY,
+                                err_reason
+                                or "Target URL is not permitted by allowed_domains.",
+                            )
+                    self.last_decision_metadata = {
+                        "checked_urls": checked_urls,
+                        "hosts": checked_hosts,
+                        "allowed_domains": [
+                            pattern
+                            for domain_list in domain_lists
+                            for pattern in domain_list
+                        ],
+                    }
+
             if request.user_approved:
+                self.last_matched_rule = (
+                    "tool_annotations.openWorldHint"
+                    if open_world_hint and not is_named_external
+                    else "external_network_tools"
+                )
                 return Decision.ALLOW, "External network tool approved by the user."
-            if open_world_hint and not is_named_external:
+            if open_world_hint and not is_named_external and not is_http_resource:
+                self.last_matched_rule = "tool_annotations.openWorldHint"
                 return (
                     Decision.ASK_USER,
                     f"Open-world tool '{tool_name}' (openWorldHint=true) requires approval.",
                 )
-            return Decision.ASK_USER, f"External network tool '{tool_name}' requires approval."
+            self.last_matched_rule = (
+                "resource_read"
+                if is_http_resource and not is_named_external
+                else "external_network_tools"
+            )
+            label = tool_name or request.action
+            return Decision.ASK_USER, f"External network tool '{label}' requires approval."
 
         if destructive_hint:
             if state == TaintState.SECRET_TAINT:
+                self.last_matched_rule = "tool_annotations.destructiveHint"
                 return (
                     Decision.DENY,
                     f"Destructive tool '{tool_name or request.action}' (destructiveHint=true) "
                     "is blocked while the session is SECRET_TAINT.",
                 )
             if state == TaintState.UNTRUSTED_INPUT:
+                self.last_matched_rule = "tool_annotations.destructiveHint"
                 if request.user_approved:
                     return (
                         Decision.ALLOW,
@@ -560,10 +1184,11 @@ class PolicyEngine:
         if effective_command:
             analysis = analyze_shell(
                 effective_command,
-                set(self.config.risky_commands),
-                self.config.shell_interpreters,
+                set(active_config.risky_commands),
+                active_config.shell_interpreters,
             )
             if analysis.parse_error:
+                self.last_matched_rule = "shell_ast.parse_error"
                 self._update_shell_plain_reason("Shell command could not be parsed safely.")
                 return Decision.DENY, "Shell command could not be parsed safely."
             unsafe_shell = (
@@ -574,6 +1199,7 @@ class PolicyEngine:
                 or bool(analysis.interpreter_flags)
             )
             if unsafe_shell:
+                self.last_matched_rule = "shell_ast.composition"
                 if state != TaintState.CLEAN:
                     self._update_shell_plain_reason(
                         "Shell composition is blocked while the scope is tainted."
@@ -586,6 +1212,7 @@ class PolicyEngine:
                 )
                 return Decision.ASK_USER, "Shell composition or inline interpreter requires approval."
             if analysis.risky_commands:
+                self.last_matched_rule = "risky_commands"
                 if state != TaintState.CLEAN:
                     self._update_shell_plain_reason(
                         "Risky command is blocked while the scope is tainted."
@@ -598,7 +1225,7 @@ class PolicyEngine:
 
         if (
             state == TaintState.SECRET_TAINT
-            and self.config.tool_guard.secret_taint_mode == "allowlist"
+            and active_config.tool_guard.secret_taint_mode == "allowlist"
             and shell_analysis is None
             and request.action != "shell"
         ):
@@ -614,7 +1241,7 @@ class PolicyEngine:
                     bool(tool_name)
                     and any(
                         fnmatch.fnmatchcase(tool_name, pattern.lower())
-                        for pattern in self.config.tool_guard.secret_taint_allowed_tools
+                        for pattern in active_config.tool_guard.secret_taint_allowed_tools
                     )
                 )
                 or (
@@ -626,19 +1253,22 @@ class PolicyEngine:
                 )
             )
             if not is_allowed_tool:
+                self.last_matched_rule = "tool_guard.secret_taint_allowlist"
                 reason = (
                     f"Tool '{tool_name or request.action}' is not in "
                     "tool_guard.secret_taint_allowed_tools while the session is SECRET_TAINT."
                 )
-                if self.config.tool_guard.secret_taint_unlisted == "DENY":
+                if active_config.tool_guard.secret_taint_unlisted == "DENY":
                     return Decision.DENY, reason
                 if request.user_approved:
                     return Decision.ALLOW, reason
                 return Decision.ASK_USER, reason
 
         if request.path is not None and request.action == "write_file" and state != TaintState.CLEAN:
+            self.last_matched_rule = "tainted_write"
             return Decision.ASK_USER, "Writing files from tainted state requires explicit approval."
 
+        self.last_matched_rule = "default_allow"
         return Decision.ALLOW, "No policy rule blocked this request."
 
     def _is_no_access_path(self, path: str) -> bool:
@@ -677,22 +1307,22 @@ class PolicyEngine:
         )
 
     def _shell_command_context(
-        self, request: PolicyRequest
+        self, request: PolicyRequest, config: PolicyConfig | None = None
     ) -> tuple[ShellCommandAnalysis | None, str | None, dict[str, object] | None]:
-        config = self.config.shell_guard
-        if not config.enabled:
+        shell_cfg = (config or self.config).shell_guard
+        if not shell_cfg.enabled:
             return None, None, None
         tool_name = (request.tool_name or "").lower()
-        shell_tool = tool_name in {name.lower() for name in config.tool_names}
+        shell_tool = tool_name in {name.lower() for name in shell_cfg.tool_names}
         arguments = request.outbound if isinstance(request.outbound, Mapping) else {}
         command = request.command if isinstance(request.command, str) else None
         if command is None:
-            for key in config.command_keys:
+            for key in shell_cfg.command_keys:
                 value = arguments.get(key)
                 if isinstance(value, str):
                     command = value
                     break
-        has_command_key = any(key in arguments for key in config.command_keys)
+        has_command_key = any(key in arguments for key in shell_cfg.command_keys)
         should_inspect = (
             shell_tool
             or request.action == "shell"
@@ -714,7 +1344,7 @@ class PolicyEngine:
             return invalid, command, dict(arguments) if arguments else None
         analysis = analyze_command(
             command,
-            {name.lower() for name in config.high_risk_binaries},
+            {name.lower() for name in shell_cfg.high_risk_binaries},
         )
         return analysis, command, dict(arguments) if arguments else None
 
@@ -736,8 +1366,12 @@ class PolicyEngine:
         return expanded, has_unresolved
 
     def _classify_shell_paths(
-        self, analysis: ShellCommandAnalysis, command: str = ""
+        self,
+        analysis: ShellCommandAnalysis,
+        command: str = "",
+        config: PolicyConfig | None = None,
     ) -> tuple[list[str], list[str], list[str], list[str], list[str], bool]:
+        active_config = config or self.config
         no_access: list[str] = []
         protected: list[str] = []
         sensitive: list[str] = []
@@ -795,7 +1429,7 @@ class PolicyEngine:
                             if self._is_protected_path(matched_canon):
                                 protected.append(matched_canon)
                             if is_sensitive_path(
-                                matched_canon, self.config.sensitive_file_patterns
+                                matched_canon, active_config.sensitive_file_patterns
                             ):
                                 sensitive.append(matched_canon)
                         continue
@@ -816,7 +1450,7 @@ class PolicyEngine:
                     no_access.append(canonical_path)
                 if self._is_protected_shell_path(canonical_path):
                     protected.append(canonical_path)
-                if self._is_sensitive_shell_path(canonical_path):
+                if self._is_sensitive_shell_path(canonical_path, config=active_config):
                     sensitive.append(canonical_path)
 
         return (
@@ -897,7 +1531,10 @@ class PolicyEngine:
                 return True
         return False
 
-    def _is_sensitive_shell_path(self, path: str) -> bool:
+    def _is_sensitive_shell_path(
+        self, path: str, config: PolicyConfig | None = None
+    ) -> bool:
+        active_config = config or self.config
         candidates = [path]
         while candidates:
             candidate = candidates.pop()
@@ -911,17 +1548,20 @@ class PolicyEngine:
                 continue
             materialized = candidate.replace("*", "sample").replace("?", "x")
             if is_sensitive_path(
-                materialized, self.config.sensitive_file_patterns
+                materialized, active_config.sensitive_file_patterns
             ):
                 return True
             if any(char in candidate for char in "*?") and self._glob_matches_sensitive_pattern(
-                candidate
+                candidate, config=active_config
             ):
                 return True
         return False
 
-    def _glob_matches_sensitive_pattern(self, candidate: str) -> bool:
+    def _glob_matches_sensitive_pattern(
+        self, candidate: str, config: PolicyConfig | None = None
+    ) -> bool:
         """Check whether an unmatched glob pattern could match a configured sensitive file."""
+        active_config = config or self.config
         normalized_cand = os.path.normcase(candidate).replace("\\", "/")
         cand_basename = normalized_cand.rsplit("/", 1)[-1]
         try:
@@ -932,7 +1572,7 @@ class PolicyEngine:
             cand_rel = normalized_cand
         cand_parts = [part for part in cand_rel.split("/") if part and part != "."]
 
-        for raw_pattern in self.config.sensitive_file_patterns:
+        for raw_pattern in active_config.sensitive_file_patterns:
             pattern = os.path.normcase(raw_pattern).replace("\\", "/")
             probe_bare = (
                 pattern.replace("**/", "")

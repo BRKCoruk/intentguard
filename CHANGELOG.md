@@ -4,6 +4,36 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 
 ## [Unreleased]
 
+### Eklenenler
+- **Politika doğrulama ve kuru çalıştırma CLI komutları (`intentguard policy check` / `explain`):**
+  `src/intentguard/policy_cli.py` ve `cli.py` üzerinden YAML söz dizimi, Pydantic
+  şeması (`extra="forbid"`) ve hijyen uyarılarını (`*token*` gibi aşırı geniş
+  desenler, boş `no_access_paths`, çakışan veya etkisiz `allowed_domains`
+  kalıpları) denetleyen `intentguard policy check [--policy PATH]` ile sunucu/ağ
+  başlatmadan `CLEAN`/`UNTRUSTED_INPUT`/`SECRET_TAINT` durumlarında
+  `PolicyEngine.evaluate()` kararını ve nedenini (`--json` dahil) raporlayan
+  `intentguard policy explain` eklendi.
+- **Dış ağ alan adı izin listesi (`allowed_domains`):**
+  `PolicyConfig` ve her iki `default_policy.yaml` kopyasına `allowed_domains`
+  (varsayılan `[]`) eklendi. Dolu olduğunda dış ağ araçları (`external_network_tools`
+  veya `openWorldHint: true`) ve HTTP(S) `resources/read` çağrılarındaki tüm URL
+  host'ları doğrulanır; geçersiz URL, kullanıcı bilgisi (`user:pass@`) veya
+  izin verilmeyen domain `CLEAN` oturumda bile fail-closed `DENY` alır. Taint
+  (`UNTRUSTED_INPUT` / `SECRET_TAINT`) ve canary blokajları her zaman önceliklidir.
+- **Sunucu bazlı politika özelleştirme (`per_server_overrides`):**
+  `PolicyRequest.server_name` ve `Interceptor` üzerinden `server_name` bağlamı
+  politika motoruna taşındı; `per_server_overrides` ile sunucuya özel
+  `allowed_domains`, eklemeli `external_network_tools` / `sensitive_file_patterns`,
+  `tool_guard` ve `shell_guard` kuralları tanımlanabilir hâle getirildi. Sunucu
+  özelleştirmeleri `no_access_paths`, `protected_paths`, `deny_workspace_escape`,
+  global `allowed_domains` veya `SECRET_TAINT` değişmezlerini gevşetemez.
+
+### Güvenlik
+- **Politika alt şemalarının `extra="forbid"` ile sıkılaştırılması:**
+  `ToolPinningConfig`, `CrossServerTaintConfig` ve `ShellGuardConfig` modellerine
+  `ConfigDict(extra="forbid")` eklenerek yanlış yazılan politika alt anahtarlarının
+  sessizce yok sayılması engellendi.
+
 ## [0.5.0] - 2026-11-30
 
 ### Eklenenler

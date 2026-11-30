@@ -159,6 +159,8 @@ external_network_tools:
   - "*send_email*"
   - "*slack*"
 
+allowed_domains: []
+
 risky_commands:
   - "rm"
   - "sudo"
@@ -247,3 +249,5 @@ shell_interpreters:
     - "/c"
 
 deny_workspace_escape: true
+
+per_server_overrides: {}

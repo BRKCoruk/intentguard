@@ -117,6 +117,9 @@ class Interceptor:
         self._local_taint_floor = self.engine.state.get_state(scope)
         self._last_shared_taint_level = TaintState.CLEAN
 
+    def _effective_config(self):
+        return self.engine.effective_config(self.server_name)
+
     def _record_decision(
         self,
         session_id: str,
@@ -658,6 +661,7 @@ class Interceptor:
         state_before_decision = state_at_request
         approval_choice: str | None = None
         approval_audited = False
+        effective_config = self._effective_config()
         sensitive_read_path = next(
             (
                 candidate
@@ -665,7 +669,7 @@ class Interceptor:
                 if file_read_tool
                 and is_sensitive_path(
                     canonicalize_path(candidate, self.workspace).canonical_path,
-                    self.engine.config.sensitive_file_patterns,
+                    effective_config.sensitive_file_patterns,
                 )
             ),
             None,
@@ -685,7 +689,7 @@ class Interceptor:
                     for candidate in paths
                     if is_sensitive_path(
                         canonicalize_path(candidate, self.workspace).canonical_path,
-                        self.engine.config.sensitive_file_patterns,
+                        effective_config.sensitive_file_patterns,
                     )
                 ),
                 path,
@@ -693,14 +697,14 @@ class Interceptor:
         command = next(
             (
                 arguments[key]
-                for key in self.engine.config.shell_guard.command_keys
+                for key in effective_config.shell_guard.command_keys
                 if isinstance(arguments.get(key), str)
             ),
             None,
         )
         tool_annotations = self._get_tool_annotations(tool_name)
         open_world = bool(
-            self.engine.config.tool_guard.respect_annotations
+            effective_config.tool_guard.respect_annotations
             and isinstance(tool_annotations, dict)
             and tool_annotations.get("openWorldHint") is True
         )
@@ -713,6 +717,7 @@ class Interceptor:
                 tool_annotations=tool_annotations,
                 outbound=arguments,
                 command=command,
+                server_name=self.server_name,
             )
         )
         command_metadata = self.engine.last_decision_metadata
@@ -959,17 +964,19 @@ class Interceptor:
                     "resources/read",
                     resolution.canonical_path,
                 )
+            effective_config = self._effective_config()
             decision, reason = self.engine.evaluate(
                 PolicyRequest(
                     scope=self.scope,
                     action="read_file",
                     path=path,
                     outbound={"uri": uri},
+                    server_name=self.server_name,
                 )
             )
             if is_sensitive_path(
                 resolution.canonical_path,
-                self.engine.config.sensitive_file_patterns,
+                effective_config.sensitive_file_patterns,
             ):
                 self._persist_shared_taint(
                     TaintState.SECRET_TAINT,
@@ -991,9 +998,10 @@ class Interceptor:
             decision, reason = self.engine.evaluate(
                 PolicyRequest(
                     scope=self.scope,
-                    action="tool_call",
+                    action="resource_read",
                     tool_name="fetch",
                     outbound={"uri": uri},
+                    server_name=self.server_name,
                 )
             )
         else:
@@ -1239,6 +1247,7 @@ class Interceptor:
                 )
             return message
 
+        effective_config = self._effective_config()
         if pending.kind == "resource":
             if pending.resource_uri and urlparse(pending.resource_uri).scheme.lower() in {
                 "http",
@@ -1271,7 +1280,7 @@ class Interceptor:
                     )
                 if is_sensitive_path(
                     resolution.canonical_path,
-                    self.engine.config.sensitive_file_patterns,
+                    effective_config.sensitive_file_patterns,
                 ):
                     self.engine.state.mark_secret(self.scope)
                     self._persist_shared_taint(
@@ -1316,7 +1325,7 @@ class Interceptor:
             if any(
                 is_sensitive_path(
                     resolution.canonical_path,
-                    self.engine.config.sensitive_file_patterns,
+                    effective_config.sensitive_file_patterns,
                 )
                 for resolution in resolutions
             ):
@@ -1326,7 +1335,7 @@ class Interceptor:
                     for resolution in resolutions
                     if is_sensitive_path(
                         resolution.canonical_path,
-                        self.engine.config.sensitive_file_patterns,
+                        effective_config.sensitive_file_patterns,
                     )
                 )
                 self._persist_shared_taint(
@@ -1337,7 +1346,7 @@ class Interceptor:
 
         if pending.open_world or any(
             fnmatch.fnmatchcase(pending.tool_name.lower(), pattern.lower())
-            for pattern in self.engine.config.external_network_tools
+            for pattern in effective_config.external_network_tools
         ):
             self.engine.state.mark_untrusted(
                 self.scope,
@@ -1729,6 +1738,7 @@ class Interceptor:
         )
 
     def _pending_candidate_paths(self, pending: PendingToolCall) -> list[str]:
+        effective_config = self._effective_config()
         candidates: list[str] = []
         if pending.path is not None:
             candidates.append(pending.path)
@@ -1737,7 +1747,7 @@ class Interceptor:
             command = next(
                 (
                     pending.arguments[key]
-                    for key in self.engine.config.shell_guard.command_keys
+                    for key in effective_config.shell_guard.command_keys
                     if isinstance(pending.arguments.get(key), str)
                 ),
                 "",
@@ -1747,16 +1757,17 @@ class Interceptor:
                     command,
                     {
                         name.lower()
-                        for name in self.engine.config.shell_guard.high_risk_binaries
+                        for name in effective_config.shell_guard.high_risk_binaries
                     },
                 )
                 candidates.extend(analysis.extracted_paths)
         return candidates
 
     def _sensitive_source_file(self, pending: PendingToolCall) -> str | None:
+        effective_config = self._effective_config()
         for candidate in self._pending_candidate_paths(pending):
             canon = canonicalize_path(candidate, self.workspace).canonical_path
-            if is_sensitive_path(canon, self.engine.config.sensitive_file_patterns):
+            if is_sensitive_path(canon, effective_config.sensitive_file_patterns):
                 return canon
         return None
 
@@ -1829,14 +1840,15 @@ class Interceptor:
             )
 
     def _is_secret_response_source(self, pending: PendingToolCall) -> bool:
+        effective_config = self._effective_config()
         if pending.kind == "resource" and pending.path is not None:
             path = canonicalize_path(pending.path, self.workspace).canonical_path
-            if is_sensitive_path(path, self.engine.config.sensitive_file_patterns):
+            if is_sensitive_path(path, effective_config.sensitive_file_patterns):
                 return True
         if pending.operation == "read_file" and any(
             is_sensitive_path(
                 canonicalize_path(path, self.workspace).canonical_path,
-                self.engine.config.sensitive_file_patterns,
+                effective_config.sensitive_file_patterns,
             )
             for path in pending.paths
         ):
@@ -1845,7 +1857,7 @@ class Interceptor:
             command = next(
                 (
                     pending.arguments[key]
-                    for key in self.engine.config.shell_guard.command_keys
+                    for key in effective_config.shell_guard.command_keys
                     if isinstance(pending.arguments.get(key), str)
                 ),
                 "",
@@ -1858,12 +1870,12 @@ class Interceptor:
                 return True
             analysis = analyze_command(
                 command,
-                {name.lower() for name in self.engine.config.shell_guard.high_risk_binaries},
+                {name.lower() for name in effective_config.shell_guard.high_risk_binaries},
             )
             if any(
                 is_sensitive_path(
                     canonicalize_path(path, self.workspace).canonical_path,
-                    self.engine.config.sensitive_file_patterns,
+                    effective_config.sensitive_file_patterns,
                 )
                 for path in analysis.extracted_paths
             ):

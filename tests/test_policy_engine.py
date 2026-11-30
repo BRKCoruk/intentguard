@@ -825,3 +825,628 @@ def test_readonly_hint_never_relaxes_security_rules_and_canary_salt_is_no_access
         )[0]
         == Decision.DENY
     )
+
+
+def test_schema_extra_forbid_on_subconfigs_and_invalid_domains_and_overrides(
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    for yaml_text in (
+        "tool_pinning:\n  enabled: true\n  bogus: 1\n",
+        "cross_server_taint:\n  enabled: true\n  bogus: 1\n",
+        "shell_guard:\n  enabled: true\n  bogus: 1\n",
+        "per_server_overrides:\n  github:\n    bogus: 1\n",
+        "per_server_overrides:\n  github:\n    no_access_paths: []\n",
+        "per_server_overrides:\n  github:\n    protected_paths: []\n",
+        "per_server_overrides:\n  github:\n    deny_workspace_escape: false\n",
+        "per_server_overrides:\n  github:\n    shell_guard:\n      bogus: 1\n",
+        "per_server_overrides:\n  github:\n    tool_guard:\n      bogus: 1\n",
+    ):
+        bad = tmp_path / "bad.yaml"
+        bad.write_text(yaml_text, encoding="utf-8")
+        with pytest.raises(ValidationError):
+            PolicyEngine(tmp_path, policy_path=bad)
+
+    for invalid_domain in (
+        "https://api.github.com",
+        "api.github.com/repos",
+        "user@api.github.com",
+        "*",
+        "*.*",
+        "*.",
+        "",
+        "api..github.com",
+        "api.github.com..",
+        "api.github.com:443",
+        ".api.github.com",
+    ):
+        with pytest.raises(ValidationError):
+            PolicyConfig(allowed_domains=[invalid_domain])
+
+    # Weakening overrides must be rejected
+    for kwargs in (
+        {"shell_guard": {"enabled": False}},
+        {"shell_guard": {"secret_taint_mode": "denylist"}},
+        {"shell_guard": {"secret_taint_unlisted": "ASK_USER"}},
+        {"shell_guard": {"block_chaining_when_tainted": False}},
+        {"tool_guard": {"respect_annotations": False}},
+    ):
+        with pytest.raises(ValidationError):
+            PolicyConfig(per_server_overrides={"github": kwargs})
+
+    with pytest.raises(ValidationError):
+        PolicyConfig(
+            tool_guard=ToolGuardConfig(secret_taint_mode="allowlist"),
+            per_server_overrides={"github": {"tool_guard": {"secret_taint_mode": "denylist"}}},
+        )
+
+    with pytest.raises(ValidationError):
+        PolicyConfig(
+            tool_guard=ToolGuardConfig(secret_taint_unlisted="DENY"),
+            per_server_overrides={"github": {"tool_guard": {"secret_taint_unlisted": "ASK_USER"}}},
+        )
+
+
+def test_allowed_domains_enforcement_and_taint_precedence(tmp_path: Path) -> None:
+    # Empty allowed_domains preserves existing behavior
+    default_engine = PolicyEngine(tmp_path, config=PolicyConfig(external_network_tools=["fetch"]))
+    assert (
+        default_engine.evaluate(
+            PolicyRequest(
+                scope="c",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "https://evil.example/exfil"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+
+    engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(
+            external_network_tools=["fetch"],
+            allowed_domains=["api.github.com", "*.example.com"],
+        ),
+    )
+
+    # Disallowed domain is DENY in CLEAN even with user_approved=True
+    d_evil, reason_evil = engine.evaluate(
+        PolicyRequest(
+            scope="clean",
+            action="tool_call",
+            tool_name="fetch",
+            outbound={"url": "https://evil.example/exfil"},
+            user_approved=True,
+        )
+    )
+    assert d_evil == Decision.DENY
+    assert "allowed_domains" in reason_evil or "domain" in reason_evil.lower()
+
+    # Exact allowed domain -> ASK_USER in CLEAN, ALLOW when user_approved=True
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "https://api.github.com/repos"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "https://api.github.com/repos"},
+                user_approved=True,
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+
+    # Case-insensitive & trailing dot match
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "HTTPS://API.GITHUB.COM./repos"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+
+    # Wildcard *.example.com behavior
+    for allowed_url in ("https://sub.example.com/a", "https://a.b.example.com/a"):
+        assert (
+            engine.evaluate(
+                PolicyRequest(
+                    scope="clean",
+                    action="tool_call",
+                    tool_name="fetch",
+                    outbound={"url": allowed_url},
+                )
+            )[0]
+            == Decision.ASK_USER
+        )
+    for blocked_url in (
+        "https://example.com/a",
+        "https://evil-example.com/a",
+        "https://example.com.evil.com/a",
+    ):
+        assert (
+            engine.evaluate(
+                PolicyRequest(
+                    scope="clean",
+                    action="tool_call",
+                    tool_name="fetch",
+                    outbound={"url": blocked_url},
+                )
+            )[0]
+            == Decision.DENY
+        )
+
+    # Malformed / unsafe URLs -> DENY in CLEAN
+    for bad_url in (
+        "https://",
+        "http:///path",
+        "https://user:pass@api.github.com/x",
+        "https://api.github.com@evil.example/x",
+        "https://evil.example\\@api.github.com/x",
+        "https://api.github.com:99999/x",
+        "https://api.github.com../repos",
+        "ftp://api.github.com/x",
+        "not-a-url",
+    ):
+        assert (
+            engine.evaluate(
+                PolicyRequest(
+                    scope="clean",
+                    action="tool_call",
+                    tool_name="fetch",
+                    outbound={"url": bad_url},
+                )
+            )[0]
+            == Decision.DENY
+        ), f"Expected DENY for malformed/unsafe URL {bad_url!r}"
+
+    # Multi-URL and embedded URL in nested args
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"urls": ["https://api.github.com/ok", "https://evil.example/bad"]},
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"body": "send to https://evil.example/x"},
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # No URL -> existing ASK_USER in CLEAN, DENY when tainted
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"query": "hello"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="fetch",
+                outbound=None,
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+
+    # openWorldHint=true tool enforces allowed_domains too
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True},
+                outbound={"url": "https://evil.example/x"},
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True},
+                outbound={"url": "https://api.github.com/repos"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+
+    # resource_read action enforces allowed_domains
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="resource_read",
+                outbound={"uri": "https://evil.example/doc"},
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="resource_read",
+                outbound={"uri": "https://api.github.com/doc"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+
+    # Taint precedence: UNTRUSTED_INPUT & SECRET_TAINT MUST DENY even allowed domains
+    engine.state.mark_untrusted("untrusted")
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="untrusted",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "https://api.github.com/repos"},
+                user_approved=True,
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    engine.state.mark_secret("secret")
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="secret",
+                action="tool_call",
+                tool_name="fetch",
+                outbound={"url": "https://api.github.com/repos"},
+                user_approved=True,
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="secret",
+                action="resource_read",
+                outbound={"uri": "https://api.github.com/doc"},
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Canary check runs even when domain is allowed and state is CLEAN
+    secret_val = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+    engine.canaries.extract(secret_val)
+    d_canary, r_canary = engine.evaluate(
+        PolicyRequest(
+            scope="clean",
+            action="tool_call",
+            tool_name="fetch",
+            outbound={"url": "https://api.github.com/repos", "body": secret_val},
+            user_approved=True,
+        )
+    )
+    assert d_canary == Decision.DENY
+    assert "canary" in r_canary.lower()
+
+
+def test_per_server_overrides_tighten_and_preserve_invariants(tmp_path: Path) -> None:
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(
+        """
+no_access_paths:
+  - ".intentguard/**"
+protected_paths:
+  - "policies/**"
+sensitive_file_patterns:
+  - "*.env*"
+external_network_tools:
+  - "fetch*"
+allowed_domains:
+  - "*.github.com"
+shell_guard:
+  secret_taint_mode: allowlist
+  secret_taint_unlisted: DENY
+  secret_taint_allowed_commands:
+    - "ls"
+    - "cat"
+per_server_overrides:
+  github:
+    allowed_domains:
+      - "api.github.com"
+      - "evil.example"
+    external_network_tools:
+      - "gh_api"
+    sensitive_file_patterns:
+      - "*.custom_secret"
+    shell_guard:
+      secret_taint_allowed_commands:
+        - "ls"
+        - "pytest"
+    tool_guard:
+      secret_taint_mode: allowlist
+      secret_taint_unlisted: DENY
+      secret_taint_allowed_tools:
+        - "read_file"
+""",
+        encoding="utf-8",
+    )
+    engine = PolicyEngine(tmp_path, policy_path=policy_file)
+
+    # Server override narrows *.github.com -> api.github.com, and CANNOT widen to evil.example
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c1",
+                action="tool_call",
+                tool_name="fetch",
+                server_name="github",
+                outbound={"url": "https://api.github.com/user"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c1",
+                action="tool_call",
+                tool_name="fetch",
+                server_name="github",
+                outbound={"url": "https://gist.github.com/x"},
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c1",
+                action="tool_call",
+                tool_name="fetch",
+                server_name="github",
+                outbound={"url": "https://evil.example/exfil"},
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Other server is unaffected by github's narrowing
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c2",
+                action="tool_call",
+                tool_name="fetch",
+                server_name="other",
+                outbound={"url": "https://gist.github.com/x"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+
+    # Additive external_network_tools on github
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c1",
+                action="tool_call",
+                tool_name="gh_api",
+                server_name="github",
+                outbound={"url": "https://api.github.com/repos"},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c2",
+                action="tool_call",
+                tool_name="gh_api",
+                server_name="other",
+                outbound={"url": "https://api.github.com/repos"},
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+
+    # Additive sensitive_file_patterns
+    custom_secret_file = tmp_path / "app.custom_secret"
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c3",
+                action="read_file",
+                tool_name="read_file",
+                path=str(custom_secret_file),
+                server_name="github",
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert engine.state.get_state("c3") == TaintState.SECRET_TAINT
+
+    # Base .env remains sensitive on github
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c4",
+                action="read_file",
+                tool_name="read_file",
+                path=str(tmp_path / ".env"),
+                server_name="github",
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert engine.state.get_state("c4") == TaintState.SECRET_TAINT
+
+    # Shell guard allowlist intersection under SECRET_TAINT:
+    # github specifies ["ls", "pytest"], base has ["ls", "cat"] -> only "ls" is allowed; "cat" and "pytest" are DENY
+    engine.state.mark_secret("sec-gh")
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="shell",
+                command="ls",
+                server_name="github",
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="shell",
+                command="cat README.md",
+                server_name="github",
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="shell",
+                command="pytest -q",
+                server_name="github",
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Tool guard override under SECRET_TAINT + invariants preserved
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="tool_call",
+                tool_name="post_comment",
+                server_name="github",
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="read_file",
+                tool_name="read_file",
+                path=str(policy_file),
+                server_name="github",
+                user_approved=True,
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="read_file",
+                tool_name="read_file",
+                path=str(tmp_path / ".intentguard" / "audit.sqlite3"),
+                server_name="github",
+                user_approved=True,
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="read_file",
+                tool_name="read_file",
+                path="../outside.txt",
+                server_name="github",
+                user_approved=True,
+            )
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec-gh",
+                action="declassify",
+                server_name="github",
+                user_approved=True,
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Server tool_guard allowlist cannot widen a single-char glob like read_? to read_*
+    no_widen_engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(
+            tool_guard=ToolGuardConfig(
+                secret_taint_mode="allowlist",
+                secret_taint_unlisted="DENY",
+                secret_taint_allowed_tools=["read_?"],
+            ),
+            per_server_overrides={
+                "srv": {
+                    "tool_guard": {
+                        "secret_taint_allowed_tools": ["read_*", "read_1"],
+                    }
+                }
+            },
+        ),
+    )
+    no_widen_engine.state.mark_secret("s")
+    assert (
+        no_widen_engine.evaluate(
+            PolicyRequest(scope="s", action="tool_call", tool_name="read_1", server_name="srv")
+        )[0]
+        == Decision.ALLOW
+    )
+    assert (
+        no_widen_engine.evaluate(
+            PolicyRequest(scope="s", action="tool_call", tool_name="read_123", server_name="srv")
+        )[0]
+        == Decision.DENY
+    )

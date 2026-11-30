@@ -397,13 +397,22 @@ npm paketini ilk çalıştırmada indirebilir. `intentguard` PATH'te değilse
 seferlik çalıştırma için `uvx --from intentguard-mcp intentguard wrap ...`
 seçeneği de vardır.
 
-### Denetim ve demo
+### Denetim, politika doğrulama ve demo
 
 Son denetim kayıtlarını listeleyin:
 
 ```console
 intentguard audit
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
+```
+
+Politika YAML dosyalarını başlatmadan önce doğrulayın ve tekil araç çağrıları için kuru çalıştırma (dry-run) kararı alın:
+
+```console
+intentguard policy check
+intentguard policy check --policy path/to/custom-policy.yaml
+intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state CLEAN --server-name github
+intentguard policy explain --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
 ```
 
 İzole red-team simülasyonu:
@@ -440,9 +449,14 @@ ile açıkça belirtilen dosya kullanılabilir. `policies/**`, aktif `--policy`
 dosyası, `.intentguard/**`, kullanıcıya özel token çalışma dizini ve aktif audit
 veritabanı her durumda okuma ve yazmaya tamamen kapalıdır (`no_access_paths`).
 `no_access_paths`, `protected_paths`, `sensitive_file_patterns`,
-`untrusted_patterns`, `external_network_tools`, `risky_commands` ve yorumlayıcı
-bayrakları ile `tool_pinning` davranışı buradan yapılandırılır. Varsayılan
-politika:
+`untrusted_patterns`, `external_network_tools`, `allowed_domains`,
+`per_server_overrides`, `risky_commands` ve yorumlayıcı
+bayrakları ile `tool_pinning` davranışı buradan yapılandırılır. `PolicyConfig`
+ve tüm alt yapılandırma modelleri (`tool_pinning`, `cross_server_taint`,
+`shell_guard`, `secret_scanner`, `tool_guard`, `per_server_overrides`)
+`extra="forbid"` ile doğrulanır; yanlış yazılan veya bilinmeyen anahtarlar
+sessizce yok sayılmak yerine `intentguard policy check` ve yükleme sırasında
+hata verir. Varsayılan politika:
 - `no_access_paths` ile `policies/**`, aktif `--policy` dosyası,
   `.intentguard/**`, `~/.intentguard/run/**`, `**/dashboard.token`,
   `**/canary.salt`, `**/audit.sqlite3*` ile dinamik çalışma zamanı token dizinine
@@ -489,6 +503,28 @@ politika:
       çalışma alanı kaçışı, canary veya `shell_guard` kurallarını gevşetmez;
       `allowlist` modunda tek başına (açık `openWorldHint: false` olmadan)
       sessiz `ALLOW` sağlamaz.
+- `allowed_domains` (varsayılan `[]`): Boş bırakıldığında mevcut dış ağ
+  davranışı korunur. Doldurulduğunda, dış ağ araçları (`external_network_tools`
+  veya `openWorldHint: true`) ve HTTP(S) `resources/read` isteklerindeki tüm
+  URL host'ları doğrulanır (büyük/küçük harf duyarsız tam eşleşme veya
+  `*.example.com` alt alan adı glob'u). Geçersiz URL, host eksikliği,
+  `user:pass@` kimlik bilgisi veya liste dışı domain durumunda oturum `CLEAN`
+  olsa bile `DENY` verilir. `UNTRUSTED_INPUT` ve `SECRET_TAINT` blokajları ile
+  canary kontrolleri her zaman `allowed_domains`'ten önce uygulanır; izinli bir
+  domain dahi kirli oturumda sızdırmaya açılmaz.
+- `per_server_overrides` (varsayılan `{}`): `--server-name` ile eşleşen MCP
+  sunucusuna özel kurallar tanımlar (`allowed_domains`, eklemeli
+  `external_network_tools`, eklemeli `sensitive_file_patterns`, `tool_guard`
+  ve `shell_guard`). Sunucu özelleştirmeleri **ASLA** `no_access_paths`,
+  `protected_paths`, `deny_workspace_escape`, global `allowed_domains` veya
+  `SECRET_TAINT` kilidini gevşetemez; yalnızca ek daraltma veya sunucuya özel
+  allowlist uygular.
+- `intentguard policy check [--policy PATH]` komutu YAML söz dizimini, şemayı
+  (`extra="forbid"`) ve politika hijyen uyarılarını (`*token*` gibi aşırı geniş
+  hassas desenler, boş `no_access_paths`, çakışan/etkisiz `allowed_domains`
+  kalıpları) denetler; `intentguard policy explain` ise hiçbir MCP sunucusu veya
+  ağ çağrısı başlatmadan belirtilen taint durumu için deterministik kuru
+  çalıştırma kararı (`--json` destekli) üretir.
 
 Yayın paketinde varsayılan politikanın kopyası
 `intentguard/policies/default_policy.yaml` olarak bulunur; depo ve paket

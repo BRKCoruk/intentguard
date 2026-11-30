@@ -13,6 +13,7 @@ from intentguard.config_installer import install_config, uninstall_config
 from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardServer, acquire_dashboard
+from intentguard.policy_cli import run_policy_check, run_policy_explain
 from intentguard.proxy.http_streamable import (
     create_http_proxy_app,
     parse_listen_address,
@@ -369,7 +370,87 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
     )
+    policy_parser = subparsers.add_parser(
+        "policy", help="Validate policy YAML files and explain dry-run decisions."
+    )
+    policy_actions = policy_parser.add_subparsers(dest="policy_action", required=True)
+    policy_check_parser = policy_actions.add_parser(
+        "check", help="Validate policy YAML syntax, schema, and hygiene warnings."
+    )
+    policy_check_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="Policy YAML file to validate (defaults to packaged policy).",
+    )
+    policy_explain_parser = policy_actions.add_parser(
+        "explain", help="Simulate a policy decision without starting any MCP server."
+    )
+    policy_explain_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="Policy YAML file to evaluate (defaults to packaged policy).",
+    )
+    policy_explain_parser.add_argument(
+        "--tool",
+        required=True,
+        help="Tool name to evaluate.",
+    )
+    policy_explain_parser.add_argument(
+        "--action",
+        choices=["tool_call", "read_file", "write_file", "shell"],
+        default="tool_call",
+        help="Policy action type (default: tool_call).",
+    )
+    policy_explain_parser.add_argument(
+        "--args",
+        dest="args_json",
+        help="JSON object of tool arguments.",
+    )
+    policy_explain_parser.add_argument(
+        "--path",
+        help="Target path for file actions.",
+    )
+    policy_explain_parser.add_argument(
+        "--command",
+        help="Shell command string for shell actions.",
+    )
+    policy_explain_parser.add_argument(
+        "--state",
+        choices=["CLEAN", "UNTRUSTED_INPUT", "SECRET_TAINT"],
+        default="CLEAN",
+        help="Simulated session taint state (default: CLEAN).",
+    )
+    policy_explain_parser.add_argument(
+        "--server-name",
+        help="Optional MCP server name for per_server_overrides lookup.",
+    )
+    policy_explain_parser.add_argument(
+        "--annotations",
+        dest="annotations_json",
+        help="JSON object of MCP tool annotations.",
+    )
+    policy_explain_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     parsed = parser.parse_args(arguments)
+    if parsed.subcommand == "policy":
+        if parsed.policy_action == "check":
+            return run_policy_check(parsed.policy)
+        return run_policy_explain(
+            policy_path=parsed.policy,
+            tool_name=parsed.tool,
+            action=parsed.action,
+            args_json=parsed.args_json,
+            path=parsed.path,
+            command=parsed.command,
+            state=parsed.state,
+            server_name=parsed.server_name,
+            annotations_json=parsed.annotations_json,
+            as_json=parsed.as_json,
+        )
     if parsed.subcommand == "audit":
         if parsed.audit_action == "verify":
             return _audit_verify_command(parsed.db)

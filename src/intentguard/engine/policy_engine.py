@@ -922,7 +922,7 @@ class PolicyEngine:
 
     def _glob_matches_sensitive_pattern(self, candidate: str) -> bool:
         """Check whether an unmatched glob pattern could match a configured sensitive file."""
-        normalized_cand = os.path.normcase(candidate.replace("\\", "/"))
+        normalized_cand = os.path.normcase(candidate).replace("\\", "/")
         cand_basename = normalized_cand.rsplit("/", 1)[-1]
         try:
             cand_rel = os.path.normcase(
@@ -933,7 +933,7 @@ class PolicyEngine:
         cand_parts = [part for part in cand_rel.split("/") if part and part != "."]
 
         for raw_pattern in self.config.sensitive_file_patterns:
-            pattern = os.path.normcase(raw_pattern.replace("\\", "/"))
+            pattern = os.path.normcase(raw_pattern).replace("\\", "/")
             probe_bare = (
                 pattern.replace("**/", "")
                 .replace("/**", "/a")

@@ -82,7 +82,7 @@ def is_sensitive_path(path: str | os.PathLike[str], patterns: list[str], home: s
         if Path(resolved).match(normalized_pattern) or Path(basename).match(normalized_pattern):
             return True
         if "**" in pattern:
-            posix_pattern = os.path.normcase(expanded.replace("\\", "/"))
+            posix_pattern = os.path.normcase(expanded).replace("\\", "/")
             candidates = [posix_pattern]
             if posix_pattern.startswith("**/"):
                 candidates.append(posix_pattern[3:])

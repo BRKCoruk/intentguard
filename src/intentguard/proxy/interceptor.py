@@ -1885,7 +1885,7 @@ class Interceptor:
         )
         candidates = (normalized_path, normalized_relative)
         for configured in self.engine.config.untrusted_patterns:
-            pattern = os.path.normcase(configured.replace("\\", "/"))
+            pattern = os.path.normcase(configured).replace("\\", "/")
             patterns = (pattern, pattern[3:] if pattern.startswith("**/") else pattern)
             if any(
                 fnmatch.fnmatchcase(candidate, active_pattern)

@@ -1,3 +1,6 @@
+import ntpath
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -800,7 +803,16 @@ def test_windows_backslash_home_and_drive_paths_do_not_crash_or_bypass(
     decision_home_env, _ = _evaluate(
         engine, "bash", "cat $HOME/.env", scope="win-home-env"
     )
-    assert decision_home_env == Decision.ASK_USER
+    expected_outside_or_rel = (
+        Decision.DENY if sys.platform == "win32" else Decision.ASK_USER
+    )
+    assert decision_home_env == expected_outside_or_rel
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    decision_home_in_ws, _ = _evaluate(
+        engine, "bash", "cat $HOME/.env", scope="win-home-in-ws"
+    )
+    assert decision_home_in_ws == Decision.ASK_USER
 
     unquoted_win = analyze_command(
         r"cat C:\Users\runneradmin\.intentguard\run\abc123\dashboard.token"
@@ -817,3 +829,13 @@ def test_windows_backslash_home_and_drive_paths_do_not_crash_or_bypass(
         r"C:\Users\runner admin\policies\default_policy.yaml"
         in quoted_win.extracted_paths
     )
+
+
+def test_glob_sensitive_pattern_survives_windows_normcase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _engine(tmp_path)
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+
+    assert engine._glob_matches_sensitive_pattern(r"C:\Users\runneradmin\repo\.e?v")
+    assert engine._glob_matches_sensitive_pattern(r"C:\Users\runneradmin\repo\.en?")

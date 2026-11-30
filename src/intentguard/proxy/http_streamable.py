@@ -20,6 +20,7 @@ from starlette.routing import Route
 from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintStateMachine
+from intentguard.hitl.dashboard import is_allowed_host_header as _is_allowed_host_header
 from intentguard.proxy.interceptor import DashboardApprovalRequester, Interceptor
 from intentguard.proxy.jsonrpc import (
     encode_message,
@@ -199,26 +200,6 @@ def _format_sse_event(
 
 def _jsonrpc_error(request_id: object, code: int, message: str) -> dict[str, object]:
     return Interceptor._error_response(request_id, code, message)
-
-
-def _is_allowed_host_header(value: str | None) -> bool:
-    if not value or value.endswith(":"):
-        return False
-    try:
-        parsed = urlsplit("//" + value)
-        hostname = (parsed.hostname or "").lower()
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        hostname in {"127.0.0.1", "localhost"}
-        and parsed.username is None
-        and parsed.password is None
-        and not parsed.path
-        and not parsed.query
-        and not parsed.fragment
-        and (port is None or 0 < port < 65536)
-    )
 
 
 class _DenyWithoutDashboard:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hmac
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 from intentguard.engine.canonicalizer import (
     canonicalize_path,
+    extract_paths_from_arguments,
     is_sensitive_path,
     matches_path_patterns,
 )
@@ -27,6 +29,7 @@ from intentguard.storage.audit_db import (
     AuditDB,
     AuditRecord,
     ToolPinRecord,
+    approval_request_digest,
     canonical_tool_schema,
     server_id_for_command,
     server_name_for_command,
@@ -81,6 +84,14 @@ class Interceptor:
         self.engine = engine
         self.workspace = Path(workspace)
         self.audit_db = audit_db
+        if (
+            self.engine._audit_db_path is None
+            and self.audit_db.database_path is not None
+            and str(self.audit_db.database_path) != ":memory:"
+        ):
+            self.engine._audit_db_path = Path(
+                os.path.realpath(os.fspath(self.audit_db.database_path))
+            )
         self.provenance = provenance
         self.scope = scope
         self.prompt = prompt or TtyPrompt()
@@ -280,6 +291,25 @@ class Interceptor:
             return await self._handle_resource_read(message)
         if method in {"prompts/get", "resources/subscribe"}:
             request_id = message.get("id")
+            if method == "resources/subscribe":
+                params = message.get("params")
+                params = params if isinstance(params, dict) else {}
+                uri = params.get("uri")
+                if isinstance(uri, str) and uri.lower().startswith("file://"):
+                    sub_path = self._file_uri_path(uri)
+                    if sub_path is None:
+                        return None, await self._record_rejection(
+                            request_id, "resources/subscribe", "Invalid file resource URI."
+                        )
+                    resolution = canonicalize_path(
+                        os.path.expanduser(sub_path), self.workspace
+                    )
+                    if self.engine._is_no_access_path(resolution.canonical_path):
+                        return None, await self._record_rejection(
+                            request_id,
+                            "resources/subscribe",
+                            "Target path is restricted by no-access policy.",
+                        )
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
                 self._sync_shared_taint()
                 if request_id in self.pending:
@@ -316,7 +346,17 @@ class Interceptor:
         file_read_tool = self._is_file_read_tool(tool_name)
 
         for candidate in paths:
-            resolution = canonicalize_path(candidate, self.workspace)
+            resolution = canonicalize_path(os.path.expanduser(candidate), self.workspace)
+            if self.engine._is_no_access_path(resolution.canonical_path):
+                rejection = await self._record_rejection(
+                    request_id,
+                    tool_name,
+                    "Target path is restricted by no-access policy.",
+                )
+                return None, rejection
+
+        for candidate in paths:
+            resolution = canonicalize_path(os.path.expanduser(candidate), self.workspace)
             if (
                 self.engine._is_protected_path(resolution.canonical_path)
                 and not read_only_tool
@@ -480,7 +520,11 @@ class Interceptor:
                 tool_name,
                 self._tool_origin_resource(arguments, paths),
             )
-        if command_metadata is not None:
+        if (
+            command_metadata is not None
+            and decision != Decision.DENY
+            and self.engine.state.get_state(self.scope) == TaintState.SECRET_TAINT
+        ):
             sensitive_paths = command_metadata.get("sensitive_paths")
             if isinstance(sensitive_paths, list) and sensitive_paths:
                 first_sensitive_path = sensitive_paths[0]
@@ -679,6 +723,13 @@ class Interceptor:
                 return None, await self._record_rejection(
                     request_id, "resources/read", reason
                 )
+            resolution = canonicalize_path(os.path.expanduser(path), self.workspace)
+            if self.engine._is_no_access_path(resolution.canonical_path):
+                return None, await self._record_rejection(
+                    request_id,
+                    "resources/read",
+                    "Target path is restricted by no-access policy.",
+                )
             try:
                 state_before_read = self.engine.state.get_state(self.scope)
                 self.provenance.taint_if_untrusted(path, self.scope, self.engine.state)
@@ -692,7 +743,6 @@ class Interceptor:
                     "resources/read",
                     self._origin_resource_summary(path),
                 )
-            resolution = canonicalize_path(path, self.workspace)
             if self._matches_untrusted_path(resolution.canonical_path):
                 self.engine.state.mark_untrusted(
                     self.scope,
@@ -1215,6 +1265,7 @@ class Interceptor:
         command_metadata: dict[str, object] | None = None,
     ) -> tuple[str, bool]:
         if self.dashboard_approval is not None:
+            expected_hash = approval_request_digest(self.scope, tool_name, arguments)
             request = {
                 "approval_id": uuid.uuid4().hex,
                 "session_id": self.scope,
@@ -1222,6 +1273,7 @@ class Interceptor:
                 "server_name": self.server_name,
                 "transport": self.transport,
                 "arguments": arguments,
+                "request_hash": expected_hash,
                 "taint_state": self.engine.state.get_state(self.scope).name,
                 "reason": reason,
                 "timeout_sec": self.dashboard_approval.timeout_sec,
@@ -1236,6 +1288,12 @@ class Interceptor:
             try:
                 response = await self.dashboard_approval.request_approval(request)
                 if isinstance(response, ApprovalResult):
+                    if not isinstance(
+                        response.request_hash, str
+                    ) or not hmac.compare_digest(
+                        response.request_hash.lower(), expected_hash
+                    ):
+                        return "DENY", False
                     return self._normalize_approval_decision(response.decision), (
                         response.audit_recorded
                     )
@@ -1337,49 +1395,7 @@ class Interceptor:
 
     @staticmethod
     def _paths_from_arguments(arguments: dict[str, object]) -> tuple[str, ...]:
-        paths: list[str] = []
-
-        def collect(value: object, key: str = "") -> None:
-            if isinstance(value, dict):
-                for child_key, child in value.items():
-                    collect(child, str(child_key).lower())
-                return
-            if isinstance(value, (list, tuple)):
-                for child in value:
-                    collect(child, key)
-                return
-            if not isinstance(value, str) or not value:
-                return
-            if key in {"command", "cmd", "script", "input", "content", "contents", "text", "body"}:
-                return
-            if value.lower().startswith(("http://", "https://")):
-                return
-            path_key = any(
-                marker in key
-                for marker in ("path", "file", "filename", "folder", "directory", "target", "source", "destination")
-            )
-            path_value = (
-                "/" in value
-                or "\\" in value
-                or value.startswith((".", "~"))
-                or bool(re.search(
-                    r"\.(?:env|pem|key|p12|pfx|json|ya?ml|txt|py|js|ts|md|db|sqlite3?)$",
-                    value,
-                    re.IGNORECASE,
-                ))
-            )
-            if not path_key and not path_value:
-                return
-            resolved = (
-                Interceptor._file_uri_path(value)
-                if value.startswith("file://")
-                else value
-            )
-            if resolved is not None and resolved not in paths:
-                paths.append(resolved)
-
-        collect(arguments)
-        return tuple(paths)
+        return extract_paths_from_arguments(arguments)
 
     @staticmethod
     def _is_read_only_tool(tool_name: str) -> bool:
@@ -1445,7 +1461,9 @@ class Interceptor:
             os.sep, "/"
         )
         try:
-            relative_path = os.path.relpath(canonical_path, self.workspace)
+            relative_path = os.path.relpath(
+                canonical_path, os.path.realpath(os.fspath(self.workspace))
+            )
         except ValueError:
             relative_path = canonical_path
         normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(

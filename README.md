@@ -54,10 +54,15 @@ politikaları kendi araçlarınızın şemasına göre gözden geçirin.
   token adayları denetlenir. Sınırlı BFS çözücü (`max_depth=3`,
   `max_variants=64`) zincirleme Base64, URL-encoding, Hex ve reverse
   gizlemelerini açarak canary ve yüksek entropili sır eşleşmelerini arar.
-- **Self-Protection (`protected_paths`):** Hedef yollar kanonikleştirildikten
-  sonra politika kalıplarıyla eşleştirilir. `policies/**` ve
-  `.intentguard/**` yollarına yazma, düzenleme, taşıma ve silme işlemleri,
-  oturum `CLEAN` olsa bile reddedilir.
+- **Self-Protection (`no_access_paths` ve `protected_paths`):** Hedef yollar
+  kanonikleştirildikten sonra politika kalıplarıyla eşleştirilir.
+  `no_access_paths` (`policies/**`, aktif `--policy` dosyası, `.intentguard/**`,
+  kullanıcıya özel token çalışma dizini, `**/dashboard.token` ve audit
+  veritabanı) için araç adı, annotation veya salt-okunur sezgisi ne olursa olsun
+  hem okuma hem yazma, `resources/read`, `resources/subscribe` ve shell erişimi
+  `DENY` ile engellenir. `protected_paths` (`policies/**`, `.intentguard/**` ve
+  aktif `--policy` dosyası) yollarına yazma, düzenleme, taşıma ve silme
+  işlemleri de oturum `CLEAN` olsa bile reddedilir.
 - **Granular Web HITL (`Approve Once` vs `Approve & Declassify`):**
   `Approve Once` yalnızca bekleyen çağrıya izin verir ve oturum taint'ini
   değiştirmez. `Approve & Declassify`, yalnızca `UNTRUSTED_INPUT` oturumunda
@@ -96,7 +101,8 @@ intentguard wrap --server-name filesystem --dashboard 8765 -- <mcp-server-komutu
 
 Shell benzeri MCP araçlarının (`bash`, `powershell`, `exec`, `run_command` vb.)
 komutları token'lara ayrılarak incelenir. Komut içindeki kanonik yollar da
-`protected_paths` ve hassas dosya kurallarına tabi olur; hassas yollar oturumu
+`no_access_paths`, `protected_paths` ve hassas dosya kurallarına tabi olur;
+hassas yollar oturumu
 `SECRET_TAINT` seviyesine yükseltir. Yüksek riskli ikililer temiz veya
 `UNTRUSTED_INPUT` oturumlarda Web HITL onayı ister, `SECRET_TAINT` oturumlarda
 reddedilir. Taint'li komut zincirleri/yönlendirmeleri de denetlenir. HITL
@@ -265,7 +271,9 @@ intentguard wrap --dashboard 8765 -- <mcp-server-komutu> [argümanlar...]
 intentguard wrap --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 ```
 
-Dashboard tarayıcıda `http://127.0.0.1:8765` adresinde kullanılabilir. Dashboard
+Dashboard tarayıcıda `http://127.0.0.1:8765/?token=<dashboard-token>`
+adresinde (kullanıcıya özel çalışma dizinindeki `dashboard.token` değeriyle)
+kullanılabilir. Dashboard
 portunu belirtmeden `intentguard wrap -- <komut>` çalıştırmak da mümkündür; bu
 durumda `ASK_USER` istekleri terminal onayına gider. Terminal bulunamazsa istek
 güvenli biçimde reddedilir. `npx` örneği için Node.js/npm kurulu olmalı ve
@@ -339,15 +347,27 @@ pytest -v
 Varsayılan kurallar paket içindeki
 [`intentguard/policies/default_policy.yaml`](src/intentguard/policies/default_policy.yaml)
 dosyasından yüklenir; çalışma dizinindeki dosya otomatik seçilmez. `--policy`
-ile açıkça belirtilen dosya kullanılabilir. Aktif politika dosyası ve
-`.intentguard/**` her durumda yazmaya karşı korunur. `protected_paths`, `sensitive_file_patterns`,
+ile açıkça belirtilen dosya kullanılabilir. `policies/**`, aktif `--policy`
+dosyası, `.intentguard/**`, kullanıcıya özel token çalışma dizini ve aktif audit
+veritabanı her durumda okuma ve yazmaya tamamen kapalıdır (`no_access_paths`).
+`no_access_paths`, `protected_paths`, `sensitive_file_patterns`,
 `untrusted_patterns`, `external_network_tools`, `risky_commands` ve yorumlayıcı
 bayrakları ile `tool_pinning` davranışı buradan yapılandırılır. Varsayılan
-politika; politika ve denetim dizinlerini (`policies/**`, `.intentguard/**`)
-yazmaya karşı korur, hassas
-desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı dosyalarını,
-güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`, `attachments` ve
-`external` yollarını kapsar. Yayın paketinde varsayılan politikanın kopyası
+politika:
+- `no_access_paths` ile `policies/**`, aktif `--policy` dosyası,
+  `.intentguard/**`, `~/.intentguard/run/**`, `**/dashboard.token`,
+  `**/audit.sqlite3*` ile dinamik çalışma zamanı token dizinine ve aktif audit
+  veritabanına tüm araçlardan (okuma, yazma, `resources/read`,
+  `resources/subscribe` ve shell komutları dahil) erişimi `DENY` ile engeller;
+  araç adı veya salt-okunur sezgisi bu yasağı aşamaz.
+- `protected_paths` ile politika ve denetim dizinlerini (`policies/**`,
+  `.intentguard/**` ve aktif `--policy` dosyası) ek katman olarak yazmaya karşı
+  korur (hem okuma hem yazmayı yasaklayan `no_access_paths` ile ayrıdır).
+- Hassas desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı
+  dosyalarını, güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`,
+  `attachments` ve `external` yollarını kapsar.
+
+Yayın paketinde varsayılan politikanın kopyası
 `intentguard/policies/default_policy.yaml` olarak bulunur; depo ve paket
 kopyalarının senkronizasyonu testlerle doğrulanır.
 
@@ -368,14 +388,26 @@ dashboard erişilemezliği güvenli başarısızlıkla sonuçlanır.
 Onay, MCP sunucusunun kendi dosya sistemi veya ağ yetkilerini genişletmemelidir;
 MCP sunucularını mümkün olan en dar yetkilerle çalıştırın.
 
-Dashboard yalnızca `127.0.0.1` üzerinde dinler; HTTP proxy `Host` başlığında
-yalnızca `127.0.0.1` ve `localhost` değerlerini (isteğe bağlı portla) kabul eder.
-Dashboard token'ı
-`.intentguard/dashboard.token` dosyasına yazılır; ana sayfa token içeren
-`?token=...` URL'si veya `Authorization: Bearer`, `X-CSRF-Token` ya da
-`X-IntentGuard-Token` başlığı olmadan açılmaz. Karar API'si CSRF token'ı ve
-Origin denetimi kullanır; token'ı paylaşmayın. Audit veritabanı varsayılan olarak
-çalışma alanındaki `.intentguard/audit.sqlite3` konumuna yazılır.
+Dashboard yalnızca `127.0.0.1` üzerinde dinler; hem dashboard hem de HTTP
+proxy `is_allowed_host_header` üzerinden `Host` başlığında yalnızca `127.0.0.1`
+ve `localhost` değerlerini (isteğe bağlı portla) kabul eder, geçersiz `Host`
+başlıklarına `403` döner. Dashboard token'ı çalışma alanı dışındaki kullanıcıya
+özel çalışma dizinine yazılır (Linux/macOS:
+`$XDG_RUNTIME_DIR/intentguard/<workspace-hash>/dashboard.token` veya
+`~/.intentguard/run/<workspace-hash>/dashboard.token`, dizin `0700` ve dosya
+`0600` izinleriyle; Windows'ta kullanıcı profil dizini altında), her dashboard
+başlangıcında yenilenir ve `DashboardServer.stop()` çağrıldığında diskten
+silinir (`unlink(missing_ok=True)`). Ana sayfa, tüm `GET`/`POST /api/*` uçları
+(`/api/state`, `/api/events`, `/api/audit`, `/api/approvals`, karar ve bekleme
+uçları) ile `/ws` WebSocket bağlantısı token doğrulaması (`Authorization: Bearer`
+veya `X-IntentGuard-Token`; sabit zamanlı `hmac.compare_digest` karşılaştırması)
+gerektirir. Karar API'si ayrıca `Origin` denetimi yapar ve her onay kararını
+onaylanan çağrının (`session_id` + araç adı + kanonik argümanlar) SHA-256
+özetine (`request_hash`) bağlar; hem `POST /api/approvals/{id}/decision` hem de
+`GET /api/approvals/{id}/wait` uçları eşleşen `request_hash` parametresini
+zorunlu kılar, bu nedenle başka bir çağrı aynı `approval_id` ile onaylanamaz.
+Token'ı paylaşmayın. Audit veritabanı varsayılan olarak çalışma alanındaki
+`.intentguard/audit.sqlite3` konumuna yazılır.
 
 ## Lisans
 

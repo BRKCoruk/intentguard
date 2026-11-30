@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import shutil
+import socket
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 from intentguard.engine.policy_engine import PolicyConfig, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
-from intentguard.hitl.dashboard import DashboardHub
+from intentguard.hitl.dashboard import ApprovalResult, DashboardHub, DashboardServer
 from intentguard.hitl.tty_prompt import TtyPrompt
 from intentguard import cli
 from intentguard.proxy.interceptor import ApprovalPrompt, MCPInterceptor
@@ -1605,6 +1606,122 @@ def test_shell_command_text_is_checked_by_the_canary_decoder(tmp_path: Path) -> 
         assert forwarded is None and rejected is not None
         assert engine.last_decision_metadata is not None
         assert "canary" in engine.last_decision_metadata["plain_reason"].lower()
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_no_access_paths_denies_read_tools_and_shell_for_token_and_audit_db(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    async def scenario() -> None:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        database_path = workspace / ".intentguard" / "audit.sqlite3"
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(database_path, port=port)
+        await server.start()
+        token_path = server.token_path
+        token_dir = token_path.parent
+        database = AuditDB(database_path)
+        policy_file = workspace / "policies" / "default_policy.yaml"
+        engine = PolicyEngine(workspace)
+        interceptor = _interceptor(
+            workspace, database, "no-access-scope", engine=engine, server_name="files"
+        )
+        try:
+            tool_cases = [
+                ("read_file", {"path": str(token_path)}),
+                ("read_file", {"path": str(token_dir)}),
+                ("read_file", {"path": str(policy_file)}),
+                ("get_file_contents", {"path": str(token_path)}),
+                ("get_file_contents", {"path": str(database_path)}),
+                ("get_file_contents", {"path": str(policy_file)}),
+                ("view_file", {"AbsolutePath": str(token_path)}),
+                ("view_file", {"AbsolutePath": str(token_dir)}),
+                ("view_file", {"AbsolutePath": str(policy_file)}),
+                ("bash", {"command": f"cat {token_path}"}),
+                ("bash", {"command": f"cat {database_path}"}),
+                ("bash", {"command": f"cat {policy_file}"}),
+            ]
+            for index, (tool_name, arguments) in enumerate(tool_cases, start=1):
+                forwarded, rejected = await interceptor.handle_client_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"no-access-{index}",
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    }
+                )
+                assert forwarded is None, f"{tool_name}({arguments}) was unexpectedly forwarded"
+                assert rejected is not None
+                assert rejected["error"]["code"] == -32001
+
+            forwarded, rejected = await interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "no-access-resource",
+                    "method": "resources/read",
+                    "params": {"uri": token_path.as_uri()},
+                }
+            )
+            assert forwarded is None
+            assert rejected is not None
+            assert rejected["error"]["code"] == -32001
+
+            forwarded, rejected = await interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "no-access-subscribe",
+                    "method": "resources/subscribe",
+                    "params": {"uri": token_path.as_uri()},
+                }
+            )
+            assert forwarded is None
+            assert rejected is not None
+            assert rejected["error"]["code"] == -32001
+            assert engine.state.get_state("no-access-scope") == TaintState.CLEAN
+        finally:
+            database.close()
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_interceptor_rejects_mismatched_approval_binding(tmp_path: Path) -> None:
+    class MismatchedApprovalClient:
+        timeout_sec = 10
+
+        async def request_approval(self, payload: dict[str, object]) -> ApprovalResult:
+            return ApprovalResult("ALLOW_ONCE", False, request_hash="0" * 64)
+
+    async def scenario() -> None:
+        database = AuditDB(":memory:")
+        engine = _engine(tmp_path)
+        interceptor = MCPInterceptor(
+            engine,
+            tmp_path,
+            database,
+            ProvenanceTracker(tmp_path, database),
+            "mismatch-scope",
+            dashboard_approval=MismatchedApprovalClient(),
+        )
+        forwarded, rejected = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": "mismatch-call",
+                "method": "tools/call",
+                "params": {"name": "fetch", "arguments": {"url": "https://example.invalid"}},
+            }
+        )
+        assert forwarded is None
+        assert rejected is not None
+        assert rejected["error"]["code"] == -32001
         database.close()
 
     asyncio.run(scenario())

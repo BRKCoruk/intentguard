@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -116,6 +117,26 @@ def canonical_tool_schema(tool: dict[str, object]) -> tuple[str, str]:
     return hashlib.sha256(schema_json.encode("utf-8")).hexdigest(), schema_json
 
 
+def approval_request_digest(
+    session_id: str,
+    tool_name: str,
+    arguments: Mapping[str, object],
+) -> str:
+    """Return the canonical SHA-256 digest binding an approval to a specific tool call."""
+    canonical = json.dumps(
+        {
+            "session_id": session_id,
+            "tool_name": tool_name,
+            "arguments": dict(arguments),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class AuditRecord:
     id: int
@@ -182,6 +203,7 @@ class ProvenanceRecord:
 class AuditDB:
     def __init__(self, path: str | Path) -> None:
         database_path = str(path)
+        self.database_path = database_path
         if database_path != ":memory:":
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(database_path)
@@ -231,7 +253,8 @@ class AuditDB:
                 created_at TEXT NOT NULL,
                 resolved_at TEXT,
                 server_name TEXT,
-                transport TEXT NOT NULL DEFAULT 'stdio'
+                transport TEXT NOT NULL DEFAULT 'stdio',
+                request_hash TEXT
             );
             CREATE TABLE IF NOT EXISTS tool_pins (
                 server_id TEXT NOT NULL,
@@ -308,6 +331,10 @@ class AuditDB:
             self._connection.execute(
                 "ALTER TABLE approval_events ADD COLUMN "
                 "transport TEXT NOT NULL DEFAULT 'stdio'"
+            )
+        if "request_hash" not in approval_columns:
+            self._connection.execute(
+                "ALTER TABLE approval_events ADD COLUMN request_hash TEXT"
             )
         activity_columns = {
             row["name"] for row in self._connection.execute("PRAGMA table_info(tool_activity)")
@@ -702,6 +729,7 @@ class AuditDB:
         timeout_sec: int,
         server_name: str | None = None,
         transport: str = "stdio",
+        request_hash: str | None = None,
     ) -> None:
         if transport not in {"stdio", "http", "sse"}:
             raise ValueError(f"Unknown MCP transport: {transport}")
@@ -710,6 +738,11 @@ class AuditDB:
             if server_name is not None
             else None
         )
+        computed_hash = approval_request_digest(session_id, tool_name, arguments)
+        if request_hash is not None and not hmac.compare_digest(
+            request_hash.lower(), computed_hash
+        ):
+            raise ValueError("Approval request_hash does not match call payload.")
         timestamp = datetime.now(timezone.utc).isoformat()
         arguments_json = json.dumps(
             redact_sensitive_data(arguments),
@@ -721,8 +754,9 @@ class AuditDB:
             """
             INSERT INTO approval_events
                 (approval_id, session_id, tool_name, arguments_json, taint_state,
-                 reason, timeout_sec, decision, created_at, server_name, transport)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'ASK_USER', ?, ?, ?)
+                 reason, timeout_sec, decision, created_at, server_name, transport,
+                 request_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'ASK_USER', ?, ?, ?, ?)
             """,
             (
                 approval_id,
@@ -735,6 +769,7 @@ class AuditDB:
                 timestamp,
                 safe_server_name,
                 transport,
+                computed_hash,
             ),
         )
         self._insert_audit_log(
@@ -758,6 +793,7 @@ class AuditDB:
         reason: str,
         server_id: str | None = None,
         candidate_hash: str | None = None,
+        expected_request_hash: str | None = None,
     ) -> bool:
         normalized_decision = {
             "approve": "ALLOW_ONCE",
@@ -776,7 +812,8 @@ class AuditDB:
             try:
                 row = self._connection.execute(
                     """
-                    SELECT session_id, tool_name, taint_state, server_name, transport
+                    SELECT session_id, tool_name, taint_state, server_name, transport,
+                           request_hash
                     FROM approval_events
                     WHERE approval_id = ? AND decision = 'ASK_USER'
                     """,
@@ -785,6 +822,15 @@ class AuditDB:
                 if row is None:
                     self._connection.rollback()
                     return False
+                if (
+                    expected_request_hash is not None
+                    and row["request_hash"] is not None
+                    and not hmac.compare_digest(
+                        expected_request_hash.lower(), str(row["request_hash"])
+                    )
+                ):
+                    self._connection.rollback()
+                    raise PermissionError("Approval request binding mismatch.")
                 state_before = str(row["taint_state"])
                 shared = self.get_active_shared_taint()
                 levels = {
@@ -846,7 +892,8 @@ class AuditDB:
                 raise
         row = self._connection.execute(
             """
-            SELECT session_id, tool_name, taint_state, server_name, transport
+            SELECT session_id, tool_name, taint_state, server_name, transport,
+                   request_hash
             FROM approval_events
             WHERE approval_id = ? AND decision = 'ASK_USER'
             """,
@@ -854,6 +901,14 @@ class AuditDB:
         ).fetchone()
         if row is None:
             return False
+        if (
+            expected_request_hash is not None
+            and row["request_hash"] is not None
+            and not hmac.compare_digest(
+                expected_request_hash.lower(), str(row["request_hash"])
+            )
+        ):
+            raise PermissionError("Approval request binding mismatch.")
         state_before = str(row["taint_state"])
         if normalized_decision == "APPROVE_REPIN":
             if server_id is None or candidate_hash is None:

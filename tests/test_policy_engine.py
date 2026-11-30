@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -208,5 +209,105 @@ def test_default_policy_protects_policy_and_audit_paths_in_clean_state(
                 PolicyRequest(scope="clean", action=action, path=str(path))
             )
             assert decision == Decision.DENY
+
+    assert engine.state.get_state("clean") == TaintState.CLEAN
+
+
+def test_no_access_paths_denies_reads_writes_and_shell_for_token_and_audit_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    token_dir = runtime_dir / "intentguard" / "testworkspace"
+    token_file = token_dir / "dashboard.token"
+    audit_db = tmp_path / ".intentguard" / "audit.sqlite3"
+    custom_audit_db = tmp_path / "custom_audit.sqlite3"
+    policy_file = tmp_path / "policies" / "default_policy.yaml"
+    engine = PolicyEngine(tmp_path, audit_db_path=custom_audit_db)
+
+    assert ".intentguard/**" in engine.config.no_access_paths
+    assert "policies/**" in engine.config.no_access_paths
+
+    for target in (audit_db, custom_audit_db, policy_file, token_file, token_dir):
+        for action in ("read_file", "write_file", "tool_call"):
+            decision, _ = engine.evaluate(
+                PolicyRequest(
+                    scope="clean",
+                    action=action,
+                    path=str(target),
+                    user_approved=True,
+                )
+            )
+            assert decision == Decision.DENY
+
+    custom_policy = tmp_path / "active-custom-policy.yaml"
+    custom_policy.write_text("no_access_paths: []\nprotected_paths: []\n", encoding="utf-8")
+    custom_engine = PolicyEngine(tmp_path, policy_path=custom_policy)
+    for action in ("read_file", "write_file", "tool_call"):
+        decision, _ = custom_engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action=action,
+                path=str(custom_policy),
+                user_approved=True,
+            )
+        )
+        assert decision == Decision.DENY
+    shell_decision, _ = custom_engine.evaluate(
+        PolicyRequest(
+            scope="clean",
+            action="shell",
+            command=f"cat {custom_policy}",
+            user_approved=True,
+        )
+    )
+    assert shell_decision == Decision.DENY
+
+    for command in (
+        f"cat {token_file}",
+        f"ls {token_dir}",
+        "cat .intentguard/audit.sqlite3",
+        "ls .intentguard",
+        "find .intentguard",
+        "sqlite3 audit.sqlite3",
+        "cat .intentg?ard/audit.sq?ite3",
+        "cat .intentg[u]ard/audit.sq[l]ite3",
+    ):
+        decision, _ = engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="shell",
+                command=command,
+                user_approved=True,
+            )
+        )
+        assert decision == Decision.DENY, f"Command unexpectedly allowed: {command}"
+
+    uppercase_uri_decision, _ = engine.evaluate(
+        PolicyRequest(
+            scope="clean",
+            action="tool_call",
+            tool_name="custom_reader",
+            outbound={"uri": f"FILE://{token_file}"},
+            user_approved=True,
+        )
+    )
+    assert uppercase_uri_decision == Decision.DENY
+
+    if sys.platform != "win32":
+        real_workspace = tmp_path / "real_ws"
+        real_workspace.mkdir()
+        link_workspace = tmp_path / "link_ws"
+        link_workspace.symlink_to(real_workspace, target_is_directory=True)
+        link_engine = PolicyEngine(link_workspace)
+        link_decision, _ = link_engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="read_file",
+                path=str(link_workspace / ".intentguard" / "audit.sqlite3"),
+                user_approved=True,
+            )
+        )
+        assert link_decision == Decision.DENY
 
     assert engine.state.get_state("clean") == TaintState.CLEAN

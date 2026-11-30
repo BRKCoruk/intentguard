@@ -20,6 +20,7 @@ Thumbs.db
 AGENTS.md
 PROGRESS.md
 .github/*
+!.github/copilot-instructions.md
 !.github/workflows/
 .github/workflows/*
 !.github/workflows/ci.yml

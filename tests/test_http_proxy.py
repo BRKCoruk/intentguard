@@ -26,7 +26,12 @@ class ApproveOnce:
     timeout_sec = 10
 
     async def request_approval(self, payload: dict[str, object]) -> ApprovalResult:
-        return ApprovalResult("ALLOW_ONCE", False)
+        request_hash = payload.get("request_hash")
+        return ApprovalResult(
+            "ALLOW_ONCE",
+            False,
+            request_hash=str(request_hash) if request_hash is not None else None,
+        )
 
 
 class ApproveFetchOnly:
@@ -34,7 +39,12 @@ class ApproveFetchOnly:
 
     async def request_approval(self, payload: dict[str, object]) -> ApprovalResult:
         decision = "ALLOW_ONCE" if payload.get("tool_name") == "fetch_remote" else "DENY"
-        return ApprovalResult(decision, False)
+        request_hash = payload.get("request_hash")
+        return ApprovalResult(
+            decision,
+            False,
+            request_hash=str(request_hash) if request_hash is not None else None,
+        )
 
 
 class RejectPrompt:

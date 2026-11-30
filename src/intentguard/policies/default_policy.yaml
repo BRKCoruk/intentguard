@@ -1,3 +1,10 @@
+no_access_paths:
+  - "policies/**"
+  - ".intentguard/**"
+  - "~/.intentguard/run/**"
+  - "**/dashboard.token"
+  - "**/audit.sqlite3*"
+
 protected_paths:
   - "policies/**"
   - ".intentguard/**"

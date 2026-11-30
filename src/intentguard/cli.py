@@ -72,7 +72,7 @@ async def _run_wrap(
     policy_path: Path | None = None,
 ) -> int:
     dashboard = (
-        DashboardServer(database_path, port=dashboard_port)
+        DashboardServer(database_path, port=dashboard_port, workspace=workspace)
         if dashboard_port is not None
         else None
     )
@@ -80,7 +80,9 @@ async def _run_wrap(
         await dashboard.start()
     try:
         with AuditDB(database_path) as database:
-            engine = PolicyEngine(workspace, policy_path=policy_path)
+            engine = PolicyEngine(
+                workspace, policy_path=policy_path, audit_db_path=database_path
+            )
             provenance = ProvenanceTracker(workspace, database)
             approval_client = (
                 DashboardApprovalClient(
@@ -120,7 +122,7 @@ async def _run_http_proxy(
     allowed_upstream: list[str] | None,
 ) -> None:
     dashboard = (
-        DashboardServer(database_path, port=dashboard_port)
+        DashboardServer(database_path, port=dashboard_port, workspace=workspace)
         if dashboard_port is not None
         else None
     )
@@ -128,7 +130,9 @@ async def _run_http_proxy(
         await dashboard.start()
     try:
         with AuditDB(database_path) as database:
-            engine = PolicyEngine(workspace, policy_path=policy_path)
+            engine = PolicyEngine(
+                workspace, policy_path=policy_path, audit_db_path=database_path
+            )
             provenance = ProvenanceTracker(workspace, database)
             approval_client = (
                 DashboardApprovalClient(
@@ -368,7 +372,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     try:
-        asyncio.run(DashboardServer(parsed.db, port=parsed.port).serve())
+        asyncio.run(
+            DashboardServer(parsed.db, port=parsed.port, workspace=Path.cwd()).serve()
+        )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         print(f"IntentGuard dashboard failed: {error}", file=sys.stderr)
         return 1

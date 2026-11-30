@@ -104,6 +104,8 @@ _PATH_SUFFIXES = {
     ".py",
     ".sh",
     ".sqlite",
+    ".sqlite3",
+    ".token",
     ".txt",
     ".yaml",
     ".yml",
@@ -194,6 +196,10 @@ def analyze_command(
     for index, token in enumerate(tokens):
         if index in command_positions:
             active_command = index
+            if _is_path_argument(token):
+                path = _normalize_path_argument(token)
+                if path and path not in paths:
+                    paths.append(path)
             continue
         if token in _CHAIN_OPERATORS or token in {">", ">>", "<", "<<", "2>", "2>>"}:
             continue
@@ -336,22 +342,20 @@ def _normalize_path_argument(token: str) -> str:
 
 def _is_path_argument(token: str) -> bool:
     candidate = _normalize_path_argument(token)
-    if not candidate or _looks_like_url_or_host(candidate):
+    if not candidate or "://" in candidate:
         return False
     normalized = candidate.replace("\\", "/").lower()
     basename = normalized.rsplit("/", 1)[-1]
-    return (
-        candidate.startswith("@")
+    if (
+        token.strip("\"'").startswith("@")
         or normalized.startswith((".", "/", "~"))
         or bool(re.match(r"^[a-z]:/", normalized))
         or "/" in normalized
         or basename in _SENSITIVE_BASENAMES
         or any(basename.endswith(suffix) for suffix in _PATH_SUFFIXES)
-    )
-
-
-def _looks_like_url_or_host(token: str) -> bool:
-    return "://" in token or bool(re.fullmatch(r"[A-Za-z0-9.-]+(?::\d+)?", token))
+    ):
+        return True
+    return False
 
 
 def _nested_shell_analysis(

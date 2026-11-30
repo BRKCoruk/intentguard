@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import fnmatch
+import glob
 import os
 import re
 import yaml
@@ -16,11 +17,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from intentguard.engine.canary import CanaryStore
 from intentguard.engine.canonicalizer import (
     canonicalize_path,
+    extract_paths_from_arguments,
     is_sensitive_path,
     matches_path_patterns,
 )
 from intentguard.engine.shell_ast import analyze_shell
 from intentguard.engine.state import TaintState, TaintStateMachine
+from intentguard.hitl.dashboard import dashboard_runtime_root, dashboard_token_dir
 from intentguard.shell_guard import (
     ShellCommandAnalysis,
     analyze_command,
@@ -87,6 +90,7 @@ class ShellGuardConfig(BaseModel):
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    no_access_paths: list[str] = Field(default_factory=list)
     protected_paths: list[str] = Field(default_factory=list)
     sensitive_file_patterns: list[str] = Field(default_factory=list)
     untrusted_patterns: list[str] = Field(default_factory=list)
@@ -120,8 +124,14 @@ class PolicyEngine:
         workspace: str | Path,
         policy_path: str | Path | None = None,
         config: PolicyConfig | None = None,
+        audit_db_path: str | Path | None = None,
     ) -> None:
         self.workspace = Path(workspace)
+        self._audit_db_path = (
+            Path(os.path.realpath(os.fspath(audit_db_path)))
+            if audit_db_path is not None and str(audit_db_path) != ":memory:"
+            else None
+        )
         if config is not None and policy_path is not None:
             raise ValueError("Provide either config or policy_path, not both.")
         if config is None:
@@ -143,9 +153,12 @@ class PolicyEngine:
             self._active_policy_path = None
         config = config.model_copy(
             update={
+                "no_access_paths": list(
+                    dict.fromkeys([*config.no_access_paths, ".intentguard/**"])
+                ),
                 "protected_paths": list(
                     dict.fromkeys([*config.protected_paths, ".intentguard/**"])
-                )
+                ),
             }
         )
         self.config = config
@@ -167,19 +180,26 @@ class PolicyEngine:
         if shell_analysis is not None:
             metadata = self._shell_metadata(shell_analysis)
             self.last_decision_metadata = metadata
-            protected_paths, sensitive_paths, outside_paths = (
+            no_access_paths, protected_paths, sensitive_paths, outside_paths = (
                 self._classify_shell_paths(shell_analysis)
             )
             metadata["canonical_paths"] = [
-                canonicalize_path(os.path.expanduser(path), self.workspace).canonical_path
+                canonicalize_path(
+                    os.path.expanduser(os.path.expandvars(path)), self.workspace
+                ).canonical_path
                 for path in shell_analysis.extracted_paths
             ]
-            metadata["sensitive_paths"] = sensitive_paths
+            metadata["sensitive_paths"] = []
             metadata["outside_workspace_paths"] = outside_paths
+            if no_access_paths:
+                reason = "Shell command targets a protected no-access IntentGuard path."
+                metadata["plain_reason"] = reason
+                return Decision.DENY, reason
             if protected_paths:
                 reason = "Shell command targets a protected IntentGuard path."
                 metadata["plain_reason"] = reason
                 return Decision.DENY, reason
+            metadata["sensitive_paths"] = sensitive_paths
             if sensitive_paths:
                 self.state.mark_secret(
                     request.scope,
@@ -252,7 +272,11 @@ class PolicyEngine:
             return Decision.DENY, reason
 
         if request.path is not None:
-            path_result = canonicalize_path(request.path, self.workspace)
+            path_result = canonicalize_path(
+                os.path.expanduser(request.path), self.workspace
+            )
+            if self._is_no_access_path(path_result.canonical_path):
+                return Decision.DENY, "Target path is restricted by no-access policy."
             if self.config.deny_workspace_escape and not path_result.allowed:
                 return Decision.DENY, path_result.reason
             if request.action in {"write_file", "edit_file", "move_file", "delete_file"} and (
@@ -270,6 +294,14 @@ class PolicyEngine:
                 return Decision.ASK_USER, "Reading a sensitive file requires explicit approval."
             if request.action == "write_file" and state != TaintState.CLEAN:
                 return Decision.ASK_USER, "Writing files from tainted state requires explicit approval."
+
+        if isinstance(request.outbound, Mapping):
+            for candidate in extract_paths_from_arguments(request.outbound):
+                candidate_result = canonicalize_path(
+                    os.path.expanduser(candidate), self.workspace
+                )
+                if self._is_no_access_path(candidate_result.canonical_path):
+                    return Decision.DENY, "Target path is restricted by no-access policy."
 
         tool_name = (request.tool_name or "").lower()
         if any(
@@ -322,6 +354,32 @@ class PolicyEngine:
                 return Decision.ASK_USER, "Risky command requires explicit approval."
 
         return Decision.ALLOW, "No policy rule blocked this request."
+
+    def _is_no_access_path(self, path: str) -> bool:
+        if (
+            self._active_policy_path is not None
+            and os.path.normcase(os.path.realpath(path))
+            == os.path.normcase(os.fspath(self._active_policy_path))
+        ):
+            return True
+        runtime_root = os.fspath(dashboard_runtime_root())
+        token_dir = os.fspath(dashboard_token_dir(self.workspace, self._audit_db_path))
+        home_run = os.path.realpath(os.fspath(Path.home() / ".intentguard" / "run"))
+        dynamic_patterns = [
+            f"{runtime_root}/**",
+            f"{token_dir}/**",
+            f"{home_run}/**",
+        ]
+        if self._audit_db_path is not None:
+            db_str = os.fspath(self._audit_db_path)
+            dynamic_patterns.extend(
+                [db_str, f"{db_str}-wal", f"{db_str}-shm", f"{db_str}-journal"]
+            )
+        return matches_path_patterns(
+            path,
+            self.workspace,
+            [*self.config.no_access_paths, *dynamic_patterns],
+        )
 
     def _is_protected_path(self, path: str) -> bool:
         if matches_path_patterns(path, self.workspace, self.config.protected_paths):
@@ -376,22 +434,91 @@ class PolicyEngine:
 
     def _classify_shell_paths(
         self, analysis: ShellCommandAnalysis
-    ) -> tuple[list[str], list[str], list[str]]:
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        no_access: list[str] = []
         protected: list[str] = []
         sensitive: list[str] = []
         outside_workspace: list[str] = []
         for path in analysis.extracted_paths:
-            resolution = canonicalize_path(os.path.expanduser(path), self.workspace)
+            resolution = canonicalize_path(
+                os.path.expanduser(os.path.expandvars(path)), self.workspace
+            )
             canonical_path = resolution.canonical_path
+            if self._is_no_access_shell_path(canonical_path):
+                no_access.append(canonical_path)
             if not resolution.allowed:
                 outside_workspace.append(canonical_path)
-            if matches_path_patterns(
-                canonical_path, self.workspace, self.config.protected_paths
-            ):
+            if self._is_protected_shell_path(canonical_path):
                 protected.append(canonical_path)
             if self._is_sensitive_shell_path(canonical_path):
                 sensitive.append(canonical_path)
-        return protected, sensitive, outside_workspace
+        return no_access, protected, sensitive, outside_workspace
+
+    def _is_no_access_shell_path(self, canonical_path: str) -> bool:
+        if self._is_no_access_path(canonical_path):
+            return True
+        if not any(char in canonical_path for char in "*?["):
+            return False
+        for matched in glob.glob(canonical_path, include_hidden=True)[:256]:
+            if self._is_no_access_path(os.path.realpath(matched)):
+                return True
+        workspace_real = Path(os.path.realpath(os.fspath(self.workspace)))
+        runtime_root = dashboard_runtime_root()
+        token_dir = dashboard_token_dir(self.workspace, self._audit_db_path)
+        home_run = Path(os.path.realpath(os.fspath(Path.home() / ".intentguard" / "run")))
+        targets = [
+            workspace_real / "policies",
+            workspace_real / "policies" / "default_policy.yaml",
+            workspace_real / ".intentguard",
+            workspace_real / ".intentguard" / "audit.sqlite3",
+            workspace_real / ".intentguard" / "audit.sqlite3-wal",
+            workspace_real / ".intentguard" / "audit.sqlite3-shm",
+            workspace_real / ".intentguard" / "dashboard.token",
+            runtime_root,
+            token_dir,
+            token_dir / "dashboard.token",
+            home_run,
+            home_run / "dashboard.token",
+        ]
+        if self._active_policy_path is not None:
+            targets.append(self._active_policy_path)
+        if self._audit_db_path is not None:
+            targets.append(self._audit_db_path)
+        return self._shell_glob_matches_any_target(canonical_path, targets)
+
+    def _is_protected_shell_path(self, canonical_path: str) -> bool:
+        if self._is_protected_path(canonical_path):
+            return True
+        if not any(char in canonical_path for char in "*?["):
+            return False
+        for matched in glob.glob(canonical_path, include_hidden=True)[:256]:
+            if self._is_protected_path(os.path.realpath(matched)):
+                return True
+        workspace_real = Path(os.path.realpath(os.fspath(self.workspace)))
+        targets = [
+            workspace_real / "policies",
+            workspace_real / "policies" / "default_policy.yaml",
+            workspace_real / ".intentguard",
+            workspace_real / ".intentguard" / "audit.sqlite3",
+        ]
+        if self._active_policy_path is not None:
+            targets.append(self._active_policy_path)
+        return self._shell_glob_matches_any_target(canonical_path, targets)
+
+    @staticmethod
+    def _shell_glob_matches_any_target(
+        canonical_glob: str, targets: list[Path]
+    ) -> bool:
+        normalized_glob = os.path.normcase(os.path.normpath(canonical_glob)).replace(
+            os.sep, "/"
+        )
+        for target in targets:
+            normalized_target = os.path.normcase(
+                os.path.normpath(os.fspath(target))
+            ).replace(os.sep, "/")
+            if fnmatch.fnmatchcase(normalized_target, normalized_glob):
+                return True
+        return False
 
     def _is_sensitive_shell_path(self, path: str) -> bool:
         candidates = [path]

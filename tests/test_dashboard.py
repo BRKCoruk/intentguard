@@ -1,9 +1,14 @@
 import asyncio
+import hashlib
 import json
+import os
 import socket
+import stat
+import sys
 from pathlib import Path
 
 import httpx
+import pytest
 import websockets
 
 from intentguard.engine.policy_engine import PolicyConfig, PolicyEngine
@@ -118,16 +123,18 @@ def test_dashboard_http_and_live_websocket_endpoints(tmp_path: Path) -> None:
             {"type": "session", "session_id": "session-1", "state": "UNTRUSTED_INPUT"}
         )
         await server.start()
-        token_path = tmp_path / ".intentguard" / "dashboard.token"
+        token_path = server.token_path
         assert token_path.read_text(encoding="utf-8") == server.hub.csrf_token
+        assert not (tmp_path / ".intentguard" / "dashboard.token").exists()
+        headers = {"X-IntentGuard-Token": server.hub.csrf_token}
         try:
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 unauthorized = await client.get("/")
                 page = await client.get(
                     "/", params={"token": server.hub.csrf_token}
                 )
-                state = (await client.get("/api/state")).json()
-                events = (await client.get("/api/events")).json()["events"]
+                state = (await client.get("/api/state", headers=headers)).json()
+                events = (await client.get("/api/events", headers=headers)).json()["events"]
             async with websockets.connect(
                 f"ws://127.0.0.1:{port}/ws?token={server.hub.csrf_token}",
                 origin=origin,
@@ -189,8 +196,9 @@ def test_authenticated_api_accepts_demo_events_and_logs_decisions(tmp_path: Path
         await server.start()
         client = await DashboardApprovalClient.connect(
             port,
-            token_path=tmp_path / ".intentguard" / "dashboard.token",
+            token_path=server.token_path,
         )
+        headers = {"X-IntentGuard-Token": server.hub.csrf_token}
         try:
             await client.publish_event(
                 {"type": "session", "session_id": "demo-session", "state": "CLEAN"}
@@ -206,8 +214,8 @@ def test_authenticated_api_accepts_demo_events_and_logs_decisions(tmp_path: Path
                 }
             )
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
-                state = (await http.get("/api/state")).json()
-                events = (await http.get("/api/events")).json()["events"]
+                state = (await http.get("/api/state", headers=headers)).json()
+                events = (await http.get("/api/events", headers=headers)).json()["events"]
                 rejected = await http.post(
                     "/api/events",
                     json={
@@ -288,7 +296,10 @@ def test_approval_queue_csrf_websocket_resolution_and_timeout(tmp_path: Path) ->
                     request_event = json.loads(await websocket.recv())
                     assert request_event["type"] == "approval_requested"
                     assert request_event["arguments"] == approval["arguments"]
-                    pending = (await client.get("/api/approvals")).json()["approvals"]
+                    pending = (
+                        await client.get("/api/approvals", headers=headers)
+                    ).json()["approvals"]
+                    approval_hash = pending[0]["request_hash"]
                     assert pending[0]["taint_provenance"] == approval["taint_provenance"]
                     assert pending[0]["command_metadata"] == approval["command_metadata"]
                     assert "origin_server" in page.text
@@ -297,24 +308,25 @@ def test_approval_queue_csrf_websocket_resolution_and_timeout(tmp_path: Path) ->
                     waiter = asyncio.create_task(
                         client.get(
                             f"/api/approvals/{approval['approval_id']}/wait",
+                            params={"request_hash": approval_hash},
                             headers=headers,
                         )
                     )
                     await asyncio.sleep(0.02)
                     invalid_decision = await client.post(
                         f"/api/approvals/{approval['approval_id']}/decision",
-                        json={"decision": "approve"},
+                        json={"decision": "approve", "request_hash": approval_hash},
                     )
                     bad_origin_decision = await client.post(
                         f"/api/approvals/{approval['approval_id']}/decision",
-                        json={"decision": "approve"},
+                        json={"decision": "approve", "request_hash": approval_hash},
                         headers={**headers, "Origin": "https://attacker.invalid"},
                     )
                     assert invalid_decision.status_code == 403
                     assert bad_origin_decision.status_code == 403
                     decided = await client.post(
                         f"/api/approvals/{approval['approval_id']}/decision",
-                        json={"decision": "approve"},
+                        json={"decision": "approve", "request_hash": approval_hash},
                         headers={**headers, "Origin": origin},
                     )
                     assert decided.status_code == 200
@@ -332,6 +344,7 @@ def test_approval_queue_csrf_websocket_resolution_and_timeout(tmp_path: Path) ->
                     timeout_event = json.loads(await websocket.recv())
                     timeout_wait = await client.get(
                         f"/api/approvals/{timed['approval_id']}/wait",
+                        params={"request_hash": timeout_event["request_hash"]},
                         headers=headers,
                     )
                     timeout_resolution = json.loads(await websocket.recv())
@@ -385,10 +398,15 @@ def test_dashboard_hides_declassify_and_rejects_it_when_shared_taint_is_secret(
                 created = await client.post(
                     "/api/approvals", json=approval, headers=headers
                 )
-                pending = (await client.get("/api/approvals")).json()["approvals"]
+                pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
                 denied = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
-                    json={"decision": "DECLASSIFY"},
+                    json={
+                        "decision": "DECLASSIFY",
+                        "request_hash": pending[0]["request_hash"],
+                    },
                     headers=headers,
                 )
         finally:
@@ -437,7 +455,9 @@ def test_secret_taint_approval_hides_and_rejects_declassify(tmp_path: Path) -> N
                 created = await client.post(
                     "/api/approvals", json=approval, headers=headers
                 )
-                pending = (await client.get("/api/approvals")).json()["approvals"]
+                pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
                 page = (
                     await client.get(
                         "/",
@@ -446,11 +466,18 @@ def test_secret_taint_approval_hides_and_rejects_declassify(tmp_path: Path) -> N
                 ).text
                 rejected = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
-                    json={"decision": "DECLASSIFY"},
+                    json={
+                        "decision": "DECLASSIFY",
+                        "request_hash": pending[0]["request_hash"],
+                    },
                     headers=headers,
                 )
-                state = (await client.get("/api/state")).json()["sessions"]
-                still_pending = (await client.get("/api/approvals")).json()["approvals"]
+                state = (
+                    await client.get("/api/state", headers=headers)
+                ).json()["sessions"]
+                still_pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
 
             assert created.status_code == 202
             assert pending[0]["taint_state"] == "SECRET_TAINT"
@@ -504,13 +531,20 @@ def test_untrusted_dashboard_declassify_audits_before_and_after_state(
                     "timeout_sec": 30,
                 }
                 await client.post("/api/approvals", json=approval, headers=headers)
-                pending = (await client.get("/api/approvals")).json()["approvals"]
+                pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
                 resolved = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
-                    json={"decision": "DECLASSIFY"},
+                    json={
+                        "decision": "DECLASSIFY",
+                        "request_hash": pending[0]["request_hash"],
+                    },
                     headers=headers,
                 )
-                state = (await client.get("/api/state")).json()["sessions"]
+                state = (
+                    await client.get("/api/state", headers=headers)
+                ).json()["sessions"]
 
             assert pending[0]["available_decisions"] == [
                 "ALLOW_ONCE",
@@ -565,7 +599,9 @@ def test_proxy_ask_user_web_approve_then_forwards_tool_call(tmp_path: Path) -> N
             "params": {"name": "fetch", "arguments": {"url": "https://example.invalid"}},
         }
         try:
-            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            token = server.hub.csrf_token
+            origin = f"http://127.0.0.1:{port}"
+            async with httpx.AsyncClient(base_url=origin) as client:
                 async with websockets.connect(
                     f"ws://127.0.0.1:{port}/ws?token={token}",
                     origin=origin,
@@ -578,10 +614,13 @@ def test_proxy_ask_user_web_approve_then_forwards_tool_call(tmp_path: Path) -> N
                     assert requested["type"] == "approval_requested"
                     response = await client.post(
                         f"/api/approvals/{requested['approval_id']}/decision",
-                        json={"decision": "approve"},
+                        json={
+                            "decision": "approve",
+                            "request_hash": requested["request_hash"],
+                        },
                         headers={
                             "X-IntentGuard-Token": server.hub.csrf_token,
-                            "Origin": f"http://127.0.0.1:{port}",
+                            "Origin": origin,
                         },
                     )
                     forwarded, local_error = await pending_call
@@ -608,6 +647,8 @@ def test_proxy_ask_user_web_approve_then_forwards_tool_call(tmp_path: Path) -> N
             assert len(
                 [row for row in audit.recent_decisions(10) if row.decision == "ALLOW_ONCE"]
             ) == 1
+
+    asyncio.run(scenario())
 
 
 def test_schema_drift_approval_exposes_diff_and_repins(tmp_path: Path) -> None:
@@ -663,7 +704,9 @@ def test_schema_drift_approval_exposes_diff_and_repins(tmp_path: Path) -> None:
                 created = await client.post(
                     "/api/approvals", json=approval, headers=headers
                 )
-                pending = (await client.get("/api/approvals")).json()["approvals"]
+                pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
                 page = (
                     await client.get(
                         "/",
@@ -672,12 +715,18 @@ def test_schema_drift_approval_exposes_diff_and_repins(tmp_path: Path) -> None:
                 ).text
                 declassify = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
-                    json={"decision": "DECLASSIFY"},
+                    json={
+                        "decision": "DECLASSIFY",
+                        "request_hash": pending[0]["request_hash"],
+                    },
                     headers=headers,
                 )
                 resolved = await client.post(
                     f"/api/approvals/{approval['approval_id']}/decision",
-                    json={"decision": "APPROVE_REPIN"},
+                    json={
+                        "decision": "APPROVE_REPIN",
+                        "request_hash": pending[0]["request_hash"],
+                    },
                     headers=headers,
                 )
             assert created.status_code == 202
@@ -749,7 +798,9 @@ def test_pending_approval_includes_brief_and_recent_activity(tmp_path: Path) -> 
                 created = await client.post(
                     "/api/approvals", json=approval, headers=headers
                 )
-                pending = (await client.get("/api/approvals")).json()["approvals"]
+                pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
             assert created.status_code == 202
             assert len(pending) == 1
             assert pending[0]["transport"] == "sse"
@@ -823,6 +874,7 @@ def test_audit_endpoint_filters_by_decision_and_server(tmp_path: Path) -> None:
             port = port_socket.getsockname()[1]
         server = DashboardServer(database_path, port=port)
         await server.start()
+        headers = {"X-IntentGuard-Token": server.hub.csrf_token}
         try:
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}"
@@ -830,12 +882,16 @@ def test_audit_endpoint_filters_by_decision_and_server(tmp_path: Path) -> None:
                 response = await client.get(
                     "/api/audit",
                     params={"decision": "DENY", "server_name": "fetch", "limit": 1},
+                    headers=headers,
                 )
                 empty = await client.get(
                     "/api/audit",
                     params={"decision": "ALLOW", "server_name": "fetch"},
+                    headers=headers,
                 )
-                all_events = await client.get("/api/audit", params={"limit": 10})
+                all_events = await client.get(
+                    "/api/audit", params={"limit": 10}, headers=headers
+                )
             assert response.status_code == 200
             events = response.json()["events"]
             assert len(events) == 1
@@ -857,6 +913,237 @@ def test_audit_endpoint_filters_by_decision_and_server(tmp_path: Path) -> None:
             }
             assert transports == {"filesystem": "http", "fetch": "sse"}
             assert empty.json()["events"] == []
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_token_stored_outside_workspace_and_rotated_on_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.chdir(workspace)
+    database_path = workspace / ".intentguard" / "audit.sqlite3"
+
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+
+        server = DashboardServer(database_path, port=port)
+        await server.start()
+        try:
+            first_token = server.hub.csrf_token
+            token_path = server.token_path
+            assert not (workspace / ".intentguard" / "dashboard.token").exists()
+            assert token_path.is_file()
+            assert token_path.parent.parent == (runtime_dir / "intentguard").resolve()
+            assert workspace not in token_path.parents
+            assert token_path.read_text(encoding="utf-8") == first_token
+            if sys.platform != "win32":
+                assert stat.S_IMODE(token_path.parent.stat().st_mode) == 0o700
+                assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+            client = await DashboardApprovalClient.connect(port)
+            assert client.csrf_token == first_token
+        finally:
+            await server.stop()
+        assert not token_path.exists()
+
+        await server.start()
+        try:
+            second_token = server.hub.csrf_token
+            assert second_token != first_token
+            assert server.token_path.read_text(encoding="utf-8") == second_token
+        finally:
+            await server.stop()
+        assert not server.token_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_get_api_endpoints_and_websocket_require_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "auth-api.sqlite3", port=port)
+        await server.start()
+        token = server.hub.csrf_token
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                for path in ("/api/state", "/api/events", "/api/audit", "/api/approvals"):
+                    missing = await client.get(path)
+                    wrong = await client.get(
+                        path, headers={"X-IntentGuard-Token": "wrong-token"}
+                    )
+                    assert missing.status_code == 403
+                    assert wrong.status_code == 403
+                    bearer = await client.get(
+                        path, headers={"Authorization": f"Bearer {token}"}
+                    )
+                    header = await client.get(
+                        path, headers={"X-IntentGuard-Token": token}
+                    )
+                    assert bearer.status_code == 200
+                    assert header.status_code == 200
+
+            with pytest.raises(Exception):
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{port}/ws",
+                    origin=f"http://127.0.0.1:{port}",
+                ):
+                    pass
+
+            with pytest.raises(Exception):
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{port}/ws?token=wrong-token",
+                    origin=f"http://127.0.0.1:{port}",
+                ):
+                    pass
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_rejects_invalid_host_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "host-check.sqlite3", port=port)
+        await server.start()
+        token = server.hub.csrf_token
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                for bad_host in ("attacker.example", f"127.0.0.1:{port}/evil"):
+                    denied_page = await client.get(
+                        "/",
+                        headers={"Host": bad_host, "X-IntentGuard-Token": token},
+                    )
+                    denied_api = await client.get(
+                        "/api/state",
+                        headers={"Host": bad_host, "X-IntentGuard-Token": token},
+                    )
+                    denied_post = await client.post(
+                        "/api/events",
+                        json={"type": "session", "session_id": "s1", "state": "CLEAN"},
+                        headers={"Host": bad_host, "X-IntentGuard-Token": token},
+                    )
+                    assert denied_page.status_code == 403
+                    assert denied_api.status_code == 403
+                    assert denied_post.status_code == 403
+
+            with pytest.raises(Exception):
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{port}/ws?token={token}",
+                    origin=f"http://127.0.0.1:{port}",
+                    additional_headers={"Host": "attacker.example"},
+                ):
+                    pass
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_approval_decision_is_bound_to_call_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "binding.sqlite3", port=port)
+        await server.start()
+        headers = {"X-IntentGuard-Token": server.hub.csrf_token}
+        call_a = {
+            "approval_id": "bound-approval-001",
+            "session_id": "session-bound",
+            "tool_name": "fetch",
+            "arguments": {"url": "https://a.example"},
+            "taint_state": "CLEAN",
+            "reason": "External access requires review.",
+            "timeout_sec": 30,
+        }
+        wrong_digest = hashlib.sha256(b"different-call").hexdigest()
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                created = await client.post("/api/approvals", json=call_a, headers=headers)
+                assert created.status_code == 202
+
+                duplicate = await client.post(
+                    "/api/approvals",
+                    json={**call_a, "tool_name": "bash", "arguments": {"command": "id"}},
+                    headers=headers,
+                )
+                assert duplicate.status_code == 409
+
+                pending = (
+                    await client.get("/api/approvals", headers=headers)
+                ).json()["approvals"]
+                expected_digest = pending[0]["request_hash"]
+                assert len(expected_digest) == 64
+
+                bad_decision = await client.post(
+                    f"/api/approvals/{call_a['approval_id']}/decision",
+                    json={"decision": "ALLOW_ONCE", "request_hash": wrong_digest},
+                    headers=headers,
+                )
+                assert bad_decision.status_code == 403
+
+                missing_hash_decision = await client.post(
+                    f"/api/approvals/{call_a['approval_id']}/decision",
+                    json={"decision": "ALLOW_ONCE"},
+                    headers=headers,
+                )
+                assert missing_hash_decision.status_code in {400, 403, 422}
+
+                missing_hash_wait = await client.get(
+                    f"/api/approvals/{call_a['approval_id']}/wait",
+                    headers=headers,
+                )
+                assert missing_hash_wait.status_code in {400, 403, 422}
+
+                bad_wait = await client.get(
+                    f"/api/approvals/{call_a['approval_id']}/wait",
+                    params={"request_hash": wrong_digest},
+                    headers=headers,
+                )
+                assert bad_wait.status_code == 403
+
+                good_decision = await client.post(
+                    f"/api/approvals/{call_a['approval_id']}/decision",
+                    json={"decision": "ALLOW_ONCE", "request_hash": expected_digest},
+                    headers=headers,
+                )
+                assert good_decision.status_code == 200
+
+                good_wait = await client.get(
+                    f"/api/approvals/{call_a['approval_id']}/wait",
+                    params={"request_hash": expected_digest},
+                    headers=headers,
+                )
+                assert good_wait.status_code == 200
+                assert good_wait.json()["decision"] == "ALLOW_ONCE"
+                assert good_wait.json()["request_hash"] == expected_digest
         finally:
             await server.stop()
 

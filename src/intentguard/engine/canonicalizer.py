@@ -72,6 +72,7 @@ def canonicalize_path(path: str | os.PathLike[str], workspace: str | os.PathLike
 def is_sensitive_path(path: str | os.PathLike[str], patterns: list[str], home: str | None = None) -> bool:
     """Match configured sensitive patterns against a canonical path and its basename."""
     resolved = os.path.normcase(os.path.realpath(os.fspath(path)))
+    resolved_posix = resolved.replace(os.sep, "/")
     basename = os.path.basename(resolved)
     home_path = os.path.normcase(os.path.realpath(home or str(Path.home())))
 
@@ -80,6 +81,13 @@ def is_sensitive_path(path: str | os.PathLike[str], patterns: list[str], home: s
         normalized_pattern = os.path.normcase(expanded.replace("/", os.sep))
         if Path(resolved).match(normalized_pattern) or Path(basename).match(normalized_pattern):
             return True
+        if "**" in pattern:
+            posix_pattern = os.path.normcase(expanded.replace("\\", "/"))
+            candidates = [posix_pattern]
+            if posix_pattern.startswith("**/"):
+                candidates.append(posix_pattern[3:])
+            if any(fnmatch.fnmatchcase(resolved_posix, cand) for cand in candidates):
+                return True
         if normalized_pattern.startswith(home_path + os.sep):
             try:
                 if Path(resolved).match(normalized_pattern):
@@ -188,9 +196,10 @@ def extract_paths_from_arguments(arguments: Mapping[str, object]) -> tuple[str, 
             "/" in value
             or "\\" in value
             or value.startswith((".", "~"))
+            or value.lower() == "kubeconfig"
             or bool(
                 re.search(
-                    r"\.(?:env|pem|key|p12|pfx|json|ya?ml|txt|py|js|ts|md|db|sqlite3?|token)$",
+                    r"\.(?:env|pem|key|p12|pfx|json|ya?ml|txt|py|js|ts|md|db|sqlite3?|token|tfvars|tfstate|kdbx|keystore|jks)$",
                     value,
                     re.IGNORECASE,
                 )

@@ -411,3 +411,46 @@ def test_provenance_tainted_artifact_execution_is_blocked(
     )
     assert secret_decision == Decision.DENY
     database.close()
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/home/user/.netrc", True),
+        ("/home/user/.pgpass", True),
+        ("/work/prod.tfvars", True),
+        ("/work/terraform.tfstate", True),
+        ("/home/user/.config/gh/hosts.yml", True),
+        ("/work/kubeconfig", True),
+        ("/work/my-service-account-key.json", True),
+        ("/home/user/.vault-token", True),
+        ("/work/secrets.kdbx", True),
+        ("/work/app.keystore", True),
+        ("/work/trust.jks", True),
+        ("/home/user/.s3cfg", True),
+        ("/home/user/.boto", True),
+        ("/home/user/.gnupg/secring.gpg", True),
+        ("/home/user/.gnupg/private-keys-v1.d/abc.key", True),
+        ("/work/.git/config", False),
+        ("/work/tokenizer.py", False),
+    ],
+)
+def test_default_policy_sensitive_file_patterns_coverage(
+    tmp_path: Path, path: str, expected: bool
+) -> None:
+    engine = PolicyEngine(tmp_path)
+    assert "*token*" not in engine.config.sensitive_file_patterns
+    assert is_sensitive_path(path, engine.config.sensitive_file_patterns) is expected
+
+
+def test_secret_scanner_config_defaults_and_extra_forbid(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    engine = PolicyEngine(tmp_path)
+    assert engine.config.secret_scanner.enabled is True
+    assert engine.config.secret_scanner.mark_taint is False
+
+    bad_policy = tmp_path / "bad.yaml"
+    bad_policy.write_text("secret_scanner:\n  enabled: true\n  unknown_key: 1\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        PolicyEngine(tmp_path, policy_path=bad_policy)

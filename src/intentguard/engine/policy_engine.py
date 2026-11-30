@@ -62,6 +62,13 @@ class CrossServerTaintConfig(BaseModel):
     ttl_seconds: int = Field(default=1800, ge=1)
 
 
+class SecretScannerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    mark_taint: bool = False
+
+
 class ShellGuardConfig(BaseModel):
     enabled: bool = True
     tool_names: list[str] = Field(
@@ -144,6 +151,7 @@ class PolicyConfig(BaseModel):
         default_factory=CrossServerTaintConfig
     )
     shell_guard: ShellGuardConfig = Field(default_factory=ShellGuardConfig)
+    secret_scanner: SecretScannerConfig = Field(default_factory=SecretScannerConfig)
 
 
 class PolicyRequest(BaseModel):
@@ -219,6 +227,7 @@ class PolicyEngine:
                 return Decision.DENY, str(error)
             return Decision.ALLOW, "Taint cleared with explicit user approval."
 
+        outbound_canary_checked = False
         shell_analysis, shell_command, shell_args = self._shell_command_context(request)
         if shell_analysis is not None:
             metadata = self._shell_metadata(shell_analysis)
@@ -265,9 +274,20 @@ class PolicyEngine:
                 metadata["plain_reason"] = reason
                 return Decision.DENY, reason
 
-            canary_found = self.canaries.contains(shell_command) or (
-                shell_args is not None and self.canaries.contains(shell_args)
+            secret_tainted = state == TaintState.SECRET_TAINT
+            canary_found = (
+                shell_args is not None
+                and self.canaries.contains(
+                    shell_args, secret_tainted=secret_tainted, scope=request.scope
+                )
+            ) or self.canaries.contains(
+                shell_command,
+                secret_tainted=secret_tainted,
+                scope=request.scope,
+                record=(secret_tainted if shell_args is None else False),
             )
+            if shell_args is not None:
+                outbound_canary_checked = True
             if canary_found:
                 reason = "Shell command arguments contain a sensitive canary."
                 metadata["plain_reason"] = reason
@@ -406,9 +426,14 @@ class PolicyEngine:
                 return Decision.ASK_USER, reason
 
         if (
-            request.action in {"send", "outbound", "tool_call", "read_file", "write_file"}
+            not outbound_canary_checked
+            and request.action in {"send", "outbound", "tool_call", "read_file", "write_file"}
             and request.outbound is not None
-            and self.canaries.contains(request.outbound)
+            and self.canaries.contains(
+                request.outbound,
+                secret_tainted=(state == TaintState.SECRET_TAINT),
+                scope=request.scope,
+            )
         ):
             reason = "Outbound data contains a sensitive canary."
             self.last_decision_metadata = {"canary_detected": True}
@@ -432,6 +457,9 @@ class PolicyEngine:
             ):
                 if request.content is not None:
                     self.canaries.extract(request.content)
+                    self.canaries.extract_structured(
+                        request.content, filename=path_result.canonical_path
+                    )
                 self.state.mark_secret(request.scope)
                 if request.user_approved:
                     return Decision.ALLOW, "Sensitive file read approved; scope remains secret-tainted."

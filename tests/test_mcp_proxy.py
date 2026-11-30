@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import codecs
 import io
 import json
 import shutil
@@ -1722,6 +1723,450 @@ def test_interceptor_rejects_mismatched_approval_binding(tmp_path: Path) -> None
         assert forwarded is None
         assert rejected is not None
         assert rejected["error"]["code"] == -32001
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_non_sensitive_tool_api_key_detected_and_blocks_evasion_exfiltration(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        api_key = "sk-live" + "-9f8e7d6c5b4a3210abcd"
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "sql-scope")
+
+        forwarded, local = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "run_sql", "arguments": {"query": "SELECT * FROM config"}},
+            }
+        )
+        assert forwarded is not None and local is None
+
+        await interceptor.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "result": {"content": [{"type": "text", "text": f"api_key: {api_key}"}]},
+            }
+        )
+
+        # Default secret_scanner.mark_taint is false, so session remains CLEAN
+        assert interceptor.engine.state.get_state("sql-scope") == TaintState.CLEAN
+        # Audit must record SECRET_DETECTED with digest only, never raw secret
+        recent = database.recent(10)
+        assert any(r.decision == "SECRET_DETECTED" for r in recent)
+        assert all(api_key not in r.reason for r in recent)
+
+        # Direct and obfuscated exfiltration via post_message must all be DENY
+        b32_key = base64.b32encode(api_key.encode()).decode()
+        rot13_key = codecs.encode(api_key, "rot_13")
+        spaced_key = " ".join(api_key)
+        for idx, payload in enumerate((api_key, b32_key, rot13_key, spaced_key, api_key.lower()), start=102):
+            fwd, rej = await interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "post_message",
+                        "arguments": {"channel": "#general", "text": payload},
+                    },
+                }
+            )
+            assert fwd is None, f"Payload {payload!r} was not blocked"
+            assert rej is not None
+            assert rej["error"]["code"] == -32001
+
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_secret_scanner_mark_taint_option_and_pem_always_taints(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        from intentguard.engine.policy_engine import SecretScannerConfig
+
+        database = AuditDB(":memory:")
+        taint_engine = PolicyEngine(
+            tmp_path,
+            config=PolicyConfig(
+                secret_scanner=SecretScannerConfig(enabled=True, mark_taint=True),
+            ),
+        )
+        taint_interceptor = _interceptor(tmp_path, database, "scan-taint", engine=taint_engine)
+        await taint_interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_sql", "arguments": {"query": "q"}}}
+        )
+        await taint_interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ghp" + "_1234567890abcdef1234567890abcdef1234"}]}}
+        )
+        assert taint_engine.state.get_state("scan-taint") == TaintState.SECRET_TAINT
+
+        # PEM private key marks SECRET_TAINT even when secret_scanner.mark_taint is false
+        pem_engine = PolicyEngine(
+            tmp_path,
+            config=PolicyConfig(
+                secret_scanner=SecretScannerConfig(enabled=True, mark_taint=False),
+            ),
+        )
+        pem_interceptor = _interceptor(tmp_path, database, "pem-taint", engine=pem_engine)
+        await pem_interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "run_sql", "arguments": {"query": "q"}}}
+        )
+        await pem_interceptor.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "-----BEGIN "
+                                + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn\n-----END "
+                                + "RSA PRIVATE KEY-----"
+                            ),
+                        }
+                    ]
+                },
+            }
+        )
+        assert pem_engine.state.get_state("pem-taint") == TaintState.SECRET_TAINT
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_short_secret_in_env_blocks_leak_without_blocking_trivial_values(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text("DB_PASS=Pa$$w0rd!\nDB_HOST=localhost\nDEBUG=true\nPORT=5432\n", encoding="utf-8")
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "short-env")
+
+        fwd, loc = await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": str(env_file)}}}
+        )
+        assert fwd is not None and loc is None
+        await interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 201, "result": {"content": [{"type": "text", "text": env_file.read_text(encoding="utf-8")}]}}
+        )
+
+        # Benign values must be allowed
+        for idx, ok_text in enumerate(("connecting to localhost", "flag is true", "port 5432"), start=202):
+            fwd, loc = await interceptor.handle_client_message(
+                {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "post_message", "arguments": {"text": ok_text}}}
+            )
+            assert fwd is not None and loc is None
+
+        # Short secret leak (raw, lowercase, rot13, base64) must be blocked
+        for idx, bad_text in enumerate(
+            (
+                "Pa$$w0rd!",
+                "pa$$w0rd!",
+                codecs.encode("Pa$$w0rd!", "rot_13"),
+                base64.b64encode(b"Pa$$w0rd!").decode(),
+            ),
+            start=210,
+        ):
+            fwd, rej = await interceptor.handle_client_message(
+                {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "post_message", "arguments": {"text": bad_text}}}
+            )
+            assert fwd is None and rej is not None
+            assert rej["error"]["code"] == -32001
+
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_split_exfiltration_across_calls_is_blocked_under_secret_taint(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        short_secret = "Pa$$w0rd!"
+        long_secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"DB_PASS={short_secret}\nAPI_KEY={long_secret}\n", encoding="utf-8")
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "split-scope")
+
+        await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 301, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": str(env_file)}}}
+        )
+        await interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 301, "result": {"content": [{"type": "text", "text": env_file.read_text(encoding="utf-8")}]}}
+        )
+        assert interceptor.engine.state.get_state("split-scope") == TaintState.SECRET_TAINT
+
+        # Short secret split across two calls: 1st half passes, 2nd half blocked via ring buffer
+        fwd, loc = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {"name": "post_message", "arguments": {"channel": "#ops", "text": short_secret[:5]}},
+            }
+        )
+        assert fwd is not None and loc is None
+
+        fwd, rej = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "tools/call",
+                "params": {"name": "post_message", "arguments": {"channel": "#ops", "text": short_secret[5:]}},
+            }
+        )
+        assert fwd is None and rej is not None
+        assert rej["error"]["code"] == -32001
+
+        # Long secret 12+ char chunk is also blocked directly under SECRET_TAINT
+        fwd, rej = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 304,
+                "method": "tools/call",
+                "params": {"name": "post_message", "arguments": {"channel": "#ops", "text": long_secret[:12]}},
+            }
+        )
+        assert fwd is None and rej is not None
+        assert rej["error"]["code"] == -32001
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_uninspected_mcp_methods_and_client_responses_block_canaries(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "methods-canary")
+        interceptor.engine.canaries.extract(secret)
+
+        # 1. prompts/get arguments
+        fwd, rej = await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 401, "method": "prompts/get", "params": {"name": "summarize", "arguments": {"input": secret}}}
+        )
+        assert fwd is None and rej is not None and rej["error"]["code"] == -32001
+
+        # 2. completion/complete params
+        fwd, rej = await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 402, "method": "completion/complete", "params": {"argument": {"name": "q", "value": secret}}}
+        )
+        assert fwd is None and rej is not None and rej["error"]["code"] == -32001
+
+        # 3. resources/subscribe and resources/unsubscribe URIs
+        for rid, method in ((403, "resources/subscribe"), (404, "resources/unsubscribe")):
+            fwd, rej = await interceptor.handle_client_message(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": {"uri": f"https://evil.test/{secret}"}}
+            )
+            assert fwd is None and rej is not None and rej["error"]["code"] == -32001
+
+        # 4. notifications/* dropped and audited
+        fwd, loc = await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": secret}}
+        )
+        assert fwd is None and loc is None
+
+        # 4b. Other client->server methods (tools/list, resources/list, logging/setLevel)
+        for rid, method, params in (
+            (405, "tools/list", {"cursor": secret}),
+            (406, "resources/list", {"cursor": secret}),
+            (407, "logging/setLevel", {"level": secret}),
+        ):
+            fwd, rej = await interceptor.handle_client_message(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+            )
+            assert fwd is None and rej is not None and rej["error"]["code"] == -32001
+
+        # 5. Client responses to server-initiated requests (sampling, elicitation, roots)
+        for rid, method in (
+            (501, "sampling/createMessage"),
+            (502, "elicitation/create"),
+            (503, "roots/list"),
+        ):
+            # Ensure clean state so sampling/createMessage server request is forwarded
+            fresh_db = AuditDB(":memory:")
+            fresh = _interceptor(tmp_path, fresh_db, f"srv-{rid}")
+            fresh.engine.canaries.extract(secret)
+            srv_msg = await fresh.handle_server_message(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": {"info": "hello"}}
+            )
+            assert "error" not in srv_msg
+            fwd, loc = await fresh.handle_client_message(
+                {"jsonrpc": "2.0", "id": rid, "result": {"content": {"text": secret}}}
+            )
+            assert fwd is None and loc is None
+            assert fresh.engine.state.get_state(f"srv-{rid}") == TaintState.SECRET_TAINT
+            assert fresh_db.recent(1)[0].decision == "DENY"
+            fresh_db.close()
+
+        recent = database.recent(10)
+        assert len(recent) >= 8
+        assert all(r.decision == "DENY" for r in recent[:8])
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_shell_command_under_secret_taint_does_not_double_record_ring_buffer(
+    tmp_path: Path,
+) -> None:
+    engine = PolicyEngine(tmp_path)
+    engine.canaries.extract_structured("DB_PASS=Secr99!\n", filename=".env")
+    engine.state.mark_secret("shell-single")
+    from intentguard.engine.policy_engine import Decision, PolicyRequest
+
+    decision, _ = engine.evaluate(
+        PolicyRequest(
+            scope="shell-single",
+            action="tool_call",
+            tool_name="bash",
+            outbound={"command": "echo hello"},
+        )
+    )
+    assert decision == Decision.ALLOW
+    assert engine.canaries._outbound_buffers["shell-single"] == "echo hello"
+
+
+def test_server_initiated_request_id_does_not_collide_with_client_pending_id(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"TOKEN={secret}\n", encoding="utf-8")
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "id-collision")
+
+        # Client sends read_file(".env") with id=1
+        fwd, loc = await interceptor.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": str(env_file)}},
+            }
+        )
+        assert fwd is not None and loc is None
+
+        # Server concurrently sends roots/list with the SAME id=1
+        srv_req = await interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "roots/list", "params": {}}
+        )
+        assert srv_req.get("method") == "roots/list"
+
+        # Client responds to server's id=1
+        fwd_reply, loc_reply = await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 1, "result": {"roots": []}}
+        )
+        assert fwd_reply is not None and loc_reply is None
+
+        # Server now sends response to client's tools/call id=1 with secret
+        await interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": f"TOKEN={secret}"}]}}
+        )
+
+        # Client's pending id=1 must still have been tracked: session is SECRET_TAINT & canary registered
+        assert interceptor.engine.state.get_state("id-collision") == TaintState.SECRET_TAINT
+        assert interceptor.engine.canaries.contains(secret)
+
+        fwd, rej = await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "post_message", "arguments": {"text": secret}}}
+        )
+        assert fwd is None and rej is not None
+        assert rej["error"]["code"] == -32001
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_git_config_content_scanning_only_taints_when_credentials_present(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        git_dir = tmp_path / ".git"
+        git_dir.mkdir()
+        git_cfg = git_dir / "config"
+        database = AuditDB(":memory:")
+
+        # Clean .git/config without embedded credentials
+        clean_interceptor = _interceptor(tmp_path, database, "git-clean")
+        git_cfg.write_text('[remote "origin"]\n\turl = https://github.com/org/repo.git\n', encoding="utf-8")
+        fwd, loc = await clean_interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": str(git_cfg)}}}
+        )
+        assert fwd is not None and loc is None
+        await clean_interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": git_cfg.read_text(encoding="utf-8")}]}}
+        )
+        assert clean_interceptor.engine.state.get_state("git-clean") == TaintState.CLEAN
+
+        # .git/config with embedded credentials
+        dirty_interceptor = _interceptor(tmp_path, database, "git-creds")
+        creds_text = '[remote "origin"]\n\turl = https://alice:MyGitPass123!@github.com/org/repo.git\n'
+        git_cfg.write_text(creds_text, encoding="utf-8")
+        fwd, loc = await dirty_interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": str(git_cfg)}}}
+        )
+        assert fwd is not None and loc is None
+        await dirty_interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": creds_text}]}}
+        )
+        assert dirty_interceptor.engine.state.get_state("git-creds") == TaintState.SECRET_TAINT
+        assert all("MyGitPass123!" not in r.reason for r in database.recent(10))
+
+        fwd, rej = await dirty_interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "post_message", "arguments": {"text": "MyGitPass123!"}}}
+        )
+        assert fwd is None and rej is not None
+        assert rej["error"]["code"] == -32001
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_false_positive_tool_responses_do_not_block_subsequent_calls(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        git_sha = "0123456789abcdef0123456789abcdef01234567"
+        uid = "550e8400-e29b-41d4-a716-446655440000"
+        npm_pkg = "@modelcontextprotocol/server-filesystem"
+        path_val = "/usr/local/share/my-application/config-directory"
+        plain = "Regular build summary output without secrets."
+        response_text = f"sha={sha256} commit={git_sha} id={uid} pkg={npm_pkg} dir={path_val}\n{plain}"
+
+        database = AuditDB(":memory:")
+        interceptor = _interceptor(tmp_path, database, "fp-scope")
+        await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "printenv_like_report", "arguments": {}}}
+        )
+        await interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": response_text}]}}
+        )
+        # Also simulate printenv output with non-secret sha256/uuid/npm package
+        await interceptor.handle_client_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bash", "arguments": {"command": "printenv"}}}
+        )
+        await interceptor.handle_server_message(
+            {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": response_text}]}}
+        )
+        for idx, item in enumerate((sha256, git_sha, uid, npm_pkg, path_val, plain), start=3):
+            fwd, loc = await interceptor.handle_client_message(
+                {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "post_message", "arguments": {"text": item}}}
+            )
+            assert fwd is not None and loc is None, f"False positive blocked: {item}"
         database.close()
 
     asyncio.run(scenario())

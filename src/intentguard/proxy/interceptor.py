@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
+from intentguard.engine.canary import SecretMatch
 from intentguard.engine.canonicalizer import (
     canonicalize_path,
     extract_paths_from_arguments,
@@ -64,6 +65,11 @@ class PendingToolCall:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class PendingServerRequest:
+    method: str
+
+
 class Interceptor:
     def __init__(
         self,
@@ -103,6 +109,7 @@ class Interceptor:
         self.server_name = server_name or server_name_for_command()
         self.transport = transport
         self.pending: dict[str | int, PendingToolCall] = {}
+        self.server_pending: dict[str | int, PendingServerRequest] = {}
         self.pending_tool_lists: set[str | int] = set()
         self._local_taint_floor = self.engine.state.get_state(scope)
         self._last_shared_taint_level = TaintState.CLEAN
@@ -278,12 +285,68 @@ class Interceptor:
             self._last_shared_taint_level = TaintState.SECRET_TAINT
         return False
 
+    def _is_secret_tainted(self) -> bool:
+        return self.engine.state.get_state(self.scope) == TaintState.SECRET_TAINT
+
+    async def _reject_outbound_canary(
+        self,
+        request_id: object,
+        method_label: str,
+        reason: str,
+        *,
+        drop: bool = False,
+    ) -> tuple[None, dict[str, object] | None]:
+        self.engine.state.mark_secret(self.scope, reason)
+        self._persist_shared_taint(TaintState.SECRET_TAINT, method_label, None)
+        rejection = await self._record_rejection(
+            None if drop else request_id, method_label, reason
+        )
+        return None, (None if drop else rejection)
+
     async def handle_client_message(
         self, message: dict[str, object]
     ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
         method = message.get("method")
+        if not isinstance(method, str):
+            if "id" in message and ("result" in message or "error" in message):
+                self._sync_shared_taint()
+                response_id = message.get("id")
+                server_req = (
+                    self.server_pending.pop(response_id, None)
+                    if isinstance(response_id, (str, int))
+                    and not isinstance(response_id, bool)
+                    else None
+                )
+                method_label = (
+                    server_req.method if server_req is not None else "client/response"
+                )
+                payload = message.get("result", message.get("error"))
+                if self.engine.canaries.contains(
+                    payload,
+                    secret_tainted=self._is_secret_tainted(),
+                    scope=self.scope,
+                ):
+                    return await self._reject_outbound_canary(
+                        None,
+                        method_label,
+                        f"Client response to '{method_label}' contains a sensitive canary.",
+                        drop=True,
+                    )
+            return message, None
         if method == "tools/list":
             request_id = message.get("id")
+            self._sync_shared_taint()
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+            ):
+                return await self._reject_outbound_canary(
+                    request_id,
+                    "tools/list",
+                    "tools/list parameters contain a sensitive canary.",
+                    drop=False,
+                )
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
                 self.pending_tool_lists.add(request_id)
             return message, None
@@ -291,8 +354,49 @@ class Interceptor:
             return await self._handle_tool_call(message)
         if method == "resources/read":
             return await self._handle_resource_read(message)
-        if method in {"prompts/get", "resources/subscribe"}:
+        if method == "completion/complete":
             request_id = message.get("id")
+            self._sync_shared_taint()
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+            ):
+                return await self._reject_outbound_canary(
+                    request_id,
+                    "completion/complete",
+                    "Completion request parameters contain a sensitive canary.",
+                    drop=False,
+                )
+            return message, None
+        if method.startswith("notifications/"):
+            self._sync_shared_taint()
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+            ):
+                return await self._reject_outbound_canary(
+                    None,
+                    method,
+                    f"Notification '{method}' parameters contain a sensitive canary.",
+                    drop=True,
+                )
+            return message, None
+        if method in {"prompts/get", "resources/subscribe", "resources/unsubscribe"}:
+            request_id = message.get("id")
+            self._sync_shared_taint()
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+            ):
+                return await self._reject_outbound_canary(
+                    request_id,
+                    method,
+                    f"{method} parameters contain a sensitive canary.",
+                    drop=False,
+                )
             if method == "resources/subscribe":
                 params = message.get("params")
                 params = params if isinstance(params, dict) else {}
@@ -312,8 +416,11 @@ class Interceptor:
                             "resources/subscribe",
                             "Target path is restricted by no-access policy.",
                         )
-            if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
-                self._sync_shared_taint()
+            if (
+                method in {"prompts/get", "resources/subscribe"}
+                and isinstance(request_id, (str, int))
+                and not isinstance(request_id, bool)
+            ):
                 if request_id in self.pending:
                     reason = "A request with this JSON-RPC id is already pending."
                     rejection = await self._record_rejection(
@@ -327,6 +434,25 @@ class Interceptor:
                     operation=method,
                     path=None,
                     state_at_request=self.engine.state.get_state(self.scope),
+                )
+            return message, None
+        if "params" in message:
+            request_id = message.get("id")
+            self._sync_shared_taint()
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+            ):
+                has_id = (
+                    isinstance(request_id, (str, int))
+                    and not isinstance(request_id, bool)
+                )
+                return await self._reject_outbound_canary(
+                    request_id if has_id else None,
+                    method,
+                    f"{method} parameters contain a sensitive canary.",
+                    drop=not has_id,
                 )
         return message, None
 
@@ -888,9 +1014,14 @@ class Interceptor:
             )
         return message, None
 
-    async def handle_server_message(self, message: dict[str, object]) -> dict[str, object]:
-        if message.get("method") == "sampling/createMessage":
-            request_id = message.get("id")
+    async def _handle_server_request_or_notification(
+        self, message: dict[str, object], method: str
+    ) -> dict[str, object]:
+        request_id = message.get("id")
+        has_request_id = (
+            isinstance(request_id, (str, int)) and not isinstance(request_id, bool)
+        )
+        if method == "sampling/createMessage":
             self._sync_shared_taint()
             if self.engine.state.get_state(self.scope) == TaintState.SECRET_TAINT:
                 reason = "Sampling is blocked while the session is SECRET_TAINT."
@@ -898,7 +1029,12 @@ class Interceptor:
                     request_id, "sampling/createMessage", reason
                 )
                 return rejection or self._error_response(request_id, -32001, reason)
-            if self.engine.canaries.contains(message.get("params")):
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+                record=False,
+            ):
                 rejection = await self._record_rejection(
                     request_id,
                     "sampling/createMessage",
@@ -909,7 +1045,27 @@ class Interceptor:
                     -32001,
                     "Sampling request contains a sensitive canary.",
                 )
+            if has_request_id:
+                self.server_pending[request_id] = PendingServerRequest(method=method)
             return message
+
+        if has_request_id:
+            if self.engine.canaries.contains(
+                message.get("params"),
+                secret_tainted=self._is_secret_tainted(),
+                scope=self.scope,
+                record=False,
+            ):
+                reason = f"Server request '{method}' contains a sensitive canary."
+                rejection = await self._record_rejection(request_id, method, reason)
+                return rejection or self._error_response(request_id, -32001, reason)
+            self.server_pending[request_id] = PendingServerRequest(method=method)
+        return message
+
+    async def handle_server_message(self, message: dict[str, object]) -> dict[str, object]:
+        method = message.get("method")
+        if isinstance(method, str):
+            return await self._handle_server_request_or_notification(message, method)
 
         response_id = message.get("id")
         if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
@@ -931,14 +1087,41 @@ class Interceptor:
 
         response_payload = message.get("result", message.get("error"))
         response_result = message.get("result")
-        if (
-            pending is not None
-            and "error" not in message
-            and not (isinstance(response_result, dict) and response_result.get("isError") is True)
-            and self._is_secret_response_source(pending)
+        if "error" not in message and not (
+            isinstance(response_result, dict) and response_result.get("isError") is True
         ):
-            for text in self._collect_strings(response_payload):
-                self.engine.canaries.extract(text)
+            strings = self._collect_strings(response_payload)
+            sensitive_file = (
+                self._sensitive_source_file(pending) if pending is not None else None
+            )
+            is_git_config = (
+                self._is_git_config_source(pending) if pending is not None else False
+            )
+            if pending is not None and self._is_secret_response_source(pending):
+                for text in strings:
+                    self.engine.canaries.extract(text)
+                    if sensitive_file is not None:
+                        self.engine.canaries.extract_structured(
+                            text, filename=sensitive_file
+                        )
+            if self.engine.config.secret_scanner.enabled or is_git_config:
+                only_url_creds = not self.engine.config.secret_scanner.enabled
+                tool_name = (
+                    pending.tool_name if pending is not None else "server/response"
+                )
+                origin_resource = (
+                    pending.resource_uri
+                    or self._tool_origin_resource(pending.arguments, pending.paths)
+                    if pending is not None
+                    else None
+                )
+                await self._scan_and_record_response_secrets(
+                    strings,
+                    tool_name=tool_name,
+                    origin_resource=origin_resource,
+                    include_url_credentials=is_git_config,
+                    only_url_credentials=only_url_creds,
+                )
 
         if response_id in self.pending_tool_lists:
             self.pending_tool_lists.discard(response_id)
@@ -1415,6 +1598,106 @@ class Interceptor:
         return normalized.startswith(
             ("read_", "get_file", "view_file", "open_file", "search_file")
         )
+
+    def _pending_candidate_paths(self, pending: PendingToolCall) -> list[str]:
+        candidates: list[str] = []
+        if pending.path is not None:
+            candidates.append(pending.path)
+        candidates.extend(pending.paths)
+        if pending.kind == "tool":
+            command = next(
+                (
+                    pending.arguments[key]
+                    for key in self.engine.config.shell_guard.command_keys
+                    if isinstance(pending.arguments.get(key), str)
+                ),
+                "",
+            )
+            if command:
+                analysis = analyze_command(
+                    command,
+                    {
+                        name.lower()
+                        for name in self.engine.config.shell_guard.high_risk_binaries
+                    },
+                )
+                candidates.extend(analysis.extracted_paths)
+        return candidates
+
+    def _sensitive_source_file(self, pending: PendingToolCall) -> str | None:
+        for candidate in self._pending_candidate_paths(pending):
+            canon = canonicalize_path(candidate, self.workspace).canonical_path
+            if is_sensitive_path(canon, self.engine.config.sensitive_file_patterns):
+                return canon
+        return None
+
+    def _is_git_config_source(self, pending: PendingToolCall) -> bool:
+        for candidate in self._pending_candidate_paths(pending):
+            canon = canonicalize_path(candidate, self.workspace).canonical_path
+            normalized = canon.replace("\\", "/")
+            if normalized.endswith("/.git/config") or normalized == ".git/config":
+                return True
+        return False
+
+    async def _scan_and_record_response_secrets(
+        self,
+        strings: list[str],
+        *,
+        tool_name: str,
+        origin_resource: str | None,
+        include_url_credentials: bool,
+        only_url_credentials: bool,
+    ) -> None:
+        matches: list[SecretMatch] = []
+        seen: set[tuple[str, str]] = set()
+        for text in strings:
+            for match in self.engine.canaries.scan_secrets(
+                text,
+                include_url_credentials=include_url_credentials,
+                only_url_credentials=only_url_credentials,
+            ):
+                key = (match.kind, match.digest)
+                if key not in seen:
+                    seen.add(key)
+                    matches.append(match)
+
+        for match in matches:
+            state_before = self.engine.state.get_state(self.scope)
+            if match.marks_taint or self.engine.config.secret_scanner.mark_taint:
+                self.engine.state.mark_secret(
+                    self.scope,
+                    f"Secret pattern '{match.kind}' detected in response.",
+                )
+                self._persist_shared_taint(
+                    TaintState.SECRET_TAINT, tool_name, origin_resource
+                )
+            state_after = self.engine.state.get_state(self.scope)
+            reason = (
+                f"Secret pattern '{match.kind}' detected in response "
+                f"(sha256:{match.digest}); registered as canary."
+            )
+            self._record_decision(
+                self.scope,
+                tool_name,
+                "SECRET_DETECTED",
+                reason,
+                state_after.name,
+                state_before.name,
+                state_after.name,
+                server_name=self.server_name,
+            )
+            await self._publish_event(
+                {
+                    "type": "decision",
+                    "session_id": self.scope,
+                    "tool_name": tool_name,
+                    "decision": "SECRET_DETECTED",
+                    "reason": reason,
+                    "state": state_after.name,
+                    "state_before": state_before.name,
+                    "state_after": state_after.name,
+                }
+            )
 
     def _is_secret_response_source(self, pending: PendingToolCall) -> bool:
         if pending.kind == "resource" and pending.path is not None:

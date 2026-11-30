@@ -5,6 +5,35 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 ## [Unreleased]
 
 ### Güvenlik
+- **Canary ve sır tarama güçlendirmesi (`secret_scanner` & yapısal ayrıştırıcı):**
+  `PolicyConfig` ve her iki `default_policy.yaml` kopyasına `secret_scanner.enabled`
+  (varsayılan `true`) ile `secret_scanner.mark_taint` (varsayılan `false`)
+  eklendi. AWS, GitHub, Slack, OpenAI/Anthropic, Stripe, Google API, JWT ve PEM
+  desenleri tüm araç yanıtlarına uygulanır; bilinen örnekler yok sayılır, PEM
+  anahtarları her zaman `SECRET_TAINT` işaretler ve audit kaydına yalnızca
+  12 karakterlik SHA-256 öneki (`SECRET_DETECTED`) yazılır. Hassas dosya
+  okumalarında `dotenv`, `ini`, `json`, `yaml`, `netrc`, `pgpass` ve `tfvars`
+  biçimleri ayrıştırılarak 6+ karakterli kısa sırlar (önemsiz değerler hariç)
+  kelime sınırıyla canary yapılır.
+- **Atlatma varyantları, parçalı sızdırma ve yanlış pozitif düzeltmeleri:**
+  Base32, ROT13, büyük/küçük harf dönüşümü, padding'siz URL-safe Base64 ve
+  24+ karakterli sırlar için ayırıcıya duyarsız karşılaştırma eklendi.
+  `SECRET_TAINT` durumunda 8 KB giden halka tamponu ile parçalı sızdırma ve
+  yüksek entropili veya desen tarayıcısıyla (`scan_secrets`) yakalanan
+  canary'ler için 12+ karakterlik parça engellemesi uygulanır. Bağlamsız 64
+  haneli hex özetleri, UUID'ler, çok segmentli dosya yolları ve `@scope/paket`
+  adları canary dışı bırakıldı.
+- **MCP metot kapsamı, ID izolasyonu ve yeni hassas dosya kalıpları:**
+  Canary denetimi `prompts/get`, `completion/complete`, `resources/subscribe`,
+  `resources/unsubscribe`, `notifications/*` parametrelerine ve sunucu kaynaklı
+  isteklere (`sampling/createMessage`, `elicitation/create`, `roots/list`)
+  verilen istemci yanıtlarına eklendi; sunucu kaynaklı istek ID'leri `self.pending`
+  ile çakışmayacak şekilde `server_pending` içinde izlenir.
+  `sensitive_file_patterns` listesine `.netrc`, `.pgpass`, `*.tfvars`, `*.tfstate`,
+  `**/.config/gh/hosts.yml`, `kubeconfig`, `*service-account*.json`,
+  `.vault-token`, `*.kdbx`, `*.keystore`, `*.jks`, `.s3cfg`, `.boto` ve
+  `**/.gnupg/**` eklendi; `.git/config` için uzak URL kimlik bilgisi taraması
+  eklendi.
 - **`SECRET_TAINT` kabuk allowlist modu ve argüman seviyesi analiz:**
   `ShellGuardConfig` ve her iki `default_policy.yaml` kopyasına
   `shell_guard.secret_taint_mode` (varsayılan `allowlist`),

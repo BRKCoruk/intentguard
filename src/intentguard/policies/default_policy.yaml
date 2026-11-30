@@ -17,6 +17,10 @@ cross_server_taint:
   enabled: true
   ttl_seconds: 1800
 
+secret_scanner:
+  enabled: true
+  mark_taint: false
+
 shell_guard:
   enabled: true
   tool_names:
@@ -101,6 +105,20 @@ sensitive_file_patterns:
   - "**/.pypirc"
   - "*.sqlite*"
   - "*.db"
+  - ".netrc"
+  - ".pgpass"
+  - "*.tfvars"
+  - "*.tfstate"
+  - "**/.config/gh/hosts.yml"
+  - "kubeconfig"
+  - "*service-account*.json"
+  - ".vault-token"
+  - "*.kdbx"
+  - "*.keystore"
+  - "*.jks"
+  - ".s3cfg"
+  - ".boto"
+  - "**/.gnupg/**"
 
 untrusted_patterns:
   - "**/untrusted/**"

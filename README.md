@@ -52,8 +52,26 @@ politikaları kendi araçlarınızın şemasına göre gözden geçirin.
 - **Multi-Layer Canary & Obfuscation Detection:** Sıfır genişlikli Unicode
   karakterleri normalize edilir; tam metin, URL query parametreleri ve gömülü
   token adayları denetlenir. Sınırlı BFS çözücü (`max_depth=3`,
-  `max_variants=64`) zincirleme Base64, URL-encoding, Hex ve reverse
-  gizlemelerini açarak canary ve yüksek entropili sır eşleşmelerini arar.
+  `max_variants=64`) zincirleme Base64, padding'siz URL-safe Base64, Base32,
+  ROT13, büyük/küçük harf dönüşümü, URL-encoding, Hex ve reverse
+  gizlemelerini açar; 24+ karakterli sırlarda ayırıcıya duyarsız (boşluk, `.`,
+  `-`, `_`, `:`, `,`, `|`, `/`) eşleşme yapar. Hassas dosyalarda biçime duyarlı
+  ayrıştırıcı (`dotenv`, `ini`, `json`, `yaml`, `netrc`, `pgpass`, `tfvars`)
+  6+ karakterli kısa sırları kelime sınırıyla canary olarak kaydeder. Desen
+  tabanlı sır tarayıcı (`secret_scanner`: AWS, GitHub, Slack, OpenAI/Anthropic,
+  Stripe, Google API, JWT, PEM ve `.git/config` URL kimlik bilgileri) tüm araç
+  yanıtlarına uygulanır ve ham sır yerine yalnızca SHA-256 önek özetini
+  audit'e yazar. `SECRET_TAINT` altında giden metin için 8 KB halka tamponla
+  parçalı sızdırma ve yüksek entropili veya desen tarayıcısıyla
+  (`scan_secrets`) yakalanan canary'ler için 12+ karakterlik parça engellemesi
+  uygulanır; bağlamsız 40/64 haneli hex özetleri, UUID'ler ve `@scope/paket`
+  adları yanlış pozitif olarak elenir.
+- **Genişletilmiş MCP Metot Denetimi:** Canary kontrolü `tools/call` yanında
+  `prompts/get`, `completion/complete`, `resources/subscribe`,
+  `resources/unsubscribe`, `notifications/*` parametrelerine ve sunucu
+  kaynaklı isteklere (`sampling/createMessage`, `elicitation/create`,
+  `roots/list`) verilen istemci yanıtlarına da uygulanır; sunucu kaynaklı
+  istek ID'leri ayrı eşlemede tutulur.
 - **Self-Protection (`no_access_paths` ve `protected_paths`):** Hedef yollar
   kanonikleştirildikten sonra politika kalıplarıyla eşleştirilir.
   `no_access_paths` (`policies/**`, aktif `--policy` dosyası, `.intentguard/**`,
@@ -391,9 +409,16 @@ politika:
 - `protected_paths` ile politika ve denetim dizinlerini (`policies/**`,
   `.intentguard/**` ve aktif `--policy` dosyası) ek katman olarak yazmaya karşı
   korur (hem okuma hem yazmayı yasaklayan `no_access_paths` ile ayrıdır).
-- Hassas desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı
-  dosyalarını, güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`,
-  `attachments` ve `external` yollarını kapsar.
+- Hassas desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri, `.netrc`,
+  `.pgpass`, `*.tfvars`, `*.tfstate`, `**/.config/gh/hosts.yml`, `kubeconfig`,
+  `*service-account*.json`, `.vault-token`, `*.kdbx`, `*.keystore`, `*.jks`,
+  `.s3cfg`, `.boto`, `**/.gnupg/**` ve veritabanı dosyalarını (`.git/config`
+  için ise gömülü URL kimlik bilgisi taramasıyla), güvenilmeyen desenlerde ise
+  `untrusted`, `downloads`, `tmp`, `attachments` ve `external` yollarını kapsar.
+- `secret_scanner` altında `enabled` (varsayılan `true`) ve `mark_taint`
+  (varsayılan `false`) ayarları bulunur; PEM özel anahtarları ve `.git/config`
+  kimlik bilgileri her durumda `SECRET_TAINT` işaretler, bilinen örnek
+  değerler yok sayılır.
 - `shell_guard` altında `secret_taint_mode` (`allowlist` | `denylist`,
   varsayılan `allowlist`), `secret_taint_unlisted` (`DENY` | `ASK_USER`,
   varsayılan `DENY`) ve `secret_taint_allowed_commands` (`ls`, `cat`, `head`,

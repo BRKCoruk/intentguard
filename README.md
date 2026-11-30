@@ -100,14 +100,42 @@ intentguard wrap --server-name filesystem --dashboard 8765 -- <mcp-server-komutu
 ### Shell & CLI Guard
 
 Shell benzeri MCP araçlarının (`bash`, `powershell`, `exec`, `run_command` vb.)
-komutları token'lara ayrılarak incelenir. Komut içindeki kanonik yollar da
-`no_access_paths`, `protected_paths` ve hassas dosya kurallarına tabi olur;
-hassas yollar oturumu
-`SECRET_TAINT` seviyesine yükseltir. Yüksek riskli ikililer temiz veya
-`UNTRUSTED_INPUT` oturumlarda Web HITL onayı ister, `SECRET_TAINT` oturumlarda
-reddedilir. Taint'li komut zincirleri/yönlendirmeleri de denetlenir. HITL
-isteklerinde ikili adı, çıkarılan yollar, zincirleme bilgisi ve anlaşılır neden
-gösterilir.
+komutları token ve aşama (stage) tabanlı olarak incelenir:
+
+- **Yol, glob ve değişken çözümleme:** Komut içindeki yol argümanlarında
+  `{a,b}` süslü parantez desenleri açıkça genişletilir, ardından `*`, `?`,
+  `[...]` glob'ları çalışma alanı dosya sistemine karşı en fazla 200 eşleşmeyle
+  çözülür (200 üstü eşleşmeler `ASK_USER` olur). `~`, `$HOME` ve `${HOME}`
+  genişletilir; çözülemeyen değişken (`$VAR`, `${VAR}`) veya komut ikamesi
+  (`$(...)`) içeren yollar `CLEAN` oturumda `ASK_USER`, taint'li oturumlarda
+  `DENY` alır. Eşleşme bulunamadığında metin tabanlı hassas desen/`no_access`
+  denetimi `?` jokerleri dahil sürdürülür.
+- **Dinamik yürütme ve argüman analizi:** Komut konumunda değişken (`$X`,
+  `${X}`), `eval`, backtick (`` `...` ``) ve süreç ikamesi (`<(...)`, `>(...)`)
+  `CLEAN` durumda `ASK_USER`, taint'li durumlarda `DENY` ile engellenir.
+  Yorumlayıcılar (`python`, `node`, `bun`, `deno`, `perl`, `ruby`, `php`, `lua`,
+  `Rscript`) için değer alan seçenekler (`-W`, `-X`, `-r`/`--require`, `-I`,
+  `-M` vb.) ve birleşik kısa bayraklar atlanarak hem satır içi kod bayrakları
+  (`-c`, `-e`, `-E`, `-r`, `-p`, `--print`) hem betik argümanları doğru saptanır;
+  `awk`/`gawk`/`mawk` içinde `system(`, `find -exec`/`-execdir`/`-ok` ve `xargs`
+  yüksek riskli yapı olarak işaretlenir.
+- **`SECRET_TAINT` allowlist modu:** Varsayılan olarak
+  `shell_guard.secret_taint_mode: allowlist` etkindir. Yalnızca
+  `shell_guard.secret_taint_allowed_commands` içindeki komutlara (`ls`, `cat`,
+  `head`, `tail`, `wc`, `grep`, `rg`, `sort`, `uniq`, `diff`, `pwd`, `echo`,
+  `stat`, `file`, `-exec`/`-execdir`/`-ok`/`-delete` olmayan `find` ve `-c`/
+  `--exec-path` olmadan `git status`/`diff`/`log`/`show`) izin verilir. Boru
+  hattındaki her aşama ayrı denetlenir; listede olmayan komutlar, yol nitelikli
+  çalıştırmalar (`./x`, `bash dosya`) ve yorumlayıcılar `secret_taint_unlisted`
+  (`DENY` veya `ASK_USER`) ayarına göre işlenir; alt kabuk, `eval`, backtick ve
+  süreç ikamesi bu modda her zaman `DENY` alır.
+- **Kirli artifact koruması:** Taint altında yazılan dosyalar provenance
+  veritabanında izlenir; bu dosyaların yorumlayıcı, `bash`/`sh` veya `./x`
+  üzerinden çalıştırılması `SECRET_TAINT` oturumda `DENY`, `UNTRUSTED_INPUT`
+  oturumda `ASK_USER` olur.
+
+HITL isteklerinde ikili adı, çıkarılan yollar, zincirleme bilgisi ve anlaşılır
+neden gösterilir.
 
 ### IT-Friendly Web HITL Decision Support
 
@@ -366,6 +394,13 @@ politika:
 - Hassas desenlerde `.env`, PEM/KEY, SSH/bulut kimlik bilgileri ve veritabanı
   dosyalarını, güvenilmeyen desenlerde ise `untrusted`, `downloads`, `tmp`,
   `attachments` ve `external` yollarını kapsar.
+- `shell_guard` altında `secret_taint_mode` (`allowlist` | `denylist`,
+  varsayılan `allowlist`), `secret_taint_unlisted` (`DENY` | `ASK_USER`,
+  varsayılan `DENY`) ve `secret_taint_allowed_commands` (`ls`, `cat`, `head`,
+  `tail`, `wc`, `grep`, `rg`, `sort`, `uniq`, `diff`, `pwd`, `echo`, `stat`,
+  `file`, `find`, `git status`, `git diff`, `git log`, `git show`)
+  yapılandırılabilir. Eski politika dosyaları bu yeni anahtarlar olmadan da
+  geriye dönük uyumlu biçimde güvenli varsayılanlarla yüklenir.
 
 Yayın paketinde varsayılan politikanın kopyası
 `intentguard/policies/default_policy.yaml` olarak bulunur; depo ve paket

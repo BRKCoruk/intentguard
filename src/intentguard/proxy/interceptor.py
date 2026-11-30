@@ -92,6 +92,8 @@ class Interceptor:
             self.engine._audit_db_path = Path(
                 os.path.realpath(os.fspath(self.audit_db.database_path))
             )
+        if self.engine.provenance is None:
+            self.engine.provenance = provenance
         self.provenance = provenance
         self.scope = scope
         self.prompt = prompt or TtyPrompt()

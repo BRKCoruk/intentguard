@@ -38,8 +38,11 @@ class ProvenanceTracker:
         state: TaintState,
         fallback_content: str | bytes | None = None,
     ) -> ProvenanceRecord | None:
-        if state != TaintState.UNTRUSTED_INPUT:
+        if state == TaintState.CLEAN:
             return None
+        classification = (
+            "secret_tainted" if state == TaintState.SECRET_TAINT else "untrusted"
+        )
 
         resolution = canonicalize_path(path, self.workspace)
         if not resolution.allowed:
@@ -59,7 +62,24 @@ class ProvenanceTracker:
         else:
             return None
         return self.database.record_provenance(
-            canonical_path, digest, "untrusted", session_id
+            canonical_path, digest, classification, session_id
+        )
+
+    def is_tainted_artifact(self, path: str | Path) -> bool:
+        """Return True if path matches an existing file written under any taint."""
+        resolution = canonicalize_path(path, self.workspace)
+        if not resolution.allowed:
+            return False
+        if not Path(resolution.canonical_path).is_file():
+            return False
+        try:
+            fingerprint = self.fingerprint(resolution.canonical_path)
+        except OSError:
+            return False
+        return self.database.has_provenance(
+            fingerprint.path, fingerprint.sha256, "untrusted"
+        ) or self.database.has_provenance(
+            fingerprint.path, fingerprint.sha256, "secret_tainted"
         )
 
     def taint_if_untrusted(
@@ -77,6 +97,14 @@ class ProvenanceTracker:
             fingerprint = self.fingerprint(resolution.canonical_path)
         except FileNotFoundError:
             return False
+        if self.database.has_provenance(
+            fingerprint.path, fingerprint.sha256, "secret_tainted"
+        ):
+            state_machine.mark_secret(
+                session_id,
+                "File content matches a secret-tainted provenance record.",
+            )
+            return True
         if not self.database.has_provenance(
             fingerprint.path, fingerprint.sha256, "untrusted"
         ):

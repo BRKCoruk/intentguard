@@ -5,6 +5,36 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 ## [Unreleased]
 
 ### Güvenlik
+- **`SECRET_TAINT` kabuk allowlist modu ve argüman seviyesi analiz:**
+  `ShellGuardConfig` ve her iki `default_policy.yaml` kopyasına
+  `shell_guard.secret_taint_mode` (varsayılan `allowlist`),
+  `shell_guard.secret_taint_unlisted` (varsayılan `DENY`) ve
+  `shell_guard.secret_taint_allowed_commands` (`ls`, `cat`, `head`, `tail`,
+  `wc`, `grep`, `rg`, `sort`, `uniq`, `diff`, `pwd`, `echo`, `stat`, `file`,
+  `-exec`/`-execdir`/`-ok`/`-delete` olmadan `find` ve `-c`/`--exec-path`
+  olmadan `git status`/`diff`/`log`/`show`) eklendi. Boru hattındaki her aşama
+  ayrı denetlenir; alt kabuk, `eval`, backtick ve süreç ikamesi her zaman
+  `DENY` alır.
+- **Yorumlayıcı, yüksek riskli yapı ve dinamik komut sıkılaştırması:**
+  `shell_interpreters` tablosuna `perl` (`-e`, `-E`), `ruby` (`-e`), `php`
+  (`-r`, `-R`, `-B`, `-E`), `lua` (`-e`), `Rscript` (`-e`) ve `node`/`bun`
+  için `-p`/`--print` eklendi; `python`, `node`, `ruby` ve `perl` için değer
+  alan seçenekler (`-W`, `-X`, `-r`/`--require`/`--import`/`--loader`, `-I`,
+  `-M`) ve birleşik kısa bayraklar tablo tabanlı çözümlenerek betik ve satır
+  içi kod bayrakları doğru yakalanır. `awk`/`gawk`/`mawk` içinde `system(`,
+  `find -exec`/`-execdir`/`-ok` ve `xargs` yüksek riskli sayılır. Komut
+  konumunda değişken (`$X`, `${X}`), `eval`, backtick ve `<(...)` temiz
+  oturumda `ASK_USER`, taint'li oturumlarda `DENY` alır.
+- **Brace, dosya sistemi glob ve `$HOME` genişletme:** Yol argümanlarında
+  `{a,b}` süslü parantez desenleri açıkça genişletilir; glob'lar çalışma alanı
+  dosya listesine göre en fazla 200 eşleşmeye kadar çözümlenir (200 üzeri
+  `ASK_USER`) ve eşleşme olmadığında `?` dahil metin yedek kontrolü çalışır.
+  `~`, `$HOME` ve `${HOME}` genişletilir; çözülemeyen değişken/ikame içeren
+  yollar temiz oturumda `ASK_USER`, taint'li oturumda `DENY` alır.
+- **Kirli artifact yürütme koruması:** `ProvenanceTracker` taint altında
+  yazılan dosyaları `is_tainted_artifact` ile izler; bu dosyaların yorumlayıcı
+  argümanı, `bash`/`sh` veya `./x` olarak çalıştırılması `SECRET_TAINT`
+  oturumda `DENY`, `UNTRUSTED_INPUT` oturumda `ASK_USER` ile engellenir.
 - **Dashboard token izolasyonu, rotasyonu ve kapanış temizliği:** Dashboard onay
   token'ı çalışma alanındaki `.intentguard/dashboard.token` konumundan
   çıkarılarak kullanıcıya özel çalışma dizinine taşındı (Linux/macOS:

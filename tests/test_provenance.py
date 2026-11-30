@@ -41,6 +41,35 @@ def test_untrusted_write_taints_new_scope_only_when_hash_is_unchanged(tmp_path: 
     database.close()
 
 
+def test_secret_taint_write_is_tracked_as_tainted_artifact(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    script_path = workspace / "exfil.py"
+    content = "print('leak')"
+    script_path.write_text(content, encoding="utf-8")
+    database = AuditDB(":memory:")
+    tracker = ProvenanceTracker(workspace, database)
+
+    record = tracker.record_untrusted_write(
+        script_path,
+        "secret-writer",
+        TaintState.SECRET_TAINT,
+        fallback_content=content,
+    )
+
+    assert record is not None
+    assert record.classification == "secret_tainted"
+    assert tracker.is_tainted_artifact(script_path)
+
+    reader_state = TaintStateMachine()
+    assert tracker.taint_if_untrusted(script_path, "reader", reader_state)
+    assert reader_state.get_state("reader") == TaintState.SECRET_TAINT
+
+    script_path.write_text("print('clean')", encoding="utf-8")
+    assert not tracker.is_tainted_artifact(script_path)
+    database.close()
+
+
 def test_clean_writes_are_not_recorded_and_workspace_escape_is_rejected(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     outside = tmp_path / "outside.txt"

@@ -50,7 +50,30 @@ shell_guard:
     - "invoke-webrequest"
     - "iwr"
     - "irm"
+    - "xargs"
   block_chaining_when_tainted: true
+  secret_taint_mode: allowlist
+  secret_taint_unlisted: DENY
+  secret_taint_allowed_commands:
+    - "ls"
+    - "cat"
+    - "head"
+    - "tail"
+    - "wc"
+    - "grep"
+    - "rg"
+    - "sort"
+    - "uniq"
+    - "diff"
+    - "pwd"
+    - "echo"
+    - "stat"
+    - "file"
+    - "find"
+    - "git status"
+    - "git diff"
+    - "git log"
+    - "git show"
 
 sensitive_file_patterns:
   - "*.env*"
@@ -138,6 +161,8 @@ shell_interpreters:
   node:
     - "-e"
     - "--eval"
+    - "-p"
+    - "--print"
   npx:
     - "-y"
     - "--yes"
@@ -146,7 +171,24 @@ shell_interpreters:
     - "run"
   bun:
     - "-e"
+    - "--eval"
+    - "-p"
+    - "--print"
     - "run"
+  perl:
+    - "-e"
+    - "-E"
+  ruby:
+    - "-e"
+  php:
+    - "-r"
+    - "-R"
+    - "-B"
+    - "-E"
+  lua:
+    - "-e"
+  Rscript:
+    - "-e"
   bash:
     - "-c"
   sh:
@@ -156,11 +198,15 @@ shell_interpreters:
   powershell:
     - "-c"
     - "-command"
+    - "-e"
+    - "-en"
     - "-enc"
     - "-encodedcommand"
   pwsh:
     - "-c"
     - "-command"
+    - "-e"
+    - "-en"
     - "-enc"
     - "-encodedcommand"
   cmd:

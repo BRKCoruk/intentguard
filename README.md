@@ -105,8 +105,17 @@ onaylanmış `DECLASSIFY` ortak durumu da temizler.
 
 Paylaşılan SQLite veritabanı taint kaynağı için sunucu/araç adı, sınırlı bir
 dosya yolu veya query/fragment içermeyen URL özeti ve okunabilir nedeni saklar;
-ham yanıt ve sır içeriği kaydedilmez. Son araç etkinlikleri sunucu adı, karar,
-taint seviyesi ve zaman damgasıyla sorgulanabilir.
+ham yanıt ve sır içeriği kaydedilmez. Ek olarak güçlü (yüksek entropili veya
+`scan_secrets` ile yakalanan) canary'lerin ham, küçük harf, ters, Base64,
+URL-safe Base64, Base32, ROT13 ve Hex formları yalnızca tek yönlü tuzlanmış
+HMAC-SHA256 özetleri olarak TTL'li `shared_canaries` tablosunda paylaşılır; salt
+çalışma alanı dışındaki kullanıcıya özel çalışma dizininde (`0600` izinli
+`canary.salt`) tutulur ve `no_access_paths` ile korunur. Böylece bir sunucu
+`.env` okuduğunda, diğer sunucu `external_network_tools` listesinde olmayan bir
+araç (`post_message`, `create_issue` vb.) üzerinden sızdırma yapmaya çalışsa bile
+`DENY` ile engellenir (`cross_server_taint.enabled: false` iken paylaşım
+kapalıdır). Son araç etkinlikleri sunucu adı, karar, taint seviyesi ve zaman
+damgasıyla sorgulanabilir.
 
 İsteğe bağlı `--server-name` ile sunucu için okunabilir bir ad belirtebilirsiniz;
 verilmezse hedef komut veya betikten türetilir:
@@ -402,10 +411,10 @@ bayrakları ile `tool_pinning` davranışı buradan yapılandırılır. Varsayı
 politika:
 - `no_access_paths` ile `policies/**`, aktif `--policy` dosyası,
   `.intentguard/**`, `~/.intentguard/run/**`, `**/dashboard.token`,
-  `**/audit.sqlite3*` ile dinamik çalışma zamanı token dizinine ve aktif audit
-  veritabanına tüm araçlardan (okuma, yazma, `resources/read`,
+  `**/canary.salt`, `**/audit.sqlite3*` ile dinamik çalışma zamanı token dizinine
+  ve aktif audit veritabanına tüm araçlardan (okuma, yazma, `resources/read`,
   `resources/subscribe` ve shell komutları dahil) erişimi `DENY` ile engeller;
-  araç adı veya salt-okunur sezgisi bu yasağı aşamaz.
+  araç adı veya salt-okunur sezgisi (`readOnlyHint` dahil) bu yasağı aşamaz.
 - `protected_paths` ile politika ve denetim dizinlerini (`policies/**`,
   `.intentguard/**` ve aktif `--policy` dosyası) ek katman olarak yazmaya karşı
   korur (hem okuma hem yazmayı yasaklayan `no_access_paths` ile ayrıdır).
@@ -426,6 +435,26 @@ politika:
   `file`, `find`, `git status`, `git diff`, `git log`, `git show`)
   yapılandırılabilir. Eski politika dosyaları bu yeni anahtarlar olmadan da
   geriye dönük uyumlu biçimde güvenli varsayılanlarla yüklenir.
+- `tool_guard` altında:
+  - `secret_taint_mode`: `denylist` (geriye dönük uyumlu varsayılan) veya
+    `allowlist`. `allowlist` modunda `SECRET_TAINT` oturumunda yalnızca
+    `secret_taint_allowed_tools` listesindeki yerel araçlara veya açıkça
+    `readOnlyHint: true` + `openWorldHint: false` (ve `destructiveHint`
+    olmayan) salt-okunur yerel araçlara izin verilir; diğer tüm araçlar
+    `secret_taint_unlisted` (`DENY` veya `ASK_USER`, varsayılan `DENY`)
+    kararını alır.
+  - `respect_annotations` (varsayılan `true`): `tools/list` yanıtından
+    sabitlenerek öğrenilen MCP `annotations` ipuçlarını karar motoruna taşır
+    (şema drift'i durumunda sabitlenmiş güvenli olmayan ipuçları düşürülmez):
+    - `openWorldHint: true` taşıyan araçlar `external_network_tools` listesinde
+      olmasa bile dış ağ aracı sayılır (`CLEAN` → `ASK_USER`, taint'li → `DENY`,
+      yanıtları `UNTRUSTED_INPUT` işaretler).
+    - `destructiveHint: true` taşıyan araçlar `UNTRUSTED_INPUT` oturumunda
+      `ASK_USER`, `SECRET_TAINT` oturumunda `DENY` alır.
+    - `readOnlyHint: true` **ASLA** `no_access_paths`, `protected_paths`,
+      çalışma alanı kaçışı, canary veya `shell_guard` kurallarını gevşetmez;
+      `allowlist` modunda tek başına (açık `openWorldHint: false` olmadan)
+      sessiz `ALLOW` sağlamaz.
 
 Yayın paketinde varsayılan politikanın kopyası
 `intentguard/policies/default_policy.yaml` olarak bulunur; depo ve paket

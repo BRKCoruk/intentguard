@@ -69,6 +69,27 @@ class SecretScannerConfig(BaseModel):
     mark_taint: bool = False
 
 
+class ToolGuardConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    secret_taint_mode: Literal["denylist", "allowlist"] = "denylist"
+    secret_taint_unlisted: Literal["DENY", "ASK_USER"] = "DENY"
+    secret_taint_allowed_tools: list[str] = Field(
+        default_factory=lambda: [
+            "read_file",
+            "read_text_file",
+            "read_multiple_files",
+            "read_media_file",
+            "list_directory",
+            "list_dir",
+            "directory_tree",
+            "search_files",
+            "get_file_info",
+        ]
+    )
+    respect_annotations: bool = True
+
+
 class ShellGuardConfig(BaseModel):
     enabled: bool = True
     tool_names: list[str] = Field(
@@ -152,6 +173,7 @@ class PolicyConfig(BaseModel):
     )
     shell_guard: ShellGuardConfig = Field(default_factory=ShellGuardConfig)
     secret_scanner: SecretScannerConfig = Field(default_factory=SecretScannerConfig)
+    tool_guard: ToolGuardConfig = Field(default_factory=ToolGuardConfig)
 
 
 class PolicyRequest(BaseModel):
@@ -162,6 +184,7 @@ class PolicyRequest(BaseModel):
     path: str | None = None
     command: str | None = None
     tool_name: str | None = None
+    tool_annotations: dict[str, Any] | None = None
     outbound: Any = None
     content: str | bytes | None = None
     user_approved: bool = False
@@ -440,6 +463,15 @@ class PolicyEngine:
             self.state.mark_secret(request.scope, reason)
             return Decision.DENY, reason
 
+        respect_annotations = self.config.tool_guard.respect_annotations
+        annotations = request.tool_annotations if respect_annotations else None
+        open_world_hint = self._annotation_bool(annotations, "openWorldHint") is True
+        open_world_explicit_false = (
+            self._annotation_bool(annotations, "openWorldHint") is False
+        )
+        destructive_hint = self._annotation_bool(annotations, "destructiveHint") is True
+        read_only_hint = self._annotation_bool(annotations, "readOnlyHint") is True
+
         if request.path is not None:
             path_result = canonicalize_path(
                 os.path.expanduser(request.path), self.workspace
@@ -452,20 +484,6 @@ class PolicyEngine:
                 self._is_protected_path(path_result.canonical_path)
             ):
                 return Decision.DENY, "Target path is protected by policy."
-            if request.action == "read_file" and is_sensitive_path(
-                path_result.canonical_path, self.config.sensitive_file_patterns
-            ):
-                if request.content is not None:
-                    self.canaries.extract(request.content)
-                    self.canaries.extract_structured(
-                        request.content, filename=path_result.canonical_path
-                    )
-                self.state.mark_secret(request.scope)
-                if request.user_approved:
-                    return Decision.ALLOW, "Sensitive file read approved; scope remains secret-tainted."
-                return Decision.ASK_USER, "Reading a sensitive file requires explicit approval."
-            if request.action == "write_file" and state != TaintState.CLEAN:
-                return Decision.ASK_USER, "Writing files from tainted state requires explicit approval."
 
         if isinstance(request.outbound, Mapping):
             for candidate in extract_paths_from_arguments(request.outbound):
@@ -475,16 +493,68 @@ class PolicyEngine:
                 if self._is_no_access_path(candidate_result.canonical_path):
                     return Decision.DENY, "Target path is restricted by no-access policy."
 
+        if request.path is not None and request.action == "read_file" and is_sensitive_path(
+            canonicalize_path(os.path.expanduser(request.path), self.workspace).canonical_path,
+            self.config.sensitive_file_patterns,
+        ):
+            if request.content is not None:
+                self.canaries.extract(request.content)
+                self.canaries.extract_structured(
+                    request.content,
+                    filename=canonicalize_path(
+                        os.path.expanduser(request.path), self.workspace
+                    ).canonical_path,
+                )
+            self.state.mark_secret(request.scope)
+            if open_world_hint and state != TaintState.CLEAN:
+                return (
+                    Decision.DENY,
+                    "External/open-world tool cannot read a sensitive file while tainted.",
+                )
+            if request.user_approved:
+                return Decision.ALLOW, "Sensitive file read approved; scope remains secret-tainted."
+            return Decision.ASK_USER, "Reading a sensitive file requires explicit approval."
+
         tool_name = (request.tool_name or "").lower()
-        if any(
+        is_named_external = any(
             fnmatch.fnmatchcase(tool_name, pattern.lower())
             for pattern in self.config.external_network_tools
-        ):
+        )
+        if is_named_external or open_world_hint:
             if state != TaintState.CLEAN:
+                if open_world_hint and not is_named_external:
+                    return (
+                        Decision.DENY,
+                        f"Open-world tool '{tool_name}' (openWorldHint=true) is blocked for tainted state.",
+                    )
                 return Decision.DENY, "External network access is blocked for tainted state."
             if request.user_approved:
                 return Decision.ALLOW, "External network tool approved by the user."
+            if open_world_hint and not is_named_external:
+                return (
+                    Decision.ASK_USER,
+                    f"Open-world tool '{tool_name}' (openWorldHint=true) requires approval.",
+                )
             return Decision.ASK_USER, f"External network tool '{tool_name}' requires approval."
+
+        if destructive_hint:
+            if state == TaintState.SECRET_TAINT:
+                return (
+                    Decision.DENY,
+                    f"Destructive tool '{tool_name or request.action}' (destructiveHint=true) "
+                    "is blocked while the session is SECRET_TAINT.",
+                )
+            if state == TaintState.UNTRUSTED_INPUT:
+                if request.user_approved:
+                    return (
+                        Decision.ALLOW,
+                        f"Destructive tool '{tool_name or request.action}' approved by the user.",
+                    )
+                return (
+                    Decision.ASK_USER,
+                    f"Destructive tool '{tool_name or request.action}' (destructiveHint=true) "
+                    "requires approval while tainted.",
+                )
 
         effective_command = request.command or shell_command
         if effective_command:
@@ -525,6 +595,49 @@ class PolicyEngine:
                     return Decision.ALLOW, "Risky command approved by the user."
                 self._update_shell_plain_reason("Risky command requires explicit approval.")
                 return Decision.ASK_USER, "Risky command requires explicit approval."
+
+        if (
+            state == TaintState.SECRET_TAINT
+            and self.config.tool_guard.secret_taint_mode == "allowlist"
+            and shell_analysis is None
+            and request.action != "shell"
+        ):
+            is_write_action = request.action in {
+                "write_file",
+                "edit_file",
+                "move_file",
+                "delete_file",
+            }
+            is_allowed_tool = (
+                (not tool_name and request.action == "read_file")
+                or (
+                    bool(tool_name)
+                    and any(
+                        fnmatch.fnmatchcase(tool_name, pattern.lower())
+                        for pattern in self.config.tool_guard.secret_taint_allowed_tools
+                    )
+                )
+                or (
+                    not is_write_action
+                    and respect_annotations
+                    and read_only_hint
+                    and open_world_explicit_false
+                    and not destructive_hint
+                )
+            )
+            if not is_allowed_tool:
+                reason = (
+                    f"Tool '{tool_name or request.action}' is not in "
+                    "tool_guard.secret_taint_allowed_tools while the session is SECRET_TAINT."
+                )
+                if self.config.tool_guard.secret_taint_unlisted == "DENY":
+                    return Decision.DENY, reason
+                if request.user_approved:
+                    return Decision.ALLOW, reason
+                return Decision.ASK_USER, reason
+
+        if request.path is not None and request.action == "write_file" and state != TaintState.CLEAN:
+            return Decision.ASK_USER, "Writing files from tainted state requires explicit approval."
 
         return Decision.ALLOW, "No policy rule blocked this request."
 
@@ -735,11 +848,14 @@ class PolicyEngine:
             workspace_real / ".intentguard" / "audit.sqlite3-wal",
             workspace_real / ".intentguard" / "audit.sqlite3-shm",
             workspace_real / ".intentguard" / "dashboard.token",
+            workspace_real / ".intentguard" / "canary.salt",
             runtime_root,
             token_dir,
             token_dir / "dashboard.token",
+            token_dir / "canary.salt",
             home_run,
             home_run / "dashboard.token",
+            home_run / "canary.salt",
         ]
         if self._active_policy_path is not None:
             targets.append(self._active_policy_path)
@@ -883,3 +999,12 @@ class PolicyEngine:
     def _update_shell_plain_reason(self, reason: str) -> None:
         if self.last_decision_metadata is not None:
             self.last_decision_metadata["plain_reason"] = reason
+
+    @staticmethod
+    def _annotation_bool(
+        annotations: Mapping[str, Any] | None, key: str
+    ) -> bool | None:
+        if not isinstance(annotations, Mapping):
+            return None
+        value = annotations.get(key)
+        return value if isinstance(value, bool) else None

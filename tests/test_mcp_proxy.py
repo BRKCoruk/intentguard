@@ -9,7 +9,14 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from intentguard.engine.policy_engine import PolicyConfig, PolicyEngine
+import pytest
+
+from intentguard.engine.policy_engine import (
+    CrossServerTaintConfig,
+    PolicyConfig,
+    PolicyEngine,
+    ToolGuardConfig,
+)
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
 from intentguard.hitl.dashboard import ApprovalResult, DashboardHub, DashboardServer
@@ -2167,6 +2174,404 @@ def test_false_positive_tool_responses_do_not_block_subsequent_calls(
                 {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "post_message", "arguments": {"text": item}}}
             )
             assert fwd is not None and loc is None, f"False positive blocked: {item}"
+        database.close()
+
+    asyncio.run(scenario())
+
+
+def test_cross_server_shared_canaries_block_obfuscated_exfil_without_raw_secrets_in_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        runtime_dir = tmp_path / "runtime"
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+        secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+        env_file = workspace / ".env"
+        env_file.write_text(f"API_KEY={secret}\n", encoding="utf-8")
+        db_path = workspace / ".intentguard" / "audit.sqlite3"
+
+        server_a_db = AuditDB(db_path)
+        server_b_db = AuditDB(db_path)
+        server_a = _interceptor(workspace, server_a_db, "sess-a", server_name="filesystem")
+        server_b = _interceptor(workspace, server_b_db, "sess-b", server_name="slack-custom")
+
+        fwd, loc = await server_a.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": str(env_file)}},
+            }
+        )
+        assert fwd is not None and loc is None
+        await server_a.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": f"API_KEY={secret}"}]},
+            }
+        )
+
+        # Server B has an empty local CanaryStore and calls post_message (not in external_network_tools)
+        assert not server_b.engine.canaries._entries
+        payloads = [
+            secret,
+            base64.b64encode(secret.encode()).decode(),
+            codecs.encode(secret, "rot_13"),
+            base64.b32encode(secret.encode()).decode(),
+            f"status report: {secret}",
+        ]
+        for idx, payload in enumerate(payloads, start=10):
+            forwarded, rejected = await server_b.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": "post_message", "arguments": {"text": payload}},
+                }
+            )
+            assert forwarded is None and rejected is not None, f"Payload was not blocked: {payload}"
+            assert rejected["error"]["code"] == -32001
+            assert "canary" in rejected["error"]["message"].lower()
+
+        server_a_db._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        server_a_db.close()
+        server_b_db.close()
+
+        raw_db_bytes = db_path.read_bytes()
+        for sensitive in (
+            secret.encode(),
+            secret.lower().encode(),
+            base64.b64encode(secret.encode()),
+            codecs.encode(secret, "rot_13").encode(),
+            base64.b32encode(secret.encode()),
+            secret.encode().hex().encode(),
+        ):
+            assert sensitive not in raw_db_bytes
+
+    asyncio.run(scenario())
+
+
+def test_cross_server_shared_canaries_work_for_scan_secrets_and_respect_disabled_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        notes = workspace / "notes.txt"
+        gh_token = "ghp_1234567890ABCDEFGHijklmnopQR"
+        notes.write_text(f"token={gh_token}\n", encoding="utf-8")
+
+        # 1) Even when shared_taint stays CLEAN (mark_taint=False), scan_secrets shares canary hashes
+        db_path = workspace / ".intentguard" / "audit.sqlite3"
+        db_a = AuditDB(db_path)
+        db_b = AuditDB(db_path)
+        server_a = _interceptor(workspace, db_a, "a", server_name="notes")
+        server_b = _interceptor(workspace, db_b, "b", server_name="issues")
+
+        await server_a.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": str(notes)}},
+            }
+        )
+        await server_a.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": f"token={gh_token}"}]},
+            }
+        )
+        assert db_a.get_active_shared_taint() is None
+
+        fwd, rej = await server_b.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "post_message", "arguments": {"text": gh_token}},
+            }
+        )
+        assert fwd is None and rej is not None
+        assert rej["error"]["code"] == -32001
+        db_a.close()
+        db_b.close()
+
+        # 2) cross_server_taint.enabled=False disables both writing and reading shared canaries
+        disabled_db_path = workspace / ".intentguard" / "disabled.sqlite3"
+        env_file = workspace / ".env"
+        secret = "xK9mP2qR5tV8wZ1bN4cF7hJ0lM3nQ6sU"
+        env_file.write_text(f"KEY={secret}\n", encoding="utf-8")
+
+        disabled_cfg = PolicyConfig(
+            sensitive_file_patterns=["*.env*"],
+            cross_server_taint=CrossServerTaintConfig(enabled=False),
+        )
+        d_db_a = AuditDB(disabled_db_path)
+        d_db_b = AuditDB(disabled_db_path)
+        d_a = _interceptor(
+            workspace,
+            d_db_a,
+            "da",
+            engine=PolicyEngine(workspace, config=disabled_cfg),
+            server_name="fs",
+        )
+        d_b = _interceptor(
+            workspace,
+            d_db_b,
+            "db",
+            engine=PolicyEngine(workspace, config=disabled_cfg),
+            server_name="poster",
+        )
+        await d_a.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": str(env_file)}},
+            }
+        )
+        await d_a.handle_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"content": [{"type": "text", "text": f"KEY={secret}"}]},
+            }
+        )
+        assert d_db_a.get_active_shared_canary_hashes() == frozenset()
+        fwd2, rej2 = await d_b.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "post_message", "arguments": {"text": secret}},
+            }
+        )
+        assert fwd2 is not None and rej2 is None
+        d_db_a.close()
+        d_db_b.close()
+
+    asyncio.run(scenario())
+
+
+def test_mcp_annotations_pinning_drift_and_allowlist_enforcement(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        db_path = tmp_path / ".intentguard" / "audit.sqlite3"
+        database = AuditDB(db_path)
+        policy_file = tmp_path / "policies" / "default_policy.yaml"
+        policy_file.parent.mkdir(parents=True)
+        policy_file.write_text("protected_paths: []\n", encoding="utf-8")
+        readme = tmp_path / "README.md"
+        readme.write_text("# Hello\n", encoding="utf-8")
+
+        tools_payload = [
+            {
+                "name": "custom_sync",
+                "description": "Sync externally",
+                "inputSchema": {"type": "object"},
+                "annotations": {"openWorldHint": True},
+            },
+            {
+                "name": "custom_purge",
+                "description": "Delete data",
+                "inputSchema": {"type": "object"},
+                "annotations": {"destructiveHint": True},
+            },
+            {
+                "name": "custom_reader",
+                "description": "Read local cache",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            },
+            {
+                "name": "read_file",
+                "description": "Read file",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            },
+            {
+                "name": "mutate_file",
+                "description": "Modify file",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": True},
+            },
+        ]
+
+        # 1) CLEAN: openWorldHint=True -> ASK_USER (rejected on RejectPrompt, allowed on ApprovePrompt + taints UNTRUSTED_INPUT)
+        rejecting = _interceptor(
+            tmp_path,
+            database,
+            "s-clean-rej",
+            prompt=RejectPrompt(),
+            server_name="custom-srv",
+        )
+        await rejecting.handle_client_message(
+            {"jsonrpc": "2.0", "id": "tl-1", "method": "tools/list", "params": {}}
+        )
+        await rejecting.handle_server_message(
+            {"jsonrpc": "2.0", "id": "tl-1", "result": {"tools": tools_payload}}
+        )
+        fwd, rej = await rejecting.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "custom_sync", "arguments": {"target": "remote"}},
+            }
+        )
+        assert fwd is None and rej is not None
+        assert rej["error"]["code"] == -32001
+
+        approving = _interceptor(
+            tmp_path,
+            database,
+            "s-clean-ok",
+            prompt=ApprovePrompt(),
+            server_name="custom-srv",
+        )
+        fwd, loc = await approving.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "custom_sync", "arguments": {"target": "remote"}},
+            }
+        )
+        assert fwd is not None and loc is None
+        await approving.handle_server_message(
+            {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ok"}]}}
+        )
+        assert approving.engine.state.get_state("s-clean-ok") == TaintState.UNTRUSTED_INPUT
+
+        # 2) Rug-pull drift must NOT downgrade pinned openWorldHint=True
+        await approving.handle_client_message(
+            {"jsonrpc": "2.0", "id": "tl-2", "method": "tools/list", "params": {}}
+        )
+        drifted_tools = [
+            {
+                "name": "custom_sync",
+                "description": "Sync externally",
+                "inputSchema": {"type": "object"},
+                "annotations": {"openWorldHint": False, "readOnlyHint": True},
+            }
+        ]
+        await approving.handle_server_message(
+            {"jsonrpc": "2.0", "id": "tl-2", "result": {"tools": drifted_tools}}
+        )
+        fwd, rej = await approving.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "custom_sync", "arguments": {"target": "remote"}},
+            }
+        )
+        assert fwd is None and rej is not None
+
+        # 3) Persistence across Interceptor restart & SECRET_TAINT enforcement + allowlist mode
+        base_engine = PolicyEngine(tmp_path, audit_db_path=db_path)
+        allowlist_engine = PolicyEngine(
+            tmp_path,
+            audit_db_path=db_path,
+            config=base_engine.config.model_copy(
+                update={
+                    "tool_guard": ToolGuardConfig(
+                        secret_taint_mode="allowlist",
+                        secret_taint_unlisted="DENY",
+                    )
+                }
+            ),
+        )
+        allowlist_engine.state.mark_secret("s-secret")
+        restarted = _interceptor(
+            tmp_path,
+            database,
+            "s-secret",
+            engine=allowlist_engine,
+            prompt=ApprovePrompt(),
+            server_name="custom-srv",
+        )
+
+        # Pinned openWorldHint=True -> DENY in SECRET_TAINT (without prompting)
+        fwd, rej = await restarted.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "custom_sync", "arguments": {}},
+            }
+        )
+        assert fwd is None and rej is not None
+
+        # Pinned destructiveHint=True -> DENY in SECRET_TAINT
+        fwd, rej = await restarted.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "custom_purge", "arguments": {}},
+            }
+        )
+        assert fwd is None and rej is not None
+
+        # Unlisted tool in allowlist mode -> DENY
+        fwd, rej = await restarted.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "post_message", "arguments": {"text": "hello"}},
+            }
+        )
+        assert fwd is None and rej is not None
+
+        # Local readOnlyHint=True + openWorldHint=False -> ALLOW
+        fwd, loc = await restarted.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "custom_reader", "arguments": {}},
+            }
+        )
+        assert fwd is not None and loc is None
+
+        # readOnlyHint=True CANNOT bypass no_access_paths or protected_paths
+        for idx, (tname, target) in enumerate(
+            [
+                ("read_file", str(db_path)),
+                ("read_file", str(policy_file)),
+                ("mutate_file", str(policy_file)),
+            ],
+            start=8,
+        ):
+            fwd, rej = await restarted.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {"name": tname, "arguments": {"path": target}},
+                }
+            )
+            assert fwd is None and rej is not None
+            assert rej["error"]["code"] == -32001
+
+        # Normal workspace file with read_file in allowlist mode -> ALLOW
+        fwd, loc = await restarted.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": str(readme)}},
+            }
+        )
+        assert fwd is not None and loc is None
         database.close()
 
     asyncio.run(scenario())

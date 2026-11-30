@@ -63,6 +63,7 @@ class PendingToolCall:
     paths: tuple[str, ...] = ()
     decision: str = "ALLOW"
     reason: str = ""
+    open_world: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class Interceptor:
         self.pending: dict[str | int, PendingToolCall] = {}
         self.server_pending: dict[str | int, PendingServerRequest] = {}
         self.pending_tool_lists: set[str | int] = set()
+        self._tool_annotations: dict[str, dict[str, object]] = {}
         self._local_taint_floor = self.engine.state.get_state(scope)
         self._last_shared_taint_level = TaintState.CLEAN
 
@@ -140,7 +142,34 @@ class Interceptor:
     def _cross_server_taint_enabled(self) -> bool:
         return self.engine.config.cross_server_taint.enabled
 
+    def _sync_shared_canaries(self) -> None:
+        if not self._cross_server_taint_enabled():
+            self.engine.canaries.load_shared_hashes((), None)
+            return
+        hashes = self.audit_db.get_active_shared_canary_hashes()
+        if hashes:
+            self.engine.canaries.load_shared_hashes(
+                hashes, self.audit_db.get_canary_salt()
+            )
+        else:
+            self.engine.canaries.load_shared_hashes((), None)
+
+    def _persist_shared_canaries(self) -> None:
+        if not self._cross_server_taint_enabled():
+            return
+        if not self.engine.canaries.has_strong_entries():
+            return
+        salt = self.audit_db.get_canary_salt()
+        hashes = self.engine.canaries.export_strong_hashes(salt)
+        if hashes:
+            self.audit_db.upsert_shared_canaries(
+                hashes,
+                origin_server=self.server_name,
+                ttl_seconds=self.engine.config.cross_server_taint.ttl_seconds,
+            )
+
     def _sync_shared_taint(self) -> None:
+        self._sync_shared_canaries()
         if not self._cross_server_taint_enabled():
             return
         shared = self.audit_db.get_active_shared_taint()
@@ -628,12 +657,19 @@ class Interceptor:
             ),
             None,
         )
+        tool_annotations = self._get_tool_annotations(tool_name)
+        open_world = bool(
+            self.engine.config.tool_guard.respect_annotations
+            and isinstance(tool_annotations, dict)
+            and tool_annotations.get("openWorldHint") is True
+        )
         decision, reason = self.engine.evaluate(
             PolicyRequest(
                 scope=self.scope,
                 action=policy_action,
                 path=policy_path,
                 tool_name=tool_name,
+                tool_annotations=tool_annotations,
                 outbound=arguments,
                 command=command,
             )
@@ -808,6 +844,7 @@ class Interceptor:
                 paths=paths,
                 decision=audit_decision,
                 reason=reason,
+                open_world=open_world,
             )
         else:
             self._record_tool_activity(tool_name, audit_decision, reason)
@@ -1104,6 +1141,7 @@ class Interceptor:
                         self.engine.canaries.extract_structured(
                             text, filename=sensitive_file
                         )
+                self._persist_shared_canaries()
             if self.engine.config.secret_scanner.enabled or is_git_config:
                 only_url_creds = not self.engine.config.secret_scanner.enabled
                 tool_name = (
@@ -1122,6 +1160,7 @@ class Interceptor:
                     include_url_credentials=is_git_config,
                     only_url_credentials=only_url_creds,
                 )
+                self._persist_shared_canaries()
 
         if response_id in self.pending_tool_lists:
             self.pending_tool_lists.discard(response_id)
@@ -1255,7 +1294,7 @@ class Interceptor:
                     secret_path,
                 )
 
-        if any(
+        if pending.open_world or any(
             fnmatch.fnmatchcase(pending.tool_name.lower(), pattern.lower())
             for pattern in self.engine.config.external_network_tools
         ):
@@ -1350,9 +1389,45 @@ class Interceptor:
             "The upstream response was blocked because it contains sensitive data.",
         )
 
+    @staticmethod
+    def _annotations_from_schema_json(
+        schema_json: str | None,
+    ) -> dict[str, object] | None:
+        if not schema_json:
+            return None
+        try:
+            loaded = json.loads(schema_json)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        annotations = loaded.get("annotations")
+        return dict(annotations) if isinstance(annotations, dict) else None
+
+    def _get_tool_annotations(self, tool_name: str) -> dict[str, object] | None:
+        if self.engine.config.tool_pinning.enabled:
+            pin = self.audit_db.get_tool_pin(self.server_id, tool_name)
+            if pin is not None:
+                pinned = self._annotations_from_schema_json(pin.pinned_schema_json)
+                if pin.status == "DRIFT_DETECTED" and pin.candidate_schema_json:
+                    cand = (
+                        self._annotations_from_schema_json(pin.candidate_schema_json)
+                        or {}
+                    )
+                    merged: dict[str, object] = {}
+                    if (pinned or {}).get("openWorldHint") is True or cand.get("openWorldHint") is True:
+                        merged["openWorldHint"] = True
+                    if (pinned or {}).get("destructiveHint") is True or cand.get("destructiveHint") is True:
+                        merged["destructiveHint"] = True
+                    if (pinned or {}).get("readOnlyHint") is False or cand.get("readOnlyHint") is False:
+                        merged["readOnlyHint"] = False
+                    return merged or None
+                return pinned
+        cached = self._tool_annotations.get(tool_name)
+        return dict(cached) if cached is not None else None
+
     async def _observe_tool_list(self, tools: list[object]) -> None:
-        if not self.engine.config.tool_pinning.enabled:
-            return
+        pinning_enabled = self.engine.config.tool_pinning.enabled
         for tool in tools:
             if (
                 not isinstance(tool, dict)
@@ -1361,11 +1436,24 @@ class Interceptor:
             ):
                 continue
             tool_name = tool["name"]
+            raw_annotations = tool.get("annotations")
+            if not pinning_enabled:
+                if isinstance(raw_annotations, dict):
+                    self._tool_annotations[tool_name] = dict(raw_annotations)
+                else:
+                    self._tool_annotations.pop(tool_name, None)
+                continue
             tool_hash, schema_json = canonical_tool_schema(tool)
             pin, drift_started = self.audit_db.observe_tool_schema(
                 self.server_id, tool_name, tool_hash, schema_json
             )
-            if pin.status != "DRIFT_DETECTED" or not drift_started:
+            if pin.status == "PINNED":
+                if isinstance(raw_annotations, dict):
+                    self._tool_annotations[tool_name] = dict(raw_annotations)
+                else:
+                    self._tool_annotations.pop(tool_name, None)
+                continue
+            if not drift_started:
                 continue
             state = self.engine.state.get_state(self.scope).name
             reason = f"Tool schema drift detected for '{tool_name}'."

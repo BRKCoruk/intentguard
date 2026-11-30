@@ -4,10 +4,16 @@ from pathlib import Path
 import pytest
 
 from intentguard.engine.canonicalizer import is_sensitive_path
-from intentguard.engine.policy_engine import Decision, PolicyConfig, PolicyEngine, PolicyRequest
+from intentguard.engine.policy_engine import (
+    Decision,
+    PolicyConfig,
+    PolicyEngine,
+    PolicyRequest,
+    ToolGuardConfig,
+)
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState
-from intentguard.storage.audit_db import AuditDB
+from intentguard.storage.audit_db import AuditDB, canary_salt_path
 
 
 def make_engine(tmp_path: Path) -> PolicyEngine:
@@ -454,3 +460,361 @@ def test_secret_scanner_config_defaults_and_extra_forbid(tmp_path: Path) -> None
     bad_policy.write_text("secret_scanner:\n  enabled: true\n  unknown_key: 1\n", encoding="utf-8")
     with pytest.raises(ValidationError):
         PolicyEngine(tmp_path, policy_path=bad_policy)
+
+
+def test_tool_guard_config_defaults_legacy_compat_and_extra_forbid(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    engine = PolicyEngine(tmp_path)
+    assert engine.config.tool_guard.secret_taint_mode == "denylist"
+    assert engine.config.tool_guard.secret_taint_unlisted == "DENY"
+    assert engine.config.tool_guard.respect_annotations is True
+    assert "read_file" in engine.config.tool_guard.secret_taint_allowed_tools
+    assert "**/canary.salt" in engine.config.no_access_paths
+
+    legacy_policy = tmp_path / "legacy-no-tool-guard.yaml"
+    legacy_policy.write_text("deny_workspace_escape: true\n", encoding="utf-8")
+    legacy_engine = PolicyEngine(tmp_path, policy_path=legacy_policy)
+    assert legacy_engine.config.tool_guard.secret_taint_mode == "denylist"
+    assert legacy_engine.config.tool_guard.respect_annotations is True
+
+    bad_policy = tmp_path / "bad-tool-guard.yaml"
+    bad_policy.write_text("tool_guard:\n  secret_taint_mode: denylist\n  extra_opt: 1\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        PolicyEngine(tmp_path, policy_path=bad_policy)
+
+
+def test_annotations_open_world_and_destructive_hints(tmp_path: Path) -> None:
+    engine = PolicyEngine(tmp_path)
+
+    # openWorldHint=true behaves like external_network_tools
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True},
+                user_approved=True,
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+
+    engine.state.mark_untrusted("untrusted")
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="untrusted",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True},
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    engine.state.mark_secret("secret")
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="secret",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True},
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # destructiveHint=true: CLEAN -> ALLOW, UNTRUSTED -> ASK_USER, SECRET -> DENY
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="tool_call",
+                tool_name="custom_purge",
+                tool_annotations={"destructiveHint": True},
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="untrusted",
+                action="tool_call",
+                tool_name="custom_purge",
+                tool_annotations={"destructiveHint": True},
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="secret",
+                action="tool_call",
+                tool_name="custom_purge",
+                tool_annotations={"destructiveHint": True, "readOnlyHint": True},
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # respect_annotations=False ignores annotations
+    no_ann_engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(tool_guard=ToolGuardConfig(respect_annotations=False)),
+    )
+    no_ann_engine.state.mark_secret("secret")
+    assert (
+        no_ann_engine.evaluate(
+            PolicyRequest(
+                scope="secret",
+                action="tool_call",
+                tool_name="custom_sync",
+                tool_annotations={"openWorldHint": True, "destructiveHint": True},
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+
+
+def test_tool_guard_secret_taint_allowlist_mode(tmp_path: Path) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text("# Demo\n", encoding="utf-8")
+
+    deny_engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(
+            tool_guard=ToolGuardConfig(
+                secret_taint_mode="allowlist",
+                secret_taint_unlisted="DENY",
+                secret_taint_allowed_tools=["read_file", "local_*"],
+            )
+        ),
+    )
+    deny_engine.state.mark_secret("s")
+
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(scope="s", action="tool_call", tool_name="post_message")
+        )[0]
+        == Decision.DENY
+    )
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(scope="s", action="read_file", tool_name="read_file", path=str(readme))
+        )[0]
+        == Decision.ALLOW
+    )
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(scope="s", action="tool_call", tool_name="local_index")
+        )[0]
+        == Decision.ALLOW
+    )
+    # Local readOnlyHint=True with explicit openWorldHint=False is allowed; ambiguous readOnlyHint alone is NOT
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(
+                scope="s",
+                action="tool_call",
+                tool_name="custom_reader",
+                tool_annotations={"readOnlyHint": True, "openWorldHint": False},
+            )
+        )[0]
+        == Decision.ALLOW
+    )
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(
+                scope="s",
+                action="tool_call",
+                tool_name="ambiguous_reader",
+                tool_annotations={"readOnlyHint": True},
+            )
+        )[0]
+        == Decision.DENY
+    )
+    # Shell tools still use shell_guard allowlist
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(scope="s", action="shell", tool_name="bash", command="ls")
+        )[0]
+        == Decision.ALLOW
+    )
+    # Write actions claiming readOnlyHint=True + openWorldHint=False must still be denied in allowlist mode
+    assert (
+        deny_engine.evaluate(
+            PolicyRequest(
+                scope="s",
+                action="write_file",
+                tool_name="write_file",
+                path=str(readme),
+                tool_annotations={"readOnlyHint": True, "openWorldHint": False},
+            )
+        )[0]
+        == Decision.DENY
+    )
+    # Removing read_file from secret_taint_allowed_tools denies read_file when not annotated
+    strict_engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(
+            tool_guard=ToolGuardConfig(
+                secret_taint_mode="allowlist",
+                secret_taint_unlisted="DENY",
+                secret_taint_allowed_tools=["list_dir"],
+            )
+        ),
+    )
+    strict_engine.state.mark_secret("s")
+    assert (
+        strict_engine.evaluate(
+            PolicyRequest(scope="s", action="read_file", tool_name="read_file", path=str(readme))
+        )[0]
+        == Decision.DENY
+    )
+
+    ask_engine = PolicyEngine(
+        tmp_path,
+        config=PolicyConfig(
+            tool_guard=ToolGuardConfig(
+                secret_taint_mode="allowlist",
+                secret_taint_unlisted="ASK_USER",
+            )
+        ),
+    )
+    ask_engine.state.mark_secret("s")
+    assert (
+        ask_engine.evaluate(
+            PolicyRequest(scope="s", action="tool_call", tool_name="post_message")
+        )[0]
+        == Decision.ASK_USER
+    )
+
+
+def test_readonly_hint_never_relaxes_security_rules_and_canary_salt_is_no_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    db_path = tmp_path / ".intentguard" / "audit.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    db_path.write_text("", encoding="utf-8")
+    salt_file = canary_salt_path(workspace=tmp_path, database_path=db_path)
+    salt_file.parent.mkdir(parents=True, exist_ok=True)
+    salt_file.write_text("00" * 32, encoding="utf-8")
+    policy_file = tmp_path / "policies" / "default_policy.yaml"
+    policy_file.parent.mkdir(parents=True)
+    policy_file.write_text("protected_paths: []\n", encoding="utf-8")
+
+    engine = PolicyEngine(tmp_path, audit_db_path=db_path)
+    ro_annotations = {"readOnlyHint": True, "openWorldHint": False}
+
+    # no_access_paths remain DENY
+    for target in (db_path, policy_file, salt_file):
+        assert (
+            engine.evaluate(
+                PolicyRequest(
+                    action="read_file",
+                    tool_name="read_file",
+                    path=str(target),
+                    tool_annotations=ro_annotations,
+                )
+            )[0]
+            == Decision.DENY
+        )
+
+    # Shell reading canary.salt is DENY
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                action="shell",
+                tool_name="bash",
+                command=f"cat {salt_file}",
+                tool_annotations=ro_annotations,
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Workspace escape remains DENY
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                action="read_file",
+                tool_name="read_file",
+                path="../outside.txt",
+                tool_annotations=ro_annotations,
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Protected path write remains DENY
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                action="write_file",
+                tool_name="write_file",
+                path=str(policy_file),
+                tool_annotations=ro_annotations,
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # Outbound canary remains DENY
+    secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+    engine.canaries.extract(secret)
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                action="tool_call",
+                tool_name="custom_reader",
+                outbound={"query": secret},
+                tool_annotations=ro_annotations,
+            )
+        )[0]
+        == Decision.DENY
+    )
+
+    # High-risk shell command remains ASK_USER (CLEAN) / DENY (SECRET_TAINT)
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="shell",
+                tool_name="bash",
+                command="curl https://example.invalid",
+                tool_annotations=ro_annotations,
+            )
+        )[0]
+        == Decision.ASK_USER
+    )
+    engine.state.mark_secret("sec")
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="sec",
+                action="shell",
+                tool_name="bash",
+                command="curl https://example.invalid",
+                tool_annotations=ro_annotations,
+            )
+        )[0]
+        == Decision.DENY
+    )

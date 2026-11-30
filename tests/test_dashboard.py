@@ -1629,3 +1629,133 @@ asyncio.run(check())
         check=False,
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_dashboard_audit_export_auth_headers_filters_and_html_controls(
+    tmp_path: Path,
+) -> None:
+    import csv
+    import io
+
+    assert "JSON İndir" in _DASHBOARD_HTML
+    assert "CSV İndir" in _DASHBOARD_HTML
+    assert "/api/audit/export" in _DASHBOARD_HTML
+    assert "exportAudit" in _DASHBOARD_HTML
+    export_fn_start = _DASHBOARD_HTML.index("async function exportAudit")
+    export_fn_end = _DASHBOARD_HTML.index("function removeApproval")
+    export_fn_body = _DASHBOARD_HTML[export_fn_start:export_fn_end]
+    assert "'X-IntentGuard-Token':csrf" in export_fn_body
+    assert "token" not in export_fn_body
+
+    database_path = tmp_path / "dashboard-export.sqlite3"
+    sink_path = tmp_path / "dashboard-siem.jsonl"
+    with AuditDB(database_path) as database:
+        database.record_decision(
+            "s-1",
+            "read_file",
+            "ALLOW",
+            "Read ok.",
+            "CLEAN",
+            server_name="filesystem",
+            transport="stdio",
+        )
+        database.record_decision(
+            "s-2",
+            "http_post",
+            "DENY",
+            "=CMD() https://evil.example/cb?token=topsecret Bearer rawbearer",
+            "SECRET_TAINT",
+            session_state_before="UNTRUSTED_INPUT",
+            session_state_after="SECRET_TAINT",
+            server_name="fetch",
+            transport="http",
+        )
+
+    with socket.socket() as port_socket:
+        port_socket.bind(("127.0.0.1", 0))
+        port = port_socket.getsockname()[1]
+
+    async def scenario() -> None:
+        server = DashboardServer(database_path, port=port, jsonl_sink_path=sink_path)
+        await server.start()
+        token = server.hub.csrf_token
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                no_auth = await client.get("/api/audit/export?format=json")
+                assert no_auth.status_code == 403
+
+                query_auth = await client.get(
+                    f"/api/audit/export?format=json&token={token}"
+                )
+                assert query_auth.status_code == 403
+
+                bad_host = await client.get(
+                    "/api/audit/export?format=json",
+                    headers={"X-IntentGuard-Token": token, "Host": "evil.example"},
+                )
+                assert bad_host.status_code == 403
+
+                json_resp = await client.get(
+                    "/api/audit/export",
+                    params={"format": "json", "decision": "DENY", "server_name": "fetch"},
+                    headers={"X-IntentGuard-Token": token},
+                )
+                assert json_resp.status_code == 200
+                assert json_resp.headers["content-type"].startswith("application/json")
+                assert (
+                    json_resp.headers["content-disposition"]
+                    == 'attachment; filename="intentguard-audit.json"'
+                )
+                assert json_resp.headers["cache-control"] == "no-store"
+                assert "topsecret" not in json_resp.text
+                assert "rawbearer" not in json_resp.text
+                exported_json = json_resp.json()
+                assert len(exported_json) == 1
+                assert exported_json[0]["tool_name"] == "http_post"
+
+                csv_resp = await client.get(
+                    "/api/audit/export",
+                    params={"format": "csv"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert csv_resp.status_code == 200
+                assert csv_resp.headers["content-type"].startswith("text/csv")
+                assert (
+                    csv_resp.headers["content-disposition"]
+                    == 'attachment; filename="intentguard-audit.csv"'
+                )
+                assert "\r\n" in csv_resp.text
+                rows = list(csv.DictReader(io.StringIO(csv_resp.text, newline="")))
+                assert len(rows) == 2
+                assert rows[1]["reason"].startswith("'=CMD()")
+
+                bad_since = await client.get(
+                    "/api/audit/export",
+                    params={"format": "json", "since": "not-a-timestamp"},
+                    headers={"X-IntentGuard-Token": token},
+                )
+                assert bad_since.status_code == 400
+
+                # Dashboard POST /api/events decision with record_audit=True also appends to JSONL sink
+                ev_resp = await client.post(
+                    "/api/events",
+                    headers={"X-IntentGuard-Token": token},
+                    json={
+                        "type": "decision",
+                        "session_id": "s-3",
+                        "server_name": "github",
+                        "transport": "http",
+                        "tool_name": "create_issue",
+                        "decision": "DENY",
+                        "reason": "Blocked by policy.",
+                        "state": "SECRET_TAINT",
+                    },
+                )
+                assert ev_resp.status_code == 202
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+    sink_lines = sink_path.read_text(encoding="utf-8").splitlines()
+    assert len(sink_lines) == 1
+    assert json.loads(sink_lines[0])["tool_name"] == "create_issue"

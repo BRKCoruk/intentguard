@@ -568,3 +568,256 @@ per_server_overrides:
     )
     assert capsys.readouterr().err.strip() != ""
     assert not (tmp_path / ".intentguard").exists()
+
+
+def test_audit_export_cli_json_csv_filters_and_atomic_output(
+    tmp_path: Path, capsys
+) -> None:
+    import csv
+    import io
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    db_path = tmp_path / "audit.sqlite3"
+    t0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc)
+    with AuditDB(db_path) as database:
+        database.record_decision(
+            "s1",
+            "read_file",
+            "ALLOW",
+            "Allowed read.",
+            "CLEAN",
+            server_name="filesystem",
+            timestamp=t0,
+        )
+        database.record_decision(
+            "s1",
+            "fetch",
+            "DENY",
+            "=1+1 https://evil.example/a?token=secret Bearer rawtok",
+            "SECRET_TAINT",
+            server_name="fetch",
+            transport="http",
+            timestamp=t0 + timedelta(minutes=5),
+        )
+        database.record_decision(
+            "s2",
+            "http_post",
+            "DENY",
+            "@SUM(1,2) blocked",
+            "SECRET_TAINT",
+            server_name="fetch",
+            transport="http",
+            timestamp=t0 + timedelta(minutes=10),
+        )
+
+    # JSON to stdout with filters
+    assert (
+        main(
+            [
+                "audit",
+                "export",
+                "--db",
+                str(db_path),
+                "--format",
+                "json",
+                "--decision",
+                "DENY",
+                "--server-name",
+                "fetch",
+                "--since",
+                (t0 + timedelta(minutes=6)).isoformat(),
+                "--limit",
+                "5",
+            ]
+        )
+        == 0
+    )
+    out_json = capsys.readouterr().out
+    rows = json.loads(out_json)
+    assert len(rows) == 1
+    assert rows[0]["tool_name"] == "http_post"
+
+    # CSV to --output file (0600, formula protection, redaction)
+    csv_out = tmp_path / "exports" / "audit.csv"
+    assert (
+        main(
+            [
+                "audit",
+                "export",
+                "--db",
+                str(db_path),
+                "--format",
+                "csv",
+                "--output",
+                str(csv_out),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert csv_out.is_file()
+    if sys.platform != "win32":
+        assert (csv_out.stat().st_mode & 0o777) == 0o600
+    csv_text = csv_out.read_text(encoding="utf-8")
+    assert "secret" not in csv_text
+    assert "rawtok" not in csv_text
+    parsed_csv = list(csv.DictReader(io.StringIO(csv_text, newline="")))
+    assert len(parsed_csv) == 3
+    assert parsed_csv[1]["reason"].startswith("'=1+1")
+    assert parsed_csv[2]["reason"].startswith("'@SUM(1,2)")
+
+    # Symlink --output must be rejected
+    if hasattr(os, "symlink"):
+        target = tmp_path / "victim.csv"
+        target.write_text("keep-me", encoding="utf-8")
+        sym_out = tmp_path / "sym-out.csv"
+        os.symlink(target, sym_out)
+        assert (
+            main(
+                [
+                    "audit",
+                    "export",
+                    "--db",
+                    str(db_path),
+                    "--format",
+                    "csv",
+                    "--output",
+                    str(sym_out),
+                ]
+            )
+            == 1
+        )
+        assert capsys.readouterr().err.strip() != ""
+        assert target.read_text(encoding="utf-8") == "keep-me"
+
+    # Missing database and invalid timestamp fail cleanly without creating DB
+    missing_db = tmp_path / "does-not-exist.sqlite3"
+    assert main(["audit", "export", "--db", str(missing_db), "--format", "json"]) == 1
+    assert not missing_db.exists()
+    assert capsys.readouterr().err.strip() != ""
+
+    assert (
+        main(
+            [
+                "audit",
+                "export",
+                "--db",
+                str(db_path),
+                "--format",
+                "json",
+                "--since",
+                "invalid-date",
+            ]
+        )
+        == 1
+    )
+    assert capsys.readouterr().err.strip() != ""
+
+
+def test_audit_jsonl_flag_exposed_and_wired_for_wrap_proxy_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from intentguard.engine.policy_engine import Decision, PolicyRequest
+
+    assert main(["wrap", "--help"]) == 0
+    assert "--audit-jsonl" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as proxy_help:
+        main(["proxy", "--help"])
+    assert proxy_help.value.code == 0
+    assert "--audit-jsonl" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as dash_help:
+        main(["dashboard", "--help"])
+    assert dash_help.value.code == 0
+    assert "--audit-jsonl" in capsys.readouterr().out
+
+    sink_path = tmp_path / "siem.jsonl"
+    db_path = tmp_path / ".intentguard" / "audit.sqlite3"
+
+    async def verify_wrap() -> None:
+        captured: dict[str, object] = {}
+
+        async def fake_stdio_proxy(
+            command,
+            engine,
+            workspace,
+            audit_db,
+            provenance,
+            scope,
+            *,
+            event_publisher=None,
+            dashboard_approval=None,
+            server_name=None,
+        ) -> int:
+            captured["engine"] = engine
+            captured["audit_db"] = audit_db
+            audit_db.record_decision("s", "echo", "ALLOW", "ok", "CLEAN", server_name="srv")
+            return 0
+
+        monkeypatch.setattr(cli, "run_stdio_proxy", fake_stdio_proxy)
+        code = await cli._run_wrap(
+            ["echo", "hi"],
+            tmp_path,
+            db_path,
+            None,
+            jsonl_sink_path=sink_path,
+        )
+        assert code == 0
+        assert captured["audit_db"].jsonl_sink_path == sink_path
+        decision, _ = captured["engine"].evaluate(
+            PolicyRequest(scope="clean", action="read_file", path=str(sink_path), user_approved=True)
+        )
+        assert decision == Decision.DENY
+
+    asyncio.run(verify_wrap())
+    assert len(sink_path.read_text(encoding="utf-8").splitlines()) == 1
+
+    async def verify_proxy() -> None:
+        captured: dict[str, object] = {}
+
+        def fake_create_http_proxy_app(
+            engine,
+            workspace,
+            database,
+            provenance,
+            target_url,
+            *,
+            server_name=None,
+            dashboard_approval=None,
+            allowed_upstream=None,
+            event_publisher=None,
+        ):
+            captured["engine"] = engine
+            captured["audit_db"] = database
+            database.record_decision(
+                "s-http", "fetch", "DENY", "blocked", "CLEAN", server_name="remote", transport="http"
+            )
+            return object()
+
+        async def fake_serve_http_proxy(app, host: str, port: int) -> None:
+            return None
+
+        monkeypatch.setattr(cli, "create_http_proxy_app", fake_create_http_proxy_app)
+        monkeypatch.setattr(cli, "serve_http_proxy", fake_serve_http_proxy)
+        await cli._run_http_proxy(
+            "https://mcp.example.test/mcp",
+            "127.0.0.1",
+            8766,
+            tmp_path,
+            db_path,
+            None,
+            None,
+            "remote",
+            ["mcp.example.test"],
+            jsonl_sink_path=sink_path,
+        )
+        assert captured["audit_db"].jsonl_sink_path == sink_path
+        decision, _ = captured["engine"].evaluate(
+            PolicyRequest(scope="clean", action="read_file", path=str(sink_path), user_approved=True)
+        )
+        assert decision == Decision.DENY
+
+    asyncio.run(verify_proxy())
+    assert len(sink_path.read_text(encoding="utf-8").splitlines()) == 2

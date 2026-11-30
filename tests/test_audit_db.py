@@ -441,3 +441,224 @@ def test_canary_salt_lifecycle_permissions_and_symlink_protection(
         with pytest.raises(PermissionError):
             sym_db.get_canary_salt()
         sym_db.close()
+
+
+def test_query_decisions_filters_by_decision_server_time_and_limit() -> None:
+    base = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    database = AuditDB(":memory:")
+    database.record_decision(
+        "s1",
+        "read_file",
+        "ALLOW",
+        "Read workspace file.",
+        "CLEAN",
+        server_name="filesystem",
+        timestamp=base,
+    )
+    database.record_decision(
+        "s1",
+        "fetch",
+        "DENY",
+        "Blocked outbound fetch.",
+        "UNTRUSTED_INPUT",
+        server_name="fetch",
+        timestamp=base + timedelta(minutes=5),
+    )
+    database.record_decision(
+        "s2",
+        "http_post",
+        "DENY",
+        "Blocked second fetch.",
+        "SECRET_TAINT",
+        server_name="fetch",
+        timestamp=base + timedelta(minutes=10),
+    )
+    database.record_decision(
+        "s2",
+        "write_file",
+        "ASK_USER",
+        "Approval requested.",
+        "UNTRUSTED_INPUT",
+        server_name="filesystem",
+        timestamp=base + timedelta(minutes=15),
+    )
+
+    by_decision = database.query_decisions(decision="DENY")
+    assert [record.tool_name for record in by_decision] == ["fetch", "http_post"]
+
+    by_server_and_time = database.query_decisions(
+        server_name="fetch",
+        since=(base + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+        until=(base + timedelta(minutes=12)).isoformat(),
+    )
+    assert [record.tool_name for record in by_server_and_time] == ["fetch", "http_post"]
+
+    limited = database.query_decisions(limit=2)
+    assert [record.tool_name for record in limited] == ["http_post", "write_file"]
+
+    limited_filtered = database.query_decisions(
+        decision="DENY",
+        since=base.isoformat(),
+        limit=1,
+    )
+    assert [record.tool_name for record in limited_filtered] == ["http_post"]
+
+    with pytest.raises(ValueError):
+        database.query_decisions(limit=0)
+    with pytest.raises(ValueError):
+        database.query_decisions(since="not-an-iso-timestamp")
+    with pytest.raises(ValueError):
+        database.query_decisions(until="2026-99-99")
+    database.close()
+
+
+def test_audit_export_json_csv_redaction_and_csv_injection_protection(
+    tmp_path: Path,
+) -> None:
+    import csv
+    import io
+
+    from intentguard.storage.audit_export import (
+        export_audit,
+        export_records_csv,
+        export_records_json,
+    )
+
+    db_path = tmp_path / "export.sqlite3"
+    with AuditDB(db_path) as database:
+        # Insert a raw legacy row directly to verify export-time redaction as well
+        database._connection.execute(
+            """
+            INSERT INTO audit_logs
+                (timestamp, session_id, tool_name, decision, reason, session_state,
+                 session_state_before, session_state_after, server_name, transport)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "2026-11-30T12:00:00+00:00",
+                "legacy-1",
+                "fetch",
+                "DENY",
+                "=CMD('calc') https://evil.example/cb?token=supersecret Bearer raw-secret-token",
+                "SECRET_TAINT",
+                "UNTRUSTED_INPUT",
+                "SECRET_TAINT",
+                "+srv,name",
+                "http",
+            ),
+        )
+        database._connection.commit()
+        for prefix in ("=1+1", "+SUM(A1:A2)", "-1+1", "@SUM(1,1)", "\tcmd", "\rcmd", " =padded", "\v=1+1"):
+            database.record_decision(
+                "sess-inj",
+                "bash",
+                "DENY",
+                f'{prefix}, "quoted"\nline2',
+                "CLEAN",
+                server_name="@malicious",
+            )
+
+        json_payload = export_audit(database, "json")
+        parsed_json = json.loads(json_payload)
+        assert len(parsed_json) == 9
+        assert "supersecret" not in json_payload
+        assert "raw-secret-token" not in json_payload
+        assert "https://evil.example/cb" in json_payload
+        assert "Bearer [REDACTED]" in parsed_json[0]["reason"]
+
+        csv_payload = export_audit(database, "csv")
+        assert "\r\n" in csv_payload
+        assert "supersecret" not in csv_payload
+        assert "raw-secret-token" not in csv_payload
+
+        reader = csv.DictReader(io.StringIO(csv_payload, newline=""))
+        rows = list(reader)
+        assert len(rows) == 9
+        assert rows[0]["server_name"] == "'+srv,name"
+        assert rows[0]["reason"].startswith("'=CMD('calc')")
+        for idx, expected_prefix in enumerate(
+            ("=1+1", "+SUM(A1:A2)", "-1+1", "@SUM(1,1)", "\tcmd", "\rcmd", " =padded", "\v=1+1"),
+            start=1,
+        ):
+            assert rows[idx]["server_name"] == "'@malicious"
+            assert rows[idx]["reason"].startswith("'" + expected_prefix)
+
+        filtered_csv = export_audit(database, "csv", decision="DENY", limit=2)
+        filtered_rows = list(csv.DictReader(io.StringIO(filtered_csv, newline="")))
+        assert len(filtered_rows) == 2
+
+        assert json.loads(export_records_json([])) == []
+        assert export_records_csv([]).startswith("id,timestamp,")
+
+
+def test_jsonl_sink_appends_redacted_records_sets_0600_and_rejects_symlinks(
+    tmp_path: Path,
+) -> None:
+    sink_path = tmp_path / "logs" / "siem.jsonl"
+    db_path = tmp_path / "audit.sqlite3"
+    with AuditDB(db_path, jsonl_sink_path=sink_path) as database:
+        record = database.record_decision(
+            "siem-session",
+            "fetch_web",
+            "DENY",
+            "Blocked https://api.example.test/v1?api_key=leak123 with Bearer tok-999",
+            "SECRET_TAINT",
+            session_state_before="UNTRUSTED_INPUT",
+            session_state_after="SECRET_TAINT",
+            server_name="https://fetch.example.test/mcp?secret=abc",
+            transport="http",
+        )
+        database.record_decision(
+            "siem-session",
+            "read_file",
+            "ALLOW",
+            "Read ok.",
+            "CLEAN",
+            server_name="filesystem",
+            transport="stdio",
+        )
+
+    assert sink_path.is_file()
+    if sys.platform != "win32":
+        assert (sink_path.stat().st_mode & 0o777) == 0o600
+
+    lines = sink_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    first = json.loads(lines[0])
+    assert set(first.keys()) == {
+        "timestamp",
+        "session_id",
+        "server_name",
+        "transport",
+        "tool_name",
+        "decision",
+        "reason",
+        "session_state_before",
+        "session_state_after",
+        "event_hash",
+    }
+    assert first["timestamp"] == record.timestamp
+    assert first["session_id"] == "siem-session"
+    assert first["server_name"] == "https://fetch.example.test/mcp"
+    assert first["transport"] == "http"
+    assert first["tool_name"] == "fetch_web"
+    assert first["decision"] == "DENY"
+    assert first["session_state_before"] == "UNTRUSTED_INPUT"
+    assert first["session_state_after"] == "SECRET_TAINT"
+    assert first["event_hash"] == record.event_hash
+    assert "leak123" not in lines[0]
+    assert "tok-999" not in lines[0]
+    assert "abc" not in lines[0]
+    assert "Bearer [REDACTED]" in first["reason"]
+
+    if hasattr(os, "symlink"):
+        target = tmp_path / "victim.txt"
+        target.write_text("do-not-overwrite", encoding="utf-8")
+        symlink_sink = tmp_path / "symlink.jsonl"
+        os.symlink(target, symlink_sink)
+        with AuditDB(tmp_path / "sym-siem.sqlite3", jsonl_sink_path=symlink_sink) as sym_db:
+            with pytest.raises(PermissionError):
+                sym_db.record_decision(
+                    "s", "tool", "ALLOW", "ok", "CLEAN"
+                )
+        assert target.read_text(encoding="utf-8") == "do-not-overwrite"

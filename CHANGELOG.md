@@ -5,6 +5,25 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 ## [Unreleased]
 
 ### Eklenenler
+- **Denetim kayıtları için JSON/CSV dışa aktarma (`intentguard audit export` & `/api/audit/export`):**
+  `AuditDB.query_decisions(limit, decision, server_name, since, until)` ve yeni
+  `src/intentguard/storage/audit_export.py` modülü eklendi. `intentguard audit export`
+  komutu (`--format json|csv`, `--output`, `--limit`, `--decision`, `--server-name`,
+  `--since`, `--until`) ile Dashboard `GET /api/audit/export` ucu ve Denetim Geçmişi
+  sekmesindeki `JSON İndir` / `CSV İndir` düğmeleri eklendi. Tüm dışa aktarımlar
+  `redact_sensitive_data()` uygular; CSV çıktısı RFC 4180 uyumludur ve `=`, `+`,
+  `-`, `@`, `\t`, `\r` önekli hücrelere karşı formül enjeksiyonu koruması (`'`)
+  sağlar. Dashboard indirmeleri `X-IntentGuard-Token` başlığı ile `Blob` üzerinden
+  yapılır ve token URL query'ye yazılmaz.
+- **Opsiyonel yapılandırılmış JSONL SIEM dosya sink'i (`--audit-jsonl`):**
+  `AuditDB(..., jsonl_sink_path=...)` ile `wrap`, `proxy` ve `dashboard`
+  komutlarına `--audit-jsonl PATH` desteği eklendi. Her karar sonrasında
+  `redact_sensitive_data()` uygulanmış tek satır JSON (`timestamp`, `session_id`,
+  `server_name`, `transport`, `tool_name`, `decision`, `reason`,
+  `session_state_before`, `session_state_after`, `event_hash`) eklenir (`0600`
+  dosya izni, `O_NOFOLLOW` sembolik bağ reddi). Çalışma alanı içindeki aktif
+  `jsonl_sink_path` yolu `PolicyEngine._is_no_access_path()` tarafından ajan
+  erişimine kapatılır.
 - **Politika doğrulama ve kuru çalıştırma CLI komutları (`intentguard policy check` / `explain`):**
   `src/intentguard/policy_cli.py` ve `cli.py` üzerinden YAML söz dizimi, Pydantic
   şeması (`extra="forbid"`) ve hijyen uyarılarını (`*token*` gibi aşırı geniş

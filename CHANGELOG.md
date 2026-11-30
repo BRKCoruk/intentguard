@@ -39,6 +39,12 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
   `[tool.setuptools.package-data]` listesine `hitl/static/*.html` eklendi.
 
 ### Düzeltilenler
+- **Windows `$HOME` ters eğik çizgi kaçış hatası ve sürücü yolu çıkarımı:**
+  `PolicyEngine._expand_shell_path_vars()` içindeki `_HOME_VAR_RE.sub` çağrısı
+  Windows `C:\Users\...` yollarında `re.error: bad escape \U` hatasını önlemek
+  için lambda değiştirmeye alındı; `shell_guard.analyze_command()` ham Windows
+  sürücü yollarını (`C:\...`, tırnaklı ve tırnaksız) `extracted_paths` içine
+  koruyarak çıkarır.
 - **HTTP/SSE oturum TTL, LRU kapasite sınırı ve kopan SSE akışı temizliği:**
   `create_http_proxy_app` içine `session_ttl_seconds: float = 3600.0` ve
   `max_sessions: int = 256` parametreleri eklendi. Her Streamable HTTP ve

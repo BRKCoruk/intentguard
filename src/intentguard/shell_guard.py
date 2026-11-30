@@ -289,6 +289,12 @@ _EMBEDDED_PROTECTED_QUOTED_RE = re.compile(
 _EMBEDDED_PROTECTED_PATH_RE = re.compile(
     r"""(?:[A-Za-z]:[/\\]|~[/\\]|/)?(?:[A-Za-z0-9_.*?-]+[/\\])*(?:\.intentguard|policies)(?:[/\\][A-Za-z0-9_.*?-]+)*|(?:[A-Za-z]:[/\\]|~[/\\]|/)?(?:[A-Za-z0-9_.*?-]+[/\\])*(?:dashboard\.token|audit\.sqlite3[A-Za-z0-9_.*?-]*)"""
 )
+_WINDOWS_DRIVE_QUOTED_RE = re.compile(
+    r"""(["'])([A-Za-z]:\\[^"']+)\1"""
+)
+_WINDOWS_DRIVE_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])([A-Za-z]:\\[^\s"'|&;<>()]+)"""
+)
 _BRACE_RANGE_RE = re.compile(
     r"^(?:(-?\d+)\.\.(-?\d+)|([A-Za-z])\.\.([A-Za-z]))$"
 )
@@ -818,6 +824,10 @@ def analyze_command(
                     _add_unique(paths, quoted_match)
                 for match in _EMBEDDED_PROTECTED_PATH_RE.findall(arg):
                     _add_unique(paths, match)
+    for _, quoted_win_path in _WINDOWS_DRIVE_QUOTED_RE.findall(command):
+        _add_unique(paths, _normalize_path_argument(quoted_win_path))
+    for win_path in _WINDOWS_DRIVE_PATH_RE.findall(command):
+        _add_unique(paths, _normalize_path_argument(win_path))
 
     # Extract script/executable paths passed to interpreters and shells.
     for cmd_idx in sorted(command_positions):

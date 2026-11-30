@@ -1,19 +1,26 @@
 # IntentGuard
 
 [![PyPI](https://img.shields.io/pypi/v/intentguard-mcp?v=0.5.0)](https://pypi.org/project/intentguard-mcp/)
+[![CI](https://github.com/BRKCoruk/intentguard/actions/workflows/ci.yml/badge.svg)](https://github.com/BRKCoruk/intentguard/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-6A5ACD)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 IntentGuard, AI ajanları ile Model Context Protocol (MCP) sunucuları arasında
-çalışan yerel bir güvenlik vekilidir. `stdio`, Streamable HTTP (`/mcp`) ve
-Legacy HTTP+SSE (`/sse` + `/messages`) trafiğini aynı politika çekirdeğinde
-denetler; oturum kapsamlı taint takibi uygular ve araç çağrılarını
+çalışan yerel ve deterministik bir güvenlik vekilidir. `stdio`, Streamable HTTP
+(`/mcp`) ve Legacy HTTP+SSE (`/sse` + `/messages`) trafiğini aynı politika
+çekirdeğinde denetler; oturum kapsamlı taint takibi uygular ve araç çağrılarını
 `ALLOW`, `ASK_USER` veya `DENY` olarak değerlendirir.
 
-**v0.4.0** bu ortak denetim çekirdeğini yerel stdio ve uzak HTTP/SSE
-sunucularına taşır; uzak uç noktalar `intentguard install` ile loopback
-proxy'lerine yönlendirilebilir.
+**Hızlı Gezinti:** [Tehdit Modeli](#tehdit-modeli-neden-intentguard) · [Özellikler](#özellikler) · [Mimari](#mimari) · [Hızlı Başlangıç](#hızlı-başlangıç) · [Güvenlik Politikası](#güvenlik-politikası) · [CHANGELOG](CHANGELOG.md) · [SECURITY](SECURITY.md)
+
+### v0.5.0 Öne Çıkanlar
+
+- **`SECRET_TAINT` kabuk allowlist ve kapsamlı yol analizi:** `shell_guard.secret_taint_mode: allowlist` varsayılanı, yorumlayıcı bayrak çözümleme, brace/`$HOME`/glob genişletme ve taint altında yazılan kirli artifact'ların yürütülmesini engelleme.
+- **Gelişmiş sır tarama ve çapraz sunucu canary paylaşımı:** Desen tabanlı `secret_scanner`, yapısal hassas dosya ayrıştırıcısı ve tuzlanmış tek yönlü HMAC-SHA256 özetleriyle (`shared_canaries`) sunucular arası sızdırma engelleme.
+- **`tool_guard` politikası ve MCP `annotations` denetimi:** `openWorldHint`, `destructiveHint` ve `readOnlyHint` ipuçlarının güvenli varsayılanlarla politika motoruna bağlanması.
+- **Öz-koruma ve paylaşılan Web HITL Dashboard:** `no_access_paths` ile politika, audit DB, `dashboard.token` ve `canary.salt` erişim yasağı; `request_hash` bağlı onaylar ve çoklu MCP sunucusu için `--dashboard` / `--dashboard-connect` / `install --dashboard`.
+- **Sertleştirilmiş MCP Proxy & Sürüm Altyapısı:** JSON-RPC 2.0 batch fail-closed reddi (`-32600`), TTL/LRU sınırlı HTTP/SSE oturumları, sentetik `-32001` upstream hata dönüşü, çoklu platform CI (Linux/macOS/Windows), paket içi ayrı `dashboard.html` ve [`SECURITY.md`](SECURITY.md).
 
 ## Tehdit Modeli: Neden IntentGuard?
 

@@ -786,3 +786,34 @@ def test_absolute_embedded_policy_and_powershell_noninteractive(tmp_path: Path) 
         scope="quoted-space",
     )
     assert d_quoted_space == Decision.DENY
+
+
+def test_windows_backslash_home_and_drive_paths_do_not_crash_or_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", r"C:\Users\runneradmin")
+    engine = _engine(tmp_path)
+
+    decision_readme, _ = _evaluate(engine, "bash", "cat README.md", scope="win-home")
+    assert decision_readme == Decision.ALLOW
+
+    decision_home_env, _ = _evaluate(
+        engine, "bash", "cat $HOME/.env", scope="win-home-env"
+    )
+    assert decision_home_env == Decision.ASK_USER
+
+    unquoted_win = analyze_command(
+        r"cat C:\Users\runneradmin\.intentguard\run\abc123\dashboard.token"
+    )
+    assert (
+        r"C:\Users\runneradmin\.intentguard\run\abc123\dashboard.token"
+        in unquoted_win.extracted_paths
+    )
+
+    quoted_win = analyze_command(
+        r'cat "C:\Users\runner admin\policies\default_policy.yaml"'
+    )
+    assert (
+        r"C:\Users\runner admin\policies\default_policy.yaml"
+        in quoted_win.extracted_paths
+    )

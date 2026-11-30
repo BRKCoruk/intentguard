@@ -725,7 +725,7 @@ class PolicyEngine:
         has_home_assignment = bool(_HOME_ASSIGN_RE.search(command))
         home_value = os.environ.get("HOME") or str(Path.home())
         if not has_home_assignment:
-            expanded = _HOME_VAR_RE.sub(home_value, expanded)
+            expanded = _HOME_VAR_RE.sub(lambda _match: home_value, expanded)
         if expanded == "~":
             expanded = home_value
         elif expanded.startswith(("~/", "~\\")):

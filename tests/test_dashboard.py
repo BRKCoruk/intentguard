@@ -932,7 +932,12 @@ def test_dashboard_token_stored_outside_workspace_and_rotated_on_start(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     runtime_dir = tmp_path / "runtime"
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(runtime_dir))
+        expected_runtime_root = (runtime_dir / ".intentguard" / "run").resolve()
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        expected_runtime_root = (runtime_dir / "intentguard").resolve()
     monkeypatch.chdir(workspace)
     database_path = workspace / ".intentguard" / "audit.sqlite3"
 
@@ -948,7 +953,7 @@ def test_dashboard_token_stored_outside_workspace_and_rotated_on_start(
             token_path = server.token_path
             assert not (workspace / ".intentguard" / "dashboard.token").exists()
             assert token_path.is_file()
-            assert token_path.parent.parent == (runtime_dir / "intentguard").resolve()
+            assert token_path.parent.parent == expected_runtime_root
             assert workspace not in token_path.parents
             assert token_path.read_text(encoding="utf-8") == first_token
             if sys.platform != "win32":

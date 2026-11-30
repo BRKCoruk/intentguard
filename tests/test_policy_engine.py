@@ -225,8 +225,12 @@ def test_no_access_paths_denies_reads_writes_and_shell_for_token_and_audit_paths
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime_dir = tmp_path / "runtime"
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
-    token_dir = runtime_dir / "intentguard" / "testworkspace"
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(runtime_dir))
+        token_dir = runtime_dir / ".intentguard" / "run" / "testworkspace"
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        token_dir = runtime_dir / "intentguard" / "testworkspace"
     token_file = token_dir / "dashboard.token"
     audit_db = tmp_path / ".intentguard" / "audit.sqlite3"
     custom_audit_db = tmp_path / "custom_audit.sqlite3"
@@ -710,7 +714,10 @@ def test_readonly_hint_never_relaxes_security_rules_and_canary_salt_is_no_access
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime_dir = tmp_path / "runtime"
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(runtime_dir))
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
     db_path = tmp_path / ".intentguard" / "audit.sqlite3"
     db_path.parent.mkdir(parents=True)
     db_path.write_text("", encoding="utf-8")

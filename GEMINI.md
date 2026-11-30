@@ -31,3 +31,11 @@ IntentGuard (`intentguard-mcp`), AI ajanları ile MCP sunucuları arasında çal
 
 ## Bitirirken
 Değiştirilen dosyaların, çalıştırılan test komutunun ve sonucunun, bilinen sınırların kısa bir özetini ver.
+
+## Git Kapanış Akışı ("main'e al ve push et" dendiğinde)
+Kullanıcı "main'e al ve push et" (veya "kapat ve push et") dediğinde şu sırayı izle:
+1. `git status` kontrol et; ilgisiz/geçici dosya yoksa mevcut dalda Conventional Commit at.
+2. `main` dalına geçip aktif özellik dalını `--no-ff` veya fast-forward ile birleştir; merge çakışması olursa dur.
+3. `cmp -s policies/default_policy.yaml src/intentguard/policies/default_policy.yaml` ve `.venv/bin/pytest -q` doğrulamasını çalıştır; hata varsa push yapma.
+4. `git push origin main` çalıştır (asla `--force` kullanma).
+5. Push başarılıysa birleştirilmiş yerel dalı yalnızca `git branch -d` ile temizle ve son 3 commit özetini göster.

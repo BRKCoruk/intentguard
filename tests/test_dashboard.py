@@ -18,7 +18,9 @@ from intentguard.hitl.dashboard import (
     DashboardApprovalClient,
     DashboardHub,
     DashboardServer,
+    DashboardUnavailable,
     _DASHBOARD_HTML,
+    acquire_dashboard,
     build_decision_brief,
 )
 from intentguard.proxy.interceptor import MCPInterceptor
@@ -1148,3 +1150,378 @@ def test_approval_decision_is_bound_to_call_digest(
             await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_shared_dashboard_attach_preserves_token_and_forwards_events_and_approvals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    database_path = tmp_path / ".intentguard" / "audit.sqlite3"
+    with socket.socket() as port_socket:
+        port_socket.bind(("127.0.0.1", 0))
+        port = port_socket.getsockname()[1]
+
+    async def scenario() -> None:
+        conn1 = await acquire_dashboard(database_path, port, workspace=tmp_path)
+        assert conn1.owns_server is True
+        assert conn1.server is not None
+        token_path = conn1.server.token_path
+        original_token = conn1.server.hub.csrf_token
+        assert token_path.read_text(encoding="utf-8") == original_token
+
+        conn2 = await acquire_dashboard(database_path, port, workspace=tmp_path)
+        conn3 = await acquire_dashboard(
+            database_path, port, workspace=tmp_path, connect_only=True
+        )
+        try:
+            assert conn2.owns_server is False
+            assert conn2.server is None
+            assert conn3.owns_server is False
+            assert conn3.server is None
+            assert token_path.read_text(encoding="utf-8") == original_token
+
+            await conn2.event_publisher(
+                {"type": "session", "session_id": "secondary-2", "state": "CLEAN"}
+            )
+            await conn3.event_publisher(
+                {
+                    "type": "session",
+                    "session_id": "secondary-3",
+                    "state": "UNTRUSTED_INPUT",
+                }
+            )
+            await conn2.event_publisher(
+                {
+                    "type": "decision",
+                    "session_id": "secondary-2",
+                    "tool_name": "read_file",
+                    "decision": "SECRET_DETECTED",
+                    "reason": "Secret pattern detected.",
+                    "state": "SECRET_TAINT",
+                }
+            )
+
+            headers = {"X-IntentGuard-Token": original_token}
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}"
+            ) as client:
+                sessions = (await client.get("/api/state", headers=headers)).json()[
+                    "sessions"
+                ]
+                assert {s["session_id"]: s["state"] for s in sessions} == {
+                    "secondary-2": "SECRET_TAINT",
+                    "secondary-3": "UNTRUSTED_INPUT",
+                }
+
+                # record_audit=False by default on acquire_dashboard avoids duplicate audit rows
+                audit_rows = (
+                    await client.get(
+                        "/api/audit",
+                        params={"decision": "SECRET_DETECTED"},
+                        headers=headers,
+                    )
+                ).json()["events"]
+                assert audit_rows == []
+
+                approval_task = asyncio.create_task(
+                    conn2.approval_client.request_approval(
+                        {
+                            "approval_id": "shared-approval-001",
+                            "session_id": "secondary-2",
+                            "tool_name": "fetch",
+                            "arguments": {"url": "https://example.invalid"},
+                            "taint_state": "SECRET_TAINT",
+                            "reason": "External access requires approval.",
+                            "timeout_sec": 10,
+                        }
+                    )
+                )
+                pending: list[dict[str, object]] = []
+                for _ in range(50):
+                    pending = (
+                        await client.get("/api/approvals", headers=headers)
+                    ).json()["approvals"]
+                    if pending:
+                        break
+                    await asyncio.sleep(0.02)
+                assert len(pending) == 1
+                decided = await client.post(
+                    f"/api/approvals/{pending[0]['approval_id']}/decision",
+                    json={
+                        "decision": "ALLOW_ONCE",
+                        "request_hash": pending[0]["request_hash"],
+                    },
+                    headers=headers,
+                )
+                assert decided.status_code == 200
+                approval_result = await approval_task
+                assert approval_result.decision == "ALLOW_ONCE"
+        finally:
+            await conn2.close()
+            await conn3.close()
+
+        # Secondary close must NOT delete or overwrite the primary dashboard's token
+        assert token_path.is_file()
+        assert token_path.read_text(encoding="utf-8") == original_token
+
+        await conn1.close()
+        assert not token_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_connect_rejects_foreign_http_services_without_leaking_token(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    sentinel_token = "sentinel-secret-do-not-leak"
+    token_path = tmp_path / "dashboard.token"
+    token_path.write_text(sentinel_token, encoding="utf-8")
+    database_path = tmp_path / "foreign-check.sqlite3"
+
+    def run_foreign_case(status_code: int, headers_to_send: dict[str, str], body: bytes) -> None:
+        observed_headers: list[dict[str, str]] = []
+
+        class ForeignHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                observed_headers.append(
+                    {key.lower(): value for key, value in self.headers.items()}
+                )
+                self.send_response(status_code)
+                for key, value in headers_to_send.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        httpd = HTTPServer(("127.0.0.1", 0), ForeignHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            async def check() -> None:
+                with pytest.raises(DashboardUnavailable):
+                    await DashboardApprovalClient.connect(port, token_path=token_path)
+                with pytest.raises(DashboardUnavailable):
+                    await acquire_dashboard(
+                        database_path,
+                        port,
+                        token_path=token_path,
+                        connect_only=True,
+                    )
+                with pytest.raises(DashboardUnavailable):
+                    await acquire_dashboard(
+                        database_path,
+                        port,
+                        token_path=token_path,
+                        connect_only=False,
+                    )
+
+            asyncio.run(check())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
+        assert observed_headers, "Expected preflight probe to reach foreign server."
+        for request_headers in observed_headers:
+            assert sentinel_token not in repr(request_headers)
+            assert "x-intentguard-token" not in request_headers
+            assert "authorization" not in request_headers
+        assert token_path.read_text(encoding="utf-8") == sentinel_token
+
+    run_foreign_case(200, {"Content-Type": "application/json"}, b'{"sessions": []}')
+    run_foreign_case(403, {"Content-Type": "application/json"}, b'{"error": "forbidden"}')
+    run_foreign_case(404, {"Content-Type": "text/plain"}, b"Not Found")
+    run_foreign_case(302, {"Location": "http://example.invalid/steal"}, b"")
+
+
+def test_dashboard_connect_rejects_non_http_service_and_missing_or_empty_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    # Raw TCP listener returning invalid HTTP status line (BadStatusLine)
+    with socket.socket() as srv_sock:
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(5)
+        bad_port = srv_sock.getsockname()[1]
+        stop_flag = threading.Event()
+
+        def serve_garbage() -> None:
+            srv_sock.settimeout(0.1)
+            while not stop_flag.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.recv(1024)
+                    conn.sendall(b"NOT_HTTP_GARBAGE\r\n\r\n")
+
+        thread = threading.Thread(target=serve_garbage, daemon=True)
+        thread.start()
+        try:
+            async def check_garbage() -> None:
+                with pytest.raises(DashboardUnavailable):
+                    await DashboardApprovalClient.connect(
+                        bad_port, token_path=tmp_path / "missing.token"
+                    )
+                with pytest.raises(DashboardUnavailable):
+                    await acquire_dashboard(
+                        tmp_path / "garbage.sqlite3",
+                        bad_port,
+                        token_path=tmp_path / "missing.token",
+                        connect_only=False,
+                    )
+
+            asyncio.run(check_garbage())
+        finally:
+            stop_flag.set()
+            thread.join(timeout=2)
+
+    async def check_tokens_and_proxy_env() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "token-edge.sqlite3", port=port)
+        await server.start()
+        try:
+            # Missing token file -> DashboardUnavailable
+            with pytest.raises(DashboardUnavailable):
+                await DashboardApprovalClient.connect(
+                    port, token_path=tmp_path / "does-not-exist.token"
+                )
+            # Whitespace-only token file -> DashboardUnavailable
+            blank_token = tmp_path / "blank.token"
+            blank_token.write_text("   \n\t ", encoding="utf-8")
+            with pytest.raises(DashboardUnavailable):
+                await DashboardApprovalClient.connect(port, token_path=blank_token)
+
+            # HTTP_PROXY / ALL_PROXY env vars must be ignored for loopback connections
+            monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+            monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+            monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+            client = await DashboardApprovalClient.connect(
+                port, token_path=server.token_path
+            )
+            assert client.csrf_token == server.hub.csrf_token
+        finally:
+            await server.stop()
+
+    asyncio.run(check_tokens_and_proxy_env())
+
+
+def test_dashboard_approval_client_fails_closed_when_dashboard_stops(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "drop-mid-wait.sqlite3", port=port)
+        await server.start()
+        client = await DashboardApprovalClient.connect(
+            port, token_path=server.token_path, timeout_sec=5
+        )
+        request_task = asyncio.create_task(
+            client.request_approval(
+                {
+                    "approval_id": "drop-wait-001",
+                    "session_id": "drop-session",
+                    "tool_name": "fetch",
+                    "arguments": {"url": "https://example.invalid"},
+                    "taint_state": "CLEAN",
+                    "reason": "External access requires approval.",
+                    "timeout_sec": 10,
+                }
+            )
+        )
+        for _ in range(50):
+            if server.hub.pending_approvals():
+                break
+            await asyncio.sleep(0.02)
+        await server.stop()
+        result = await request_task
+        assert result.decision == "DENY"
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_connect_rejects_wrong_token_on_real_dashboard(tmp_path: Path) -> None:
+    wrong_token_path = tmp_path / "wrong.token"
+    wrong_token_path.write_text("definitely-wrong-token", encoding="utf-8")
+
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "wrong-token.sqlite3", port=port)
+        await server.start()
+        try:
+            with pytest.raises(DashboardUnavailable):
+                await DashboardApprovalClient.connect(port, token_path=wrong_token_path)
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_api_events_accepts_secret_detected_decision(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        server = DashboardServer(tmp_path / "secret-detected.sqlite3", port=port)
+        await server.start()
+        client = await DashboardApprovalClient.connect(
+            port, token_path=server.token_path
+        )
+        headers = {"X-IntentGuard-Token": server.hub.csrf_token}
+        try:
+            await client.publish_event(
+                {
+                    "type": "decision",
+                    "session_id": "canary-session",
+                    "server_name": "filesystem",
+                    "tool_name": "read_file",
+                    "decision": "SECRET_DETECTED",
+                    "reason": "Secret pattern 'aws_access_key' detected in response.",
+                    "state": "SECRET_TAINT",
+                }
+            )
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}"
+            ) as http:
+                audit_events = (
+                    await http.get(
+                        "/api/audit",
+                        params={"decision": "SECRET_DETECTED"},
+                        headers=headers,
+                    )
+                ).json()["events"]
+                recent_events = (
+                    await http.get("/api/events", headers=headers)
+                ).json()["events"]
+            assert len(audit_events) == 1
+            assert audit_events[0]["decision"] == "SECRET_DETECTED"
+            assert recent_events[0]["decision"] == "SECRET_DETECTED"
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_ui_supports_secret_detected_and_turkish_empty_states() -> None:
+    assert "<option>SECRET_DETECTED</option>" in _DASHBOARD_HTML
+    assert ".SECRET_DETECTED" in _DASHBOARD_HTML
+    assert "No active sessions" not in _DASHBOARD_HTML
+    assert "No policy events yet" not in _DASHBOARD_HTML
+    assert "Etkin oturum yok" in _DASHBOARD_HTML
+    assert "Henüz politika olayı yok" in _DASHBOARD_HTML

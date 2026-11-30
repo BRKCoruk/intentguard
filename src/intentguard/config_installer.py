@@ -20,6 +20,7 @@ def install_config(
     intentguard_bin: str = "intentguard",
     proxy_port: int = 8766,
     proxy_commands: list[str] | None = None,
+    dashboard_port: int | None = None,
 ) -> int:
     """Wrap stdio servers and route remote HTTP servers through local proxies."""
     path = Path(config_path)
@@ -27,6 +28,8 @@ def install_config(
         raise ValueError("The IntentGuard executable command cannot be empty.")
     if not 0 < proxy_port < 65536:
         raise ValueError("The proxy starting port must be between 1 and 65535.")
+    if dashboard_port is not None and not 0 < dashboard_port < 65536:
+        raise ValueError("The dashboard port must be between 1 and 65535.")
     content = path.read_text(encoding="utf-8")
     config = _load_object(content, path)
     backup_path = Path(f"{path}.bak")
@@ -52,6 +55,8 @@ def install_config(
         and (local_proxy := _local_proxy_url(entry["url"])) is not None
         for port, _ in [local_proxy]
     }
+    if dashboard_port is not None:
+        used_ports.add(dashboard_port)
     next_port = proxy_port
     changed = 0
     for collection_name, servers in _server_collections(config):
@@ -69,6 +74,8 @@ def install_config(
                     continue
 
                 wrapper_args = ["wrap", "--server-name", server_name]
+                if dashboard_port is not None:
+                    wrapper_args.extend(["--dashboard", str(dashboard_port)])
                 if policy_path is not None:
                     wrapper_args.extend(["--policy", str(policy_path)])
                 if database_path is not None:
@@ -85,6 +92,12 @@ def install_config(
             backup_entry = backup_servers.get(collection_name, {}).get(server_name)
             existing_proxy = _local_proxy_url(remote_url)
             if existing_proxy is not None:
+                port, _ = existing_proxy
+                if dashboard_port is not None and port == dashboard_port:
+                    raise ValueError(
+                        f"Existing local proxy port {port} for '{server_name}' "
+                        f"conflicts with --dashboard {dashboard_port}."
+                    )
                 if (
                     proxy_commands is not None
                     and isinstance(backup_entry, dict)
@@ -92,7 +105,6 @@ def install_config(
                 ):
                     original_endpoint = _remote_endpoint(backup_entry["url"])
                     if original_endpoint is not None:
-                        port, _ = existing_proxy
                         proxy_commands.append(
                             _proxy_command(
                                 backup_entry["url"],
@@ -100,6 +112,7 @@ def install_config(
                                 policy_path,
                                 database_path,
                                 original_endpoint[1],
+                                dashboard_port=dashboard_port,
                             )
                         )
                 continue
@@ -118,7 +131,14 @@ def install_config(
             entry["url"] = f"http://127.0.0.1:{port}{local_path}"
             if proxy_commands is not None:
                 proxy_commands.append(
-                    _proxy_command(remote_url, port, policy_path, database_path, hostname)
+                    _proxy_command(
+                        remote_url,
+                        port,
+                        policy_path,
+                        database_path,
+                        hostname,
+                        dashboard_port=dashboard_port,
+                    )
                 )
             changed += 1
 
@@ -307,6 +327,8 @@ def _proxy_command(
     policy_path: str | Path | None,
     database_path: str | Path | None,
     allowed_host: str | None = None,
+    *,
+    dashboard_port: int | None = None,
 ) -> str:
     quoted_target = '"' + target_url.replace('"', '\\"') + '"'
     command = (
@@ -315,6 +337,8 @@ def _proxy_command(
     )
     if allowed_host is not None:
         command += f" --allowed-upstream {allowed_host}"
+    if dashboard_port is not None:
+        command += f" --dashboard {dashboard_port}"
     if policy_path is not None:
         command += f' --policy "{policy_path}"'
     if database_path is not None:

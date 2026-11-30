@@ -152,3 +152,93 @@ def test_install_uninstall_routes_remote_transports_idempotently(
     assert uninstall_config(config_path) == 2
     assert json.loads(config_path.read_text(encoding="utf-8")) == original
     assert uninstall_config(config_path) == 0
+
+
+@pytest.mark.parametrize("collection", ["mcpServers", "servers"])
+def test_install_with_dashboard_adds_flag_to_stdio_and_proxy_commands_and_uninstalls(
+    tmp_path: Path, collection: str
+) -> None:
+    config_path = tmp_path / "dashboard-config.json"
+    original = {
+        collection: {
+            "filesystem": {
+                "type": "stdio",
+                "command": "node",
+                "args": ["server.js"],
+            },
+            "remote": {
+                "type": "http",
+                "url": "https://mcp.example.test/mcp",
+            },
+        }
+    }
+    config_path.write_text(
+        json.dumps(original, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    commands: list[str] = []
+    changed = install_config(
+        config_path,
+        dashboard_port=8765,
+        proxy_port=8765,
+        proxy_commands=commands,
+    )
+    assert changed == 2
+    installed = json.loads(config_path.read_text(encoding="utf-8"))
+    stdio_args = installed[collection]["filesystem"]["args"]
+    sep = stdio_args.index("--")
+    assert stdio_args[:sep] == [
+        "wrap",
+        "--server-name",
+        "filesystem",
+        "--dashboard",
+        "8765",
+    ]
+    assert installed[collection]["remote"]["url"] == "http://127.0.0.1:8766/mcp"
+    assert len(commands) == 1
+    assert "--listen 127.0.0.1:8766" in commands[0]
+    assert "--dashboard 8765" in commands[0]
+
+    repeated_commands: list[str] = []
+    assert (
+        install_config(
+            config_path,
+            dashboard_port=8765,
+            proxy_port=8765,
+            proxy_commands=repeated_commands,
+        )
+        == 0
+    )
+    assert len(repeated_commands) == 1
+    assert "--dashboard 8765" in repeated_commands[0]
+
+    assert uninstall_config(config_path) == 2
+    assert json.loads(config_path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.parametrize("bad_port", [0, -1, 65536])
+def test_install_rejects_invalid_dashboard_port(tmp_path: Path, bad_port: int) -> None:
+    config_path = tmp_path / "bad-dashboard-port.json"
+    config_path.write_text('{"mcpServers": {}}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        install_config(config_path, dashboard_port=bad_port)
+
+
+def test_install_rejects_dashboard_port_conflicting_with_existing_proxy(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "conflict-dashboard-port.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "remote": {"type": "http", "url": "https://mcp.example.test/mcp"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert install_config(config_path, proxy_port=8765) == 1
+    with pytest.raises(ValueError, match="conflicts with --dashboard 8765"):
+        install_config(config_path, dashboard_port=8765, proxy_commands=[])

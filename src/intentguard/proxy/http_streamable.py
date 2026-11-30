@@ -5,7 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import uuid
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -219,6 +219,7 @@ def create_http_proxy_app(
     dashboard_approval: DashboardApprovalRequester | None = None,
     allowed_upstream: Iterable[str] | None = None,
     upstream_client: httpx.AsyncClient | None = None,
+    event_publisher: Callable[[dict[str, object]], Awaitable[None]] | None = None,
 ) -> Starlette:
     """Create a Streamable HTTP app; an injected client is useful for ASGI tests."""
     target_url = _validate_target(target_url, allowed_upstream)
@@ -263,6 +264,7 @@ def create_http_proxy_app(
             provenance,
             scope,
             prompt=_DenyWithoutDashboard(),
+            event_publisher=event_publisher,
             dashboard_approval=dashboard_approval,
             server_id=server_id,
             server_name=stable_server_name,

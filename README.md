@@ -109,10 +109,15 @@ ham yanıt ve sır içeriği kaydedilmez. Son araç etkinlikleri sunucu adı, ka
 taint seviyesi ve zaman damgasıyla sorgulanabilir.
 
 İsteğe bağlı `--server-name` ile sunucu için okunabilir bir ad belirtebilirsiniz;
-verilmezse hedef komut veya betikten türetilir:
+verilmezse hedef komut veya betikten türetilir. Aynı `--dashboard [PORT]`
+parametresiyle başlatılan birden fazla `wrap` veya `proxy` süreci ortak bir
+yerel dashboard'u paylaşabilir; ayrıca `--dashboard-connect [PORT]` yalnızca
+hâlihazırda çalışan doğrulanmış bir dashboard'a bağlanır (yoksa güvenli biçimde
+hata verir):
 
 ```console
 intentguard wrap --server-name filesystem --dashboard 8765 -- <mcp-server-komutu> [argümanlar...]
+intentguard wrap --server-name github --dashboard-connect 8765 -- <mcp-server-komutu> [argümanlar...]
 ```
 
 ### Shell & CLI Guard
@@ -159,9 +164,10 @@ neden gösterilir.
 
 Risk ve transport rozetleri, üç parçalı insan dili özeti, kritik parametreler
 ve son beş etkinliğin oturum zaman çizelgesi onay kararını destekler.
-Filtrelenebilir Denetim Geçmişi sekmesi karar ve sunucu adına göre arama sunar;
-sunucu adının yanında `STDIO`, `HTTP` veya `SSE` rozetini gösterir. Yüksek riskli
-izinlerde yanlış tıklamayı önlemek için iki adımlı onay ister.
+Filtrelenebilir Denetim Geçmişi sekmesi karar (`SECRET_DETECTED` dahil) ve sunucu
+adına göre arama sunar; sunucu adının yanında `STDIO`, `HTTP` veya `SSE`
+rozetini gösterir. Yüksek riskli izinlerde yanlış tıklamayı önlemek için iki
+adımlı onay ister.
 
 ### Yapılandırma otomasyonu ve audit doğrulaması
 
@@ -169,13 +175,18 @@ izinlerde yanlış tıklamayı önlemek için iki adımlı onay ister.
 (`mcpServers`) ve VS Code (`servers`) JSON yapılandırmalarını yedekleyip
 sarmalar veya geri yükler. Yerel `command` tanımları `intentguard wrap` ile
 korunur; uzak `/mcp` ve `/sse` URL'leri benzersiz `127.0.0.1` portlarına
-yönlendirilir. Kurulum, her uzak sunucu için çalıştırılması gereken `proxy`
-komutlarını listeler; `uninstall` URL'leri `.bak` yedeğinden geri yükler.
+yönlendirilir. İsteğe bağlı `--dashboard [PORT]` seçeneği verildiğinde hem
+sarmalanan `wrap` argümanlarına hem de yazdırılan `proxy` komutlarına
+`--dashboard <PORT>` eklenir; bu sayede VS Code / Claude Desktop gibi TTY
+bulunmayan istemcilerde `ASK_USER` kararları sessizce `DENY` olmak yerine Web
+HITL paneline yönlendirilir (uzak proxy portları dashboard portuyla çakışmaz).
+Kurulum, her uzak sunucu için çalıştırılması gereken `proxy` komutlarını
+listeler; `uninstall` URL'leri `.bak` yedeğinden geri yükler.
 `intentguard audit verify`, SQLite denetim kayıtlarının SHA-256 hash zincirini
 doğrular.
 
 ```console
-intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml
+intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml --dashboard 8765
 intentguard uninstall --config path/to/mcp.json
 intentguard audit verify --db .intentguard/audit.sqlite3
 ```
@@ -347,7 +358,11 @@ VS Code'un `intentguard` komutunu PATH üzerinden bulabildiğini doğrulayın:
 }
 ```
 
-Dashboard `127.0.0.1:8765` üzerinde dinler; portun boş olduğundan emin olun.
+Dashboard `127.0.0.1:8765` üzerinde dinler. Aynı portu kullanan sonraki `wrap`
+veya `proxy` süreçleri, portta çalışan doğrulanmış bir IntentGuard dashboard'u
+bulursa aynı `dashboard.token` ile ona istemci olarak bağlanır (kendi sunucusunu
+başlatmaz ve kapanırken token dosyasını silmez); yalnızca bağlanmak için
+`--dashboard-connect 8765` kullanılabilir.
 Bu yapılandırma örneği Node.js üzerinden filesystem MCP sunucusunu başlatır;
 npm paketini ilk çalıştırmada indirebilir. `intentguard` PATH'te değilse
 `command: "python"` ve `"-m", "intentguard.cli"` biçimini kullanabilir; tek
@@ -456,8 +471,14 @@ başlıklarına `403` döner. Dashboard token'ı çalışma alanı dışındaki 
 `$XDG_RUNTIME_DIR/intentguard/<workspace-hash>/dashboard.token` veya
 `~/.intentguard/run/<workspace-hash>/dashboard.token`, dizin `0700` ve dosya
 `0600` izinleriyle; Windows'ta kullanıcı profil dizini altında), her dashboard
-başlangıcında yenilenir ve `DashboardServer.stop()` çağrıldığında diskten
-silinir (`unlink(missing_ok=True)`). Ana sayfa, tüm `GET`/`POST /api/*` uçları
+başlangıcında yenilenir ve `DashboardServer.stop()` çağrıldığında yalnızca sahip olduğu token eşleşiyorsa
+diskten silinir. Birden fazla `wrap`/`proxy` süreci aynı dashboard portunu
+paylaşırken ikincil süreçler önce `http://127.0.0.1:<port>/api/state` ucunu
+tokensiz yoklayıp IntentGuard kimlik doğrulaması istediğini doğrular (HTTP
+yönlendirmeleri ve sistem vekili devre dışıdır; yetkisiz/yabancı bir servise
+token gönderilmez), ardından `dashboard.token` ile `200` yanıtını doğrulayarak
+`POST /api/events` ve HITL onay uçlarına bağlanır; ikincil süreçler kapandığında
+ortak `dashboard.token` dosyasına dokunmaz. Ana sayfa, tüm `GET`/`POST /api/*` uçları
 (`/api/state`, `/api/events`, `/api/audit`, `/api/approvals`, karar ve bekleme
 uçları) ile `/ws` WebSocket bağlantısı token doğrulaması (`Authorization: Bearer`
 veya `X-IntentGuard-Token`; sabit zamanlı `hmac.compare_digest` karşılaştırması)

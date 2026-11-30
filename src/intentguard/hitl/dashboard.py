@@ -3,24 +3,31 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+import errno
 import hashlib
 import hmac
-from html.parser import HTMLParser
+from http.client import HTTPException as HTTPClientException
 import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request as URLRequest, urlopen
+from urllib.request import (
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request as URLRequest,
+    build_opener,
+)
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -57,7 +64,7 @@ gap:12px}.session:first-child{border-top:0}.id{font-family:ui-monospace,monospac
 .badge{font-size:11px;font-weight:700;border-radius:999px;padding:4px 8px;white-space:nowrap}
 .transport{color:#c7d7f5;background:#26344f;letter-spacing:.04em}
 .CLEAN,.ALLOW,.ALLOW_ONCE,.DECLASSIFIED{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
-.SECRET_TAINT,.DENY,.DENIED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px minmax(100px,max-content) 1fr;
+.SECRET_TAINT,.DENY,.DENIED,.SECRET_DETECTED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px minmax(100px,max-content) 1fr;
 gap:12px;padding:11px 0;border-top:1px solid var(--line);align-items:start}.event:first-child{border-top:0}
 .reason,.muted{color:var(--muted);overflow-wrap:anywhere}.empty{color:var(--muted);padding:10px 0}
 .tabs{display:flex;gap:8px;margin-bottom:14px}.tab{background:#1b263d;color:var(--muted);border:1px solid var(--line)}
@@ -92,14 +99,14 @@ button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}
 <body><main>
 <header><h1>IntentGuard <span style="color:#6ca8ff">/</span> Runtime Monitor</h1>
 <div class="live"><span id="dot" class="dot"></span><span id="connection">Bağlanıyor</span></div></header>
-<nav class="tabs" aria-label="Dashboard sections">
+<nav class="tabs" aria-label="Panel bölümleri">
 <button type="button" class="tab active" data-tab="pending-panel">Bekleyen Onaylar</button>
 <button type="button" class="tab" data-tab="audit-panel">Denetim Geçmişi (Audit Log)</button></nav>
 <section id="pending-panel" class="tab-panel panel pending"><h2>Bekleyen Onaylar</h2>
 <div id="approvals" class="empty">Bekleyen onay yok</div></section>
 <section id="audit-panel" class="tab-panel panel pending" hidden><h2>Denetim Geçmişi (Audit Log)</h2>
 <div class="filters"><select id="audit-decision" aria-label="Karara göre filtrele">
-<option value="">Tüm kararlar</option><option>DENY</option><option>DENIED</option><option>ASK_USER</option>
+<option value="">Tüm kararlar</option><option>DENY</option><option>DENIED</option><option>SECRET_DETECTED</option><option>ASK_USER</option>
 <option>ALLOW</option><option>ALLOW_ONCE</option><option>DECLASSIFIED</option>
 <option>TOOL_SCHEMA_DRIFT</option><option>TOOL_SCHEMA_DRIFT_DENIED</option>
 <option>TOOL_SCHEMA_REPINNED</option><option>APPROVE_REPIN</option></select>
@@ -118,15 +125,15 @@ const timers=new Map();
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n}
 function transportBadge(value){const transport=String(value||'stdio').toLowerCase();
  return el('span',`badge transport transport-${transport}`,transport.toUpperCase())}
-function showSessions(items){sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty','No active sessions'));return}
+function showSessions(items){sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty','Etkin oturum yok'));return}
  for(const s of items){const row=el('div','session'),name=el('span','id',s.session_id),state=el('span','badge '+s.state,s.state);
  row.append(name,state);sessions.append(row)}}
-function showEvents(items){events.replaceChildren();if(!items.length){events.append(el('div','empty','No policy events yet'));return}
+function showEvents(items){events.replaceChildren();if(!items.length){events.append(el('div','empty','Henüz politika olayı yok'));return}
  for(const e of items){const row=el('div','event'),when=el('span','id',new Date(e.timestamp).toLocaleTimeString()),
  decision=el('span','badge '+e.decision,e.decision),details=el('div','reason');
  details.append(el('strong','',e.server_name||'mcp-server'),transportBadge(e.transport),
   el('div','',e.tool_name||'resource'),el('div','',e.reason));
- if(e.command_metadata)details.append(el('div','',`Command: ${e.command_metadata.binary||'unknown'}; ${e.command_metadata.plain_reason||''}`));
+ if(e.command_metadata)details.append(el('div','',`Komut: ${e.command_metadata.binary||'bilinmiyor'}; ${e.command_metadata.plain_reason||''}`));
  row.append(when,decision,details);events.append(row)}}
 function showAudit(items){auditTable.replaceChildren();if(!items.length){auditTable.append(el('div','empty','Filtrelerle eşleşen kayıt yok'));return}
  const table=el('table'),head=el('thead'),header=el('tr');
@@ -220,7 +227,7 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
  try{const response=await fetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decision`,{
  method:'POST',headers:{'Content-Type':'application/json','X-IntentGuard-Token':csrf},
  body:JSON.stringify({decision,request_hash:a.request_hash})});
- if(!response.ok)throw new Error(`Decision rejected (${response.status})`);
+ if(!response.ok)throw new Error(`Karar reddedildi (${response.status})`);
  }catch(error){timer.textContent=error.message;for(const button of buttons)button.disabled=false}};
  approve.addEventListener('click',()=>confirmDecision('ALLOW_ONCE',approve));
  deny.addEventListener('click',()=>sendDecision('DENY'))}
@@ -507,6 +514,7 @@ class DashboardEvent(BaseModel):
         "ALLOW_ONCE",
         "DECLASSIFIED",
         "DENIED",
+        "SECRET_DETECTED",
         "APPROVE_REPIN",
         "TOOL_SCHEMA_DRIFT",
         "TOOL_SCHEMA_DRIFT_DENIED",
@@ -586,6 +594,37 @@ class DashboardUnavailable(ConnectionError):
     """The dashboard approval API could not be reached."""
 
 
+class _DashboardVerificationError(ValueError):
+    """Target endpoint on 127.0.0.1 did not verify as an IntentGuard dashboard."""
+
+
+class _DashboardAuthRejectedError(ValueError):
+    """Target IntentGuard dashboard rejected the local dashboard token."""
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise _DashboardVerificationError(
+            "Dashboard HTTP redirects are not allowed."
+        )
+
+
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}), _NoRedirectHandler())
+
+
+def _validate_loopback_url(url: str) -> None:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or parsed.port is None
+        or not 0 < parsed.port < 65536
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Dashboard requests are restricted to http://127.0.0.1:<port>.")
+
+
 @dataclass(frozen=True)
 class ApprovalResult:
     decision: str
@@ -594,10 +633,20 @@ class ApprovalResult:
 
 
 class DashboardApprovalClient:
-    def __init__(self, port: int, csrf_token: str, timeout_sec: int = 60) -> None:
+    def __init__(
+        self,
+        port: int,
+        csrf_token: str,
+        timeout_sec: int = 60,
+        *,
+        record_audit: bool = True,
+    ) -> None:
+        if not 0 < port < 65536:
+            raise ValueError("Dashboard port must be between 1 and 65535.")
         self.base_url = f"http://127.0.0.1:{port}"
         self.csrf_token = csrf_token
         self.timeout_sec = timeout_sec
+        self.record_audit = record_audit
         self._approval_decisions: dict[tuple[str, str, str], int] = {}
 
     @classmethod
@@ -607,14 +656,16 @@ class DashboardApprovalClient:
         timeout_sec: int = 60,
         token_path: str | Path | None = None,
         workspace: str | Path | None = None,
+        database_path: str | Path | None = None,
+        record_audit: bool = True,
     ) -> DashboardApprovalClient:
         try:
             token = await asyncio.to_thread(
-                _fetch_dashboard_token, port, token_path, workspace
+                _fetch_dashboard_token, port, token_path, workspace, database_path
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, HTTPClientException) as error:
             raise DashboardUnavailable("Could not connect to the dashboard.") from error
-        return cls(port, token, timeout_sec)
+        return cls(port, token, timeout_sec, record_audit=record_audit)
 
     async def publish_event(self, event: dict[str, object]) -> None:
         payload = {
@@ -629,6 +680,8 @@ class DashboardApprovalClient:
                 self._approval_decisions[key] = remaining
             else:
                 del self._approval_decisions[key]
+        elif not self.record_audit and payload.get("type") == "decision":
+            payload.setdefault("record_audit", False)
         try:
             await asyncio.to_thread(
                 self._request_json,
@@ -637,7 +690,7 @@ class DashboardApprovalClient:
                 payload,
                 5,
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, HTTPClientException) as error:
             raise DashboardUnavailable("Could not publish an event to the dashboard.") from error
 
     async def request_approval(self, payload: dict[str, object]) -> ApprovalResult:
@@ -662,7 +715,7 @@ class DashboardApprovalClient:
                 submission,
                 5,
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, HTTPClientException) as error:
             await self._best_effort_deny(approval_id, expected_hash)
             raise DashboardUnavailable("Dashboard approval API is unavailable.") from error
 
@@ -678,7 +731,7 @@ class DashboardApprovalClient:
                 None,
                 self.timeout_sec + 5,
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPClientException):
             audited = await self._best_effort_deny(approval_id, expected_hash)
             return ApprovalResult("DENY", audited, request_hash=expected_hash)
         decision = result.get("decision")
@@ -733,7 +786,7 @@ class DashboardApprovalClient:
                 2,
             )
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPClientException):
             sys.stderr.write(
                 "IntentGuard dashboard: could not submit fail-closed approval cancellation.\n"
             )
@@ -750,21 +803,6 @@ class DashboardApprovalClient:
         return _dashboard_request_json(
             method, url, self.csrf_token, payload, timeout
         )
-
-
-class _DashboardTokenParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.token: str | None = None
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag != "meta":
-            return
-        values = dict(attrs)
-        if values.get("name") == "intentguard-token":
-            token = values.get("content")
-            if token:
-                self.token = token
 
 
 def _workspace_from_inputs(
@@ -826,28 +864,87 @@ def _fetch_dashboard_token(
     port: int,
     token_path: str | Path | None = None,
     workspace: str | Path | None = None,
+    database_path: str | Path | None = None,
 ) -> str:
     if not 0 < port < 65536:
         raise ValueError("Dashboard port must be between 1 and 65535.")
+    state_url = f"http://127.0.0.1:{port}/api/state"
+    _validate_loopback_url(state_url)
+
+    # Probe unauthenticated first so we never send the local token to a foreign service.
+    probe_request = URLRequest(
+        state_url,
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with _LOOPBACK_OPENER.open(probe_request, timeout=2):
+            raise _DashboardVerificationError(
+                "Target service on 127.0.0.1 did not require IntentGuard authentication."
+            )
+    except HTTPError as error:
+        body = error.read(4096)
+        if error.code != 403:
+            raise _DashboardVerificationError(
+                f"Target service on 127.0.0.1 returned HTTP {error.code} instead of 403."
+            ) from error
+        try:
+            detail = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as parse_error:
+            raise _DashboardVerificationError(
+                "Target service on 127.0.0.1 did not return an IntentGuard JSON error."
+            ) from parse_error
+        if detail != {"detail": "Forbidden"}:
+            raise _DashboardVerificationError(
+                "Target service on 127.0.0.1 did not match IntentGuard dashboard."
+            )
+    except HTTPClientException as error:
+        raise _DashboardVerificationError(
+            "Target service on 127.0.0.1 did not return a valid HTTP response."
+        ) from error
+
     token_file = (
         Path(token_path)
         if token_path is not None
-        else dashboard_token_path(workspace=workspace)
+        else dashboard_token_path(workspace=workspace, database_path=database_path)
     )
     token = token_file.read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError("Dashboard token file is empty.")
-    request = URLRequest(
-        f"http://127.0.0.1:{port}/",
-        headers={"Accept": "text/html", "X-IntentGuard-Token": token},
+
+    auth_request = URLRequest(
+        state_url,
+        headers={"Accept": "application/json", "X-IntentGuard-Token": token},
+        method="GET",
     )
-    with urlopen(request, timeout=5) as response:
-        page = response.read(1_000_000).decode("utf-8")
-    parser = _DashboardTokenParser()
-    parser.feed(page)
-    if parser.token is None:
-        raise ValueError("Dashboard page did not provide an approval token.")
-    return parser.token
+    try:
+        with _LOOPBACK_OPENER.open(auth_request, timeout=5) as response:
+            if response.status != 200:
+                raise _DashboardVerificationError(
+                    f"Dashboard /api/state verification returned status {response.status}."
+                )
+            payload = json.loads(response.read(1_000_000).decode("utf-8"))
+    except HTTPError as error:
+        if error.code in {401, 403}:
+            raise _DashboardAuthRejectedError(
+                "Dashboard rejected the local authentication token."
+            ) from error
+        raise _DashboardVerificationError(
+            f"Dashboard /api/state verification failed with HTTP {error.code}."
+        ) from error
+    except HTTPClientException as error:
+        raise _DashboardVerificationError(
+            "Dashboard /api/state returned an incomplete HTTP response."
+        ) from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise _DashboardVerificationError(
+            "Dashboard /api/state returned invalid JSON."
+        ) from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("sessions"), list):
+        raise _DashboardVerificationError(
+            "Dashboard /api/state returned an unexpected payload."
+        )
+    return token
 
 
 def _dashboard_request_json(
@@ -857,6 +954,7 @@ def _dashboard_request_json(
     payload: dict[str, object] | None,
     timeout: int,
 ) -> dict[str, object]:
+    _validate_loopback_url(url)
     body = (
         json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if payload is not None
@@ -872,7 +970,7 @@ def _dashboard_request_json(
         },
         method=method,
     )
-    with urlopen(request, timeout=timeout) as response:
+    with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
         result = json.loads(response.read().decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("Dashboard returned an invalid approval response.")
@@ -901,9 +999,25 @@ class DashboardHub:
             for session_id, state in sorted(self._sessions.items())
         ]
 
+    _RECENT_EVENT_DECISIONS = (
+        "DENY",
+        "ALLOW",
+        "ASK_USER",
+        "ALLOW_ONCE",
+        "DECLASSIFIED",
+        "DENIED",
+        "SECRET_DETECTED",
+        "APPROVE_REPIN",
+        "TOOL_SCHEMA_DRIFT",
+        "TOOL_SCHEMA_DRIFT_DENIED",
+        "TOOL_SCHEMA_REPINNED",
+    )
+
     def recent_events(self, limit: int = 50) -> list[dict[str, object]]:
         with AuditDB(self.database_path) as database:
-            records = database.recent_decisions(limit)
+            records = database.recent_decisions(
+                limit, decisions=self._RECENT_EVENT_DECISIONS
+            )
         return [
             {
                 "id": record.id,
@@ -1459,6 +1573,7 @@ class DashboardServer:
         )
         self._server = uvicorn.Server(config)
         self._task: asyncio.Task[None] | None = None
+        self._owns_token = False
 
     @property
     def token_path(self) -> Path:
@@ -1469,46 +1584,211 @@ class DashboardServer:
             database_path=self.hub.database_path,
         )
 
-    async def start(self) -> None:
-        if self._task is not None:
-            raise RuntimeError("Dashboard server has already been started.")
-        self.hub.rotate_token()
+    def _bind_loopback_socket(self) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        try:
+            if sys.platform == "win32":
+                exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if exclusive is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", self.port))
+            sock.set_inheritable(False)
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
+    def _write_token_atomically(self) -> None:
         token_path = self.token_path
         token_directory = token_path.parent
         token_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if sys.platform != "win32":
             os.chmod(token_directory, 0o700)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(
-            token_path,
-            flags,
-            0o600,
-        )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
-            token_file.write(self.hub.csrf_token)
-        if sys.platform != "win32":
-            os.chmod(token_path, 0o600)
-        self._task = asyncio.create_task(self._server.serve())
-        for _ in range(200):
-            if self._server.started:
-                return
-            if self._task.done():
-                await self._task
-                break
-            await asyncio.sleep(0.025)
-        raise RuntimeError("Dashboard server did not start.")
+        temp_path = token_directory / f".dashboard.token.{os.getpid()}.{secrets.token_hex(8)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(temp_path, flags, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
+                token_file.write(self.hub.csrf_token)
+            if sys.platform != "win32":
+                os.chmod(temp_path, 0o600)
+            os.replace(temp_path, token_path)
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
+        self._owns_token = True
+
+    def _cleanup_owned_token(self) -> None:
+        if not self._owns_token:
+            return
+        self._owns_token = False
+        token_path = self.token_path
+        try:
+            current = token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if hmac.compare_digest(current, self.hub.csrf_token):
+            token_path.unlink(missing_ok=True)
+
+    async def start(self) -> None:
+        if self._task is not None:
+            raise RuntimeError("Dashboard server has already been started.")
+        sock = self._bind_loopback_socket()
+        self._server.should_exit = False
+        self.hub.rotate_token()
+        try:
+            self._write_token_atomically()
+            self._task = asyncio.create_task(self._server.serve(sockets=[sock]))
+        except BaseException:
+            sock.close()
+            self._cleanup_owned_token()
+            raise
+        try:
+            for _ in range(200):
+                if self._server.started:
+                    return
+                if self._task.done():
+                    await self._task
+                    break
+                await asyncio.sleep(0.025)
+            raise RuntimeError("Dashboard server did not start.")
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
-        if self._task is None:
-            return
-        self._server.should_exit = True
-        try:
-            await self._task
-        finally:
-            self._task = None
-            self.token_path.unlink(missing_ok=True)
+        if self._task is not None:
+            self._server.should_exit = True
+            try:
+                await self._task
+            finally:
+                self._task = None
+                self._cleanup_owned_token()
+        else:
+            self._cleanup_owned_token()
 
     async def serve(self) -> None:
         await self.start()
-        if self._task is not None:
-            await self._task
+        try:
+            if self._task is not None:
+                await self._task
+        finally:
+            await self.stop()
+
+
+@dataclass
+class DashboardConnection:
+    """Connection to either an owned local DashboardServer or an existing shared dashboard."""
+
+    port: int
+    approval_client: DashboardApprovalClient
+    event_publisher: Callable[[dict[str, object]], Awaitable[None]]
+    server: DashboardServer | None = None
+
+    @property
+    def owns_server(self) -> bool:
+        return self.server is not None
+
+    async def close(self) -> None:
+        if self.server is not None:
+            await self.server.stop()
+
+
+def _best_effort_event_publisher(
+    client: DashboardApprovalClient,
+) -> Callable[[dict[str, object]], Awaitable[None]]:
+    async def publish(event: dict[str, object]) -> None:
+        try:
+            await client.publish_event(event)
+        except DashboardUnavailable as error:
+            sys.stderr.write(
+                f"IntentGuard dashboard warning: could not forward event: {error}\n"
+            )
+            sys.stderr.flush()
+
+    return publish
+
+
+async def acquire_dashboard(
+    database_path: str | Path,
+    port: int,
+    *,
+    workspace: str | Path | None = None,
+    token_path: str | Path | None = None,
+    connect_only: bool = False,
+    record_audit: bool = False,
+) -> DashboardConnection:
+    """Acquire an owned dashboard server on 127.0.0.1 or attach to a verified existing one."""
+    if not 0 < port < 65536:
+        raise ValueError("Dashboard port must be between 1 and 65535.")
+    if connect_only:
+        client = await DashboardApprovalClient.connect(
+            port,
+            token_path=token_path,
+            workspace=workspace,
+            database_path=database_path,
+            record_audit=record_audit,
+        )
+        return DashboardConnection(
+            port=port,
+            approval_client=client,
+            event_publisher=_best_effort_event_publisher(client),
+            server=None,
+        )
+
+    server = DashboardServer(
+        database_path,
+        port=port,
+        workspace=workspace,
+        token_path=token_path,
+    )
+    try:
+        await server.start()
+        return DashboardConnection(
+            port=server.port,
+            approval_client=DashboardApprovalClient(
+                server.port,
+                server.hub.csrf_token,
+                record_audit=record_audit,
+            ),
+            event_publisher=server.hub.publish_event,
+            server=server,
+        )
+    except OSError as error:
+        if error.errno not in {errno.EADDRINUSE, 10048}:
+            raise
+
+    # Port is already bound: verify and attach to the existing IntentGuard dashboard.
+    last_error: Exception | None = None
+    auth_failures = 0
+    for _ in range(20):
+        try:
+            client = await DashboardApprovalClient.connect(
+                port,
+                token_path=token_path,
+                workspace=workspace,
+                database_path=database_path,
+                record_audit=record_audit,
+            )
+            return DashboardConnection(
+                port=port,
+                approval_client=client,
+                event_publisher=_best_effort_event_publisher(client),
+                server=None,
+            )
+        except DashboardUnavailable as connect_error:
+            last_error = connect_error
+            cause = connect_error.__cause__
+            if isinstance(cause, _DashboardVerificationError):
+                raise
+            if isinstance(cause, _DashboardAuthRejectedError):
+                auth_failures += 1
+                if auth_failures >= 3:
+                    raise
+            await asyncio.sleep(0.05)
+
+    raise DashboardUnavailable(
+        f"Could not attach to an existing IntentGuard dashboard on 127.0.0.1:{port}."
+    ) from last_error

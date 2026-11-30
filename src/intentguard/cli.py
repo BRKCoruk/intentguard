@@ -12,7 +12,7 @@ from pathlib import Path
 from intentguard.config_installer import install_config, uninstall_config
 from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
-from intentguard.hitl.dashboard import DashboardApprovalClient, DashboardServer
+from intentguard.hitl.dashboard import DashboardServer, acquire_dashboard
 from intentguard.proxy.http_streamable import (
     create_http_proxy_app,
     parse_listen_address,
@@ -70,28 +70,30 @@ async def _run_wrap(
     dashboard_port: int | None,
     server_name: str | None = None,
     policy_path: Path | None = None,
+    dashboard_connect_port: int | None = None,
 ) -> int:
-    dashboard = (
-        DashboardServer(database_path, port=dashboard_port, workspace=workspace)
-        if dashboard_port is not None
+    if dashboard_port is not None and dashboard_connect_port is not None:
+        raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
+    target_dashboard_port = (
+        dashboard_connect_port if dashboard_connect_port is not None else dashboard_port
+    )
+    dashboard_conn = (
+        await acquire_dashboard(
+            database_path,
+            target_dashboard_port,
+            workspace=workspace,
+            connect_only=(dashboard_connect_port is not None),
+            record_audit=False,
+        )
+        if target_dashboard_port is not None
         else None
     )
-    if dashboard is not None:
-        await dashboard.start()
     try:
         with AuditDB(database_path) as database:
             engine = PolicyEngine(
                 workspace, policy_path=policy_path, audit_db_path=database_path
             )
             provenance = ProvenanceTracker(workspace, database)
-            approval_client = (
-                DashboardApprovalClient(
-                    dashboard.port,
-                    dashboard.hub.csrf_token,
-                )
-                if dashboard is not None
-                else None
-            )
             return await run_stdio_proxy(
                 target,
                 engine,
@@ -100,14 +102,20 @@ async def _run_wrap(
                 provenance,
                 scope=str(uuid.uuid4()),
                 event_publisher=(
-                    dashboard.hub.publish_event if dashboard is not None else None
+                    dashboard_conn.event_publisher
+                    if dashboard_conn is not None
+                    else None
                 ),
-                dashboard_approval=approval_client,
+                dashboard_approval=(
+                    dashboard_conn.approval_client
+                    if dashboard_conn is not None
+                    else None
+                ),
                 server_name=server_name,
             )
     finally:
-        if dashboard is not None:
-            await dashboard.stop()
+        if dashboard_conn is not None:
+            await dashboard_conn.close()
 
 
 async def _run_http_proxy(
@@ -120,28 +128,30 @@ async def _run_http_proxy(
     policy_path: Path | None,
     server_name: str | None,
     allowed_upstream: list[str] | None,
+    dashboard_connect_port: int | None = None,
 ) -> None:
-    dashboard = (
-        DashboardServer(database_path, port=dashboard_port, workspace=workspace)
-        if dashboard_port is not None
+    if dashboard_port is not None and dashboard_connect_port is not None:
+        raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
+    target_dashboard_port = (
+        dashboard_connect_port if dashboard_connect_port is not None else dashboard_port
+    )
+    dashboard_conn = (
+        await acquire_dashboard(
+            database_path,
+            target_dashboard_port,
+            workspace=workspace,
+            connect_only=(dashboard_connect_port is not None),
+            record_audit=False,
+        )
+        if target_dashboard_port is not None
         else None
     )
-    if dashboard is not None:
-        await dashboard.start()
     try:
         with AuditDB(database_path) as database:
             engine = PolicyEngine(
                 workspace, policy_path=policy_path, audit_db_path=database_path
             )
             provenance = ProvenanceTracker(workspace, database)
-            approval_client = (
-                DashboardApprovalClient(
-                    dashboard.port,
-                    dashboard.hub.csrf_token,
-                )
-                if dashboard is not None
-                else None
-            )
             app = create_http_proxy_app(
                 engine,
                 workspace,
@@ -149,27 +159,52 @@ async def _run_http_proxy(
                 provenance,
                 target_url,
                 server_name=server_name,
-                dashboard_approval=approval_client,
+                dashboard_approval=(
+                    dashboard_conn.approval_client
+                    if dashboard_conn is not None
+                    else None
+                ),
                 allowed_upstream=allowed_upstream,
+                event_publisher=(
+                    dashboard_conn.event_publisher
+                    if dashboard_conn is not None
+                    else None
+                ),
             )
             await serve_http_proxy(app, host, port)
     finally:
-        if dashboard is not None:
-            await dashboard.stop()
+        if dashboard_conn is not None:
+            await dashboard_conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "wrap":
         wrap_parser = argparse.ArgumentParser(prog="intentguard wrap")
-        wrap_parser.add_argument(
+        wrap_dashboard = wrap_parser.add_mutually_exclusive_group()
+        wrap_dashboard.add_argument(
             "--dashboard",
             nargs="?",
             const=8765,
             default=None,
             type=int,
             metavar="PORT",
-            help="Run the local monitoring dashboard (default port 8765).",
+            help=(
+                "Run or attach to the local monitoring dashboard "
+                "(default port 8765)."
+            ),
+        )
+        wrap_dashboard.add_argument(
+            "--dashboard-connect",
+            nargs="?",
+            const=8765,
+            default=None,
+            type=int,
+            metavar="PORT",
+            help=(
+                "Attach strictly to an already running local dashboard "
+                "(default port 8765)."
+            ),
         )
         wrap_parser.add_argument(
             "--server-name",
@@ -192,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                 wrap_parser.print_help()
                 return 0
             print(
-                "Usage: intentguard wrap [--dashboard [PORT]] "
+                "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
                 "[--server-name NAME] [--policy PATH] [--db PATH] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
@@ -223,13 +258,12 @@ def main(argv: list[str] | None = None) -> int:
                 wrap_options.dashboard,
                 wrap_options.server_name,
             )
-            if wrap_options.policy is None:
-                coroutine = _run_wrap(*run_args)
-            else:
-                coroutine = _run_wrap(*run_args, policy_path=wrap_options.policy)
-            return asyncio.run(
-                coroutine
-            )
+            run_kwargs: dict[str, object] = {}
+            if wrap_options.policy is not None:
+                run_kwargs["policy_path"] = wrap_options.policy
+            if wrap_options.dashboard_connect is not None:
+                run_kwargs["dashboard_connect_port"] = wrap_options.dashboard_connect
+            return asyncio.run(_run_wrap(*run_args, **run_kwargs))
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard wrap failed: {error}", file=sys.stderr)
             return 1
@@ -268,6 +302,15 @@ def main(argv: list[str] | None = None) -> int:
         default=8766,
         help="Starting loopback port for remote MCP proxies (default: 8766).",
     )
+    install_parser.add_argument(
+        "--dashboard",
+        nargs="?",
+        const=8765,
+        default=None,
+        type=int,
+        metavar="PORT",
+        help="Add --dashboard [PORT] to wrapped stdio and remote proxy commands.",
+    )
     uninstall_parser = subparsers.add_parser(
         "uninstall",
         help="Restore stdio commands and remote URLs in a client configuration.",
@@ -290,14 +333,24 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
     )
-    proxy_parser.add_argument(
+    proxy_dashboard = proxy_parser.add_mutually_exclusive_group()
+    proxy_dashboard.add_argument(
         "--dashboard",
         nargs="?",
         const=8765,
         default=None,
         type=int,
         metavar="PORT",
-        help="Run the local HITL dashboard (default port 8765).",
+        help="Run or attach to the local HITL dashboard (default port 8765).",
+    )
+    proxy_dashboard.add_argument(
+        "--dashboard-connect",
+        nargs="?",
+        const=8765,
+        default=None,
+        type=int,
+        metavar="PORT",
+        help="Attach strictly to an already running local HITL dashboard (default port 8765).",
     )
     proxy_parser.add_argument("--server-name", help="Readable upstream server name.")
     proxy_parser.add_argument(
@@ -333,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                 intentguard_bin=parsed.intentguard_bin,
                 proxy_port=parsed.proxy_port,
                 proxy_commands=proxy_commands,
+                dashboard_port=parsed.dashboard,
             )
         except (OSError, ValueError) as error:
             print(f"IntentGuard install failed: {error}", file=sys.stderr)
@@ -365,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                     parsed.policy,
                     parsed.server_name,
                     parsed.allowed_upstream,
+                    dashboard_connect_port=parsed.dashboard_connect,
                 )
             )
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:

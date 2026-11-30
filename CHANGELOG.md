@@ -4,6 +4,34 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 
 ## [Unreleased]
 
+### Eklenenler
+- **Çoklu MCP sunucusu için paylaşılan Dashboard istemci modu:**
+  `intentguard wrap` ve `intentguard proxy` komutlarına `--dashboard-connect [PORT]`
+  eklendi; `--dashboard [PORT]` ise port hâlihazırda çalışan doğrulanmış bir
+  IntentGuard dashboard'u tarafından dinleniyorsa port/token çakışması yaratmadan
+  mevcut `dashboard.token` üzerinden `DashboardApprovalClient` + `POST /api/events`
+  ile o dashboard'a bağlanır. İkincil süreçler kendi `DashboardServer` örneğini
+  başlatmaz ve kapanırken ortak `dashboard.token` dosyasını silmez.
+- **`intentguard install --dashboard [PORT]` desteği:**
+  `install` komutu ve `install_config()` isteğe bağlı `--dashboard [PORT]`
+  parametresiyle hem sarmalanan stdio `wrap` argümanlarına hem de üretilen uzak
+  `proxy` komutlarına `--dashboard <PORT>` ekler ve uzak proxy portlarını
+  dashboard portuyla çakışmayacak şekilde ayırır; `uninstall` temiz geri yükler.
+
+### Düzeltilenler
+- **Dashboard bağlanma doğrulaması (fail-closed) ve atomik token yönetimi:**
+  `DashboardServer.start()` önce `127.0.0.1:<port>` soketini bağlar, token'ı
+  atomik olarak yazar ve `stop()` yalnızca kendi token'ını temizler.
+  `_fetch_dashboard_token()` ve `acquire_dashboard()` yalnızca `127.0.0.1`
+  üzerinde HTTP yönlendirmesi/proxy olmadan önce tokensiz `GET /api/state`
+  (`403 {"detail": "Forbidden"}`), ardından `X-IntentGuard-Token` ile `200`
+  doğrulaması yapar; yabancı servislere token sızdırmadan fail-closed reddeder.
+- **Dashboard UI ve `SECRET_DETECTED` tutarlılığı:**
+  `DashboardEvent`, `DashboardHub.recent_events()`, `<select id="audit-decision">`
+  ve CSS rozet stillerine `SECRET_DETECTED` eklendi; `"No active sessions"` ve
+  `"No policy events yet"` gibi İngilizce kalan boş-durum metinleri Türkçe
+  (`"Etkin oturum yok"`, `"Henüz politika olayı yok"`) ile tutarlı hâle getirildi.
+
 ### Güvenlik
 - **Canary ve sır tarama güçlendirmesi (`secret_scanner` & yapısal ayrıştırıcı):**
   `PolicyConfig` ve her iki `default_policy.yaml` kopyasına `secret_scanner.enabled`

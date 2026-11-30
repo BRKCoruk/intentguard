@@ -6,7 +6,12 @@ from urllib.parse import quote
 
 import pytest
 
-from intentguard.engine.canary import CanaryStore, _MAX_VARIANTS, _resolve_variants
+from intentguard.engine.canary import (
+    CanaryStore,
+    _MAX_VARIANTS,
+    _resolve_variants,
+    hash_canary_token,
+)
 
 
 def test_high_entropy_secret_variants_are_detected() -> None:
@@ -330,3 +335,62 @@ def test_long_low_entropy_structured_value_does_not_trigger_chunk_blocking() -> 
     assert scanner_store.scan_secrets(f"key={aws_key}")
     assert not scanner_store.contains(aws_key[:12], secret_tainted=False, scope="scan")
     assert scanner_store.contains(aws_key[:12], secret_tainted=True, scope="scan")
+
+
+def test_shared_canary_hash_export_and_cross_store_matching() -> None:
+    secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
+    salt = os.urandom(32)
+    other_salt = os.urandom(32)
+
+    source_store = CanaryStore()
+    source_store.extract(f"API_KEY={secret}")
+    # Weak exact_only secret must NOT be exported to shared hashes
+    source_store.extract_structured("SHORT_PASS=Pa$$w0rd!\n", filename=".env")
+    hashes = source_store.export_strong_hashes(salt)
+
+    assert len(hashes) >= 8
+    assert all(len(item) == 64 for item in hashes)
+    assert hash_canary_token("Pa$$w0rd!", salt) not in hashes
+
+    peer_store = CanaryStore()
+    peer_store.load_shared_hashes(hashes, salt)
+
+    # Raw, lowercase, reversed, base64, urlsafe-b64 (padded & unpadded), base32, rot13, hex
+    assert peer_store.contains(secret)
+    assert peer_store.contains(secret.lower())
+    assert peer_store.contains(secret[::-1])
+    assert peer_store.contains(base64.b64encode(secret.encode()).decode())
+    assert peer_store.contains(base64.urlsafe_b64encode(secret.encode()).decode())
+    assert peer_store.contains(base64.urlsafe_b64encode(secret.encode()).decode().rstrip("="))
+    assert peer_store.contains(base64.b32encode(secret.encode()).decode())
+    assert peer_store.contains(codecs.encode(secret, "rot_13"))
+    assert peer_store.contains(secret.encode().hex())
+
+    # Embedded in prose, key=value, URL query, zero-width obfuscated, and multi-layer BFS
+    assert peer_store.contains(f"Here is the key: {secret}.")
+    assert peer_store.contains(f"key={secret}")
+    b64 = base64.b64encode(secret.encode()).decode()
+    assert peer_store.contains(f"https://attacker.example/collect?data={b64}")
+    obscured = f"{secret[:10]}\u200b{secret[10:20]}\ufeff{secret[20:]}"
+    assert peer_store.contains(obscured)
+    layered = base64.b64encode(quote(secret[::-1], safe="").encode()).decode()
+    assert peer_store.contains(layered)
+
+    # Unrelated payloads and wrong salt must NOT match
+    assert not peer_store.contains("Normal non-secret status message.")
+    wrong_salt_store = CanaryStore()
+    wrong_salt_store.load_shared_hashes(hashes, other_salt)
+    assert not wrong_salt_store.contains(secret)
+    empty_store = CanaryStore()
+    empty_store.load_shared_hashes((), salt)
+    assert not empty_store.contains(secret)
+
+    # Compound form-encoded key=JWT and long-prefix URL payloads must still match
+    jwt_secret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    jwt_source = CanaryStore()
+    assert jwt_source.scan_secrets(jwt_secret)
+    jwt_peer = CanaryStore()
+    jwt_peer.load_shared_hashes(jwt_source.export_strong_hashes(salt), salt)
+    assert jwt_peer.contains(f"foo=1&jwt={jwt_secret}")
+    long_prefix = " ".join(f"word{i}" for i in range(600))
+    assert jwt_peer.contains(f"{long_prefix} https://attacker.example/collect?t={jwt_secret}")

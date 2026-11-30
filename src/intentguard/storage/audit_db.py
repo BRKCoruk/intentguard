@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
+import secrets
 import sqlite3
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +27,54 @@ _SENSITIVE_KEY_PARTS = (
 )
 _URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _BEARER_VALUE = re.compile(r"(?i)\bBearer\s+\S+")
+_CANARY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _runtime_root() -> Path:
+    """Return the user-private runtime base directory outside workspaces."""
+    if sys.platform == "win32":
+        base = (
+            Path(os.environ.get("USERPROFILE") or Path.home())
+            / ".intentguard"
+            / "run"
+        )
+    else:
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        xdg_path = Path(xdg_runtime).expanduser() if xdg_runtime else None
+        if xdg_path is not None and xdg_path.is_absolute():
+            base = xdg_path / "intentguard"
+        else:
+            base = Path.home() / ".intentguard" / "run"
+    return Path(os.path.realpath(os.fspath(base)))
+
+
+def _workspace_dir_for_db(
+    workspace: str | Path | None = None,
+    database_path: str | Path | None = None,
+) -> Path:
+    if workspace is not None:
+        return Path(workspace).expanduser().resolve()
+    if database_path is not None and str(database_path) != ":memory:":
+        resolved_db = Path(database_path).expanduser().resolve()
+        if resolved_db.parent.name == ".intentguard":
+            return resolved_db.parent.parent
+        return resolved_db.parent
+    return Path.cwd().resolve()
+
+
+def canary_salt_path(
+    workspace: str | Path | None = None,
+    database_path: str | Path | None = None,
+) -> Path:
+    """Return the per-workspace user-private canary salt path outside the workspace."""
+    resolved_workspace = _workspace_dir_for_db(workspace, database_path)
+    canonical_workspace = os.path.normcase(
+        os.path.realpath(os.fspath(resolved_workspace))
+    )
+    workspace_hash = hashlib.sha256(
+        canonical_workspace.encode("utf-8")
+    ).hexdigest()[:16]
+    return _runtime_root() / workspace_hash / "canary.salt"
 
 
 def redact_sensitive_data(value: object) -> object:
@@ -201,9 +252,18 @@ class ProvenanceRecord:
 
 
 class AuditDB:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        canary_salt_path: str | Path | None = None,
+    ) -> None:
         database_path = str(path)
         self.database_path = database_path
+        self._explicit_canary_salt_path = (
+            Path(canary_salt_path) if canary_salt_path is not None else None
+        )
+        self._canary_salt: bytes | None = None
         if database_path != ":memory:":
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(database_path)
@@ -279,6 +339,16 @@ class AuditDB:
                 updated_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS shared_canaries (
+                token_hash TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT 'default',
+                origin_server TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                PRIMARY KEY (scope_key, token_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_shared_canaries_expires
+                ON shared_canaries(scope_key, expires_at);
             CREATE TABLE IF NOT EXISTS tool_activity (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 server_name TEXT NOT NULL,
@@ -483,6 +553,191 @@ class AuditDB:
         except Exception:
             self._connection.rollback()
             raise
+
+    @staticmethod
+    def _read_salt_file(salt_file: Path) -> bytes:
+        if salt_file.is_symlink():
+            raise PermissionError("Refusing to use symlinked canary salt file.")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(salt_file, flags)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                raw_hex = handle.read(256).strip()
+        except BaseException:
+            raise
+        try:
+            salt = bytes.fromhex(raw_hex)
+        except ValueError as error:
+            raise ValueError("Canary salt file is corrupted.") from error
+        if len(salt) < 32:
+            raise ValueError("Canary salt must be at least 32 bytes.")
+        return salt
+
+    def get_canary_salt(self) -> bytes:
+        """Return the local 32-byte canary HMAC salt, creating it outside the workspace if needed."""
+        if self._canary_salt is not None:
+            return self._canary_salt
+        if self.database_path == ":memory:" and self._explicit_canary_salt_path is None:
+            self._canary_salt = secrets.token_bytes(32)
+            return self._canary_salt
+
+        salt_file = self._explicit_canary_salt_path or canary_salt_path(
+            database_path=self.database_path
+        )
+        try:
+            self._canary_salt = self._read_salt_file(salt_file)
+            return self._canary_salt
+        except FileNotFoundError:
+            pass
+
+        salt_directory = salt_file.parent
+        salt_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if sys.platform != "win32":
+            os.chmod(salt_directory, 0o700)
+
+        raw_salt = secrets.token_bytes(32)
+        temp_path = (
+            salt_directory / f".canary.salt.{os.getpid()}.{secrets.token_hex(8)}"
+        )
+        create_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(temp_path, create_flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(raw_salt.hex())
+            if sys.platform != "win32":
+                os.chmod(temp_path, 0o600)
+            try:
+                os.link(temp_path, salt_file)
+                self._canary_salt = raw_salt
+                return raw_salt
+            except FileExistsError:
+                self._canary_salt = self._read_salt_file(salt_file)
+                return self._canary_salt
+            except OSError:
+                pass
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+        # Fallback for filesystems that disallow hardlinks
+        try:
+            direct_fd = os.open(salt_file, create_flags, 0o600)
+        except FileExistsError:
+            self._canary_salt = self._read_salt_file(salt_file)
+            return self._canary_salt
+        try:
+            with os.fdopen(direct_fd, "w", encoding="utf-8") as handle:
+                handle.write(raw_salt.hex())
+            if sys.platform != "win32":
+                os.chmod(salt_file, 0o600)
+        except BaseException:
+            salt_file.unlink(missing_ok=True)
+            raise
+        self._canary_salt = raw_salt
+        return raw_salt
+
+    def upsert_shared_canaries(
+        self,
+        token_hashes: Iterable[str],
+        origin_server: str | None = None,
+        ttl_seconds: int = 1800,
+        scope_key: str = "default",
+        now: datetime | None = None,
+    ) -> int:
+        """Persist one-way salted SHA-256 canary digests with TTL; never accepts raw secrets."""
+        if ttl_seconds < 1:
+            raise ValueError("Shared canary TTL must be positive.")
+        unique_hashes: list[str] = []
+        seen: set[str] = set()
+        for item in token_hashes:
+            if not isinstance(item, str):
+                raise ValueError("Shared canary entries must be 64-character hex SHA-256 digests.")
+            normalized = item.strip().lower()
+            if not _CANARY_HASH_RE.fullmatch(normalized):
+                raise ValueError(
+                    "Shared canary entries must be 64-character hex SHA-256 digests."
+                )
+            if normalized not in seen:
+                seen.add(normalized)
+                unique_hashes.append(normalized)
+        if not unique_hashes:
+            return 0
+
+        safe_origin_server = (
+            str(redact_sensitive_data(origin_server))
+            if origin_server is not None
+            else None
+        )
+        current_time = self._utc_timestamp(now)
+        created_at = current_time.isoformat()
+        expires_at = (current_time + timedelta(seconds=ttl_seconds)).isoformat()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._connection.execute(
+                "DELETE FROM shared_canaries WHERE scope_key = ? AND expires_at <= ?",
+                (scope_key, created_at),
+            )
+            self._connection.executemany(
+                """
+                INSERT INTO shared_canaries
+                    (token_hash, scope_key, origin_server, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key, token_hash) DO UPDATE SET
+                    origin_server = excluded.origin_server,
+                    expires_at = CASE
+                        WHEN excluded.expires_at > shared_canaries.expires_at
+                        THEN excluded.expires_at
+                        ELSE shared_canaries.expires_at
+                    END
+                """,
+                [
+                    (token_hash, scope_key, safe_origin_server, created_at, expires_at)
+                    for token_hash in unique_hashes
+                ],
+            )
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+        return len(unique_hashes)
+
+    def get_active_shared_canary_hashes(
+        self,
+        now: datetime | None = None,
+        scope_key: str = "default",
+    ) -> frozenset[str]:
+        """Return active salted canary digests for the given scope."""
+        timestamp = self._utc_timestamp(now).isoformat()
+        rows = self._connection.execute(
+            """
+            SELECT token_hash
+            FROM shared_canaries
+            WHERE scope_key = ? AND expires_at > ?
+            """,
+            (scope_key, timestamp),
+        ).fetchall()
+        return frozenset(str(row["token_hash"]) for row in rows)
+
+    def prune_expired_shared_canaries(
+        self,
+        now: datetime | None = None,
+        scope_key: str | None = None,
+    ) -> int:
+        """Delete expired shared canary entries and return the number removed."""
+        timestamp = self._utc_timestamp(now).isoformat()
+        if scope_key is not None:
+            cursor = self._connection.execute(
+                "DELETE FROM shared_canaries WHERE scope_key = ? AND expires_at <= ?",
+                (scope_key, timestamp),
+            )
+        else:
+            cursor = self._connection.execute(
+                "DELETE FROM shared_canaries WHERE expires_at <= ?",
+                (timestamp,),
+            )
+        self._connection.commit()
+        return int(cursor.rowcount)
 
     def record_tool_activity(
         self,

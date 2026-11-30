@@ -6,10 +6,12 @@ import base64
 import codecs
 import configparser
 import hashlib
+import hmac
 import json
 import math
 import re
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -135,6 +137,8 @@ _MAX_VARIANTS = 64
 _RING_BUFFER_BYTES = 8192
 _CHUNK_LENGTH = 12
 _MAX_CHUNKS_PER_CANARY = 512
+_HASH_TOKEN_RE = re.compile(r"[A-Za-z0-9_+/=.:-]{8,}")
+_OUTER_PUNCT = " \t\r\n'\"`,;()[]{}<>!?"
 
 
 def _entropy(value: str) -> float:
@@ -298,7 +302,7 @@ def _strong_variants(secret: str) -> set[bytes]:
     raw_lower = secret.lower().encode("utf-8")
     rot13_lower = codecs.encode(secret, "rot_13").lower().encode("utf-8")
     b64_lower = base64.b64encode(raw_bytes).lower()
-    urlsafe_lower = base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").lower()
+    urlsafe_b64_lower = base64.urlsafe_b64encode(raw_bytes).lower()
     b32_lower = base64.b32encode(raw_bytes).lower()
     return {
         raw_lower,
@@ -306,11 +310,103 @@ def _strong_variants(secret: str) -> set[bytes]:
         rot13_lower,
         b64_lower,
         b64_lower.rstrip(b"="),
-        urlsafe_lower,
+        urlsafe_b64_lower,
+        urlsafe_b64_lower.rstrip(b"="),
         b32_lower,
         b32_lower.rstrip(b"="),
         raw_bytes.hex().lower().encode("ascii"),
     }
+
+
+def hash_canary_token(token: str | bytes, salt: bytes) -> str:
+    """Return a keyed HMAC-SHA256 hex digest for case-insensitive canary matching."""
+    if isinstance(token, str):
+        data = _normalize(token).lower().encode("utf-8", errors="ignore")
+    else:
+        data = token.lower()
+    return hmac.new(salt, data, hashlib.sha256).hexdigest()
+
+
+def _extract_hash_tokens(text: str, *, max_tokens: int = 512) -> list[str]:
+    """Extract candidate token substrings from outbound text for salted hash matching."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def add(candidate: str) -> None:
+        if not candidate or len(tokens) >= max_tokens:
+            return
+        if candidate not in seen:
+            seen.add(candidate)
+            tokens.append(candidate)
+
+    add(text)
+    stripped = text.strip()
+    add(stripped)
+    punct_stripped = stripped.strip(_OUTER_PUNCT)
+    add(punct_stripped)
+    if punct_stripped.endswith("."):
+        add(punct_stripped.rstrip("."))
+
+    if "BEGIN" in text:
+        body_match = _PEM_BODY_RE.search(text)
+        if body_match is not None:
+            body = re.sub(r"\s+", "", body_match.group(1))
+            if len(body) >= 16:
+                add(body)
+
+    for match in re.finditer(r"https?://[^\s\"'<>]+", text, re.IGNORECASE):
+        if len(tokens) >= max_tokens:
+            break
+        url = match.group(0).rstrip(".,;)")
+        try:
+            parsed = urlsplit(url)
+            for _, value in parse_qsl(parsed.query):
+                add(value)
+            for segment in parsed.path.split("/"):
+                if len(segment) >= 8:
+                    add(segment)
+        except ValueError:
+            continue
+
+    def add_key_value_parts(raw_token: str) -> None:
+        if "&" in raw_token:
+            for part in raw_token.split("&"):
+                add(part)
+                add_key_value_parts(part)
+            return
+        for sep in ("=", ":"):
+            if sep in raw_token and (sep != "=" or "=" in raw_token.rstrip("=")):
+                rhs = raw_token.split(sep, 1)[1].strip(_OUTER_PUNCT)
+                add(rhs)
+                if rhs.endswith("."):
+                    add(rhs.rstrip("."))
+
+    for word in text.split():
+        add(word)
+        cleaned = word.strip(_OUTER_PUNCT)
+        add(cleaned)
+        if cleaned.endswith("."):
+            add(cleaned.rstrip("."))
+        add_key_value_parts(cleaned)
+
+    for pattern in (
+        _HASH_TOKEN_RE,
+        _CANDIDATE,
+        _BASE64_CANDIDATE,
+        _BASE32_CANDIDATE,
+        _HEX_CANDIDATE,
+        _URL_ENCODED_CANDIDATE,
+    ):
+        for match in pattern.finditer(text):
+            if len(tokens) >= max_tokens:
+                break
+            token = match.group(0)
+            add(token)
+            if token.endswith("."):
+                add(token.rstrip("."))
+            add_key_value_parts(token)
+
+    return tokens
 
 
 @dataclass(frozen=True)
@@ -423,6 +519,34 @@ class CanaryStore:
     _outbound_field_buffers: dict[str, dict[str, str]] = field(
         default_factory=dict, repr=False
     )
+    _shared_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
+    _shared_salt: bytes | None = field(default=None, repr=False)
+
+    def has_strong_entries(self) -> bool:
+        """Return whether at least one strong (non-exact_only) canary is registered."""
+        return any(not entry.exact_only for entry in self._entries.values())
+
+    def export_strong_hashes(self, salt: bytes) -> set[str]:
+        """Return keyed HMAC-SHA256 digests for all strong canary variants."""
+        hashes: set[str] = set()
+        for entry in self._entries.values():
+            if entry.exact_only:
+                continue
+            for variant in _strong_variants(entry.raw):
+                hashes.add(hash_canary_token(variant, salt))
+        return hashes
+
+    def load_shared_hashes(
+        self, hashes: Iterable[str], salt: bytes | None
+    ) -> None:
+        """Load cross-server salted canary digests and salt for outbound matching."""
+        hash_set = frozenset(hashes)
+        if hash_set and salt is not None:
+            self._shared_hashes = hash_set
+            self._shared_salt = salt
+        else:
+            self._shared_hashes = frozenset()
+            self._shared_salt = None
 
     def _register_canary(
         self, secret: str, *, exact_only: bool, from_pattern_scanner: bool = False
@@ -573,6 +697,24 @@ class CanaryStore:
                         )
         return matches
 
+    def _matches_shared_hashes(
+        self, normalized: str, bfs_candidates: list[str]
+    ) -> bool:
+        if not self._shared_hashes or self._shared_salt is None:
+            return False
+        salt = self._shared_salt
+        shared = self._shared_hashes
+        for token in _extract_hash_tokens(normalized):
+            if hash_canary_token(token, salt) in shared:
+                return True
+        for candidate in bfs_candidates:
+            if hash_canary_token(candidate, salt) in shared:
+                return True
+            for token in _extract_hash_tokens(candidate, max_tokens=64):
+                if hash_canary_token(token, salt) in shared:
+                    return True
+        return False
+
     def _matches_text(
         self,
         text: str,
@@ -603,6 +745,8 @@ class CanaryStore:
                 if secret_tainted and entry.chunk_eligible and entry.chunks_lower:
                     if any(chunk in cand_lower for chunk in entry.chunks_lower):
                         return True
+        if self._shared_hashes and self._matches_shared_hashes(normalized, candidates):
+            return True
         return False
 
     def contains(
@@ -614,7 +758,7 @@ class CanaryStore:
         record: bool | None = None,
     ) -> bool:
         """Return whether any nested outbound value (or SECRET_TAINT ring stream) contains a canary."""
-        if not self._entries:
+        if not self._entries and not (self._shared_hashes and self._shared_salt):
             return False
 
         texts: list[str] = []

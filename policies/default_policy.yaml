@@ -3,6 +3,7 @@ no_access_paths:
   - ".intentguard/**"
   - "~/.intentguard/run/**"
   - "**/dashboard.token"
+  - "**/canary.salt"
   - "**/audit.sqlite3*"
 
 protected_paths:
@@ -20,6 +21,21 @@ cross_server_taint:
 secret_scanner:
   enabled: true
   mark_taint: false
+
+tool_guard:
+  secret_taint_mode: denylist
+  secret_taint_unlisted: DENY
+  respect_annotations: true
+  secret_taint_allowed_tools:
+    - "read_file"
+    - "read_text_file"
+    - "read_multiple_files"
+    - "read_media_file"
+    - "list_directory"
+    - "list_dir"
+    - "directory_tree"
+    - "search_files"
+    - "get_file_info"
 
 shell_guard:
   enabled: true

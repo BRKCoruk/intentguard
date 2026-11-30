@@ -33,6 +33,26 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
   (`"Etkin oturum yok"`, `"Henüz politika olayı yok"`) ile tutarlı hâle getirildi.
 
 ### Güvenlik
+- **Çapraz sunucu canary paylaşımı (`shared_canaries` & `canary.salt`):**
+  `AuditDB` içine TTL'li `shared_canaries` tablosu eklendi; tabloya hiçbir
+  zaman ham sır veya çözülebilir kopya yazılmaz, yalnızca kullanıcıya özel
+  çalışma dizininde (`0700` dizin, `0600` izinli `canary.salt`, symlink
+  korumalı ve `no_access_paths` kapsamında) tutulan yerel salt ile hesaplanan
+  tek yönlü HMAC-SHA256 özetleri saklanır. Güçlü canary'lerin ham, küçük harf,
+  ters, Base64, URL-safe Base64, Base32, ROT13 ve Hex varyantları sunucular
+  arasında paylaşılır; böylece `external_network_tools` dışındaki araçlardan
+  yapılan sızdırmalar da diğer sunucularda `DENY` ile engellenir
+  (`cross_server_taint.enabled: false` iken paylaşım kapalıdır).
+- **`tool_guard` politikası ve MCP `annotations` desteği:**
+  `PolicyConfig` ve her iki `default_policy.yaml` kopyasına `tool_guard`
+  (`secret_taint_mode: denylist | allowlist`, `secret_taint_unlisted`,
+  `secret_taint_allowed_tools`, `respect_annotations`) eklendi. `Interceptor`,
+  `tools/list` yanıtlarından öğrendiği (ve `tool_pinning` ile sabitlediği)
+  `annotations` bilgilerini koruyucu drift birleştirmesiyle `PolicyEngine`'e
+  iletir: `openWorldHint: true` araçlar dış ağ aracı gibi (`CLEAN` → `ASK_USER`,
+  taint'li → `DENY`, yanıtları `UNTRUSTED_INPUT`), `destructiveHint: true`
+  araçlar `UNTRUSTED_INPUT`'ta `ASK_USER`, `SECRET_TAINT`'te `DENY` alır;
+  `readOnlyHint: true` hiçbir güvenlik kuralını gevşetmez.
 - **Canary ve sır tarama güçlendirmesi (`secret_scanner` & yapısal ayrıştırıcı):**
   `PolicyConfig` ve her iki `default_policy.yaml` kopyasına `secret_scanner.enabled`
   (varsayılan `true`) ile `secret_scanner.mark_taint` (varsayılan `false`)

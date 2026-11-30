@@ -1,11 +1,16 @@
 import hashlib
 import json
+import os
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from intentguard.storage.audit_db import (
     AuditDB,
+    canary_salt_path,
     canonical_tool_schema,
     server_id_for_command,
     server_name_for_command,
@@ -336,3 +341,103 @@ def test_server_name_is_derived_from_wrapped_target() -> None:
     assert server_name_for_command(["python", r"C:\servers\mock_mcp.py"]) == "mock_mcp.py"
     assert server_name_for_command(["python", "-m", "server_filesystem"]) == "server_filesystem"
     assert server_name_for_command(["npx", "-y", "@example/fetch-server"]) == "@example/fetch-server"
+
+
+def test_shared_canaries_upsert_ttl_prune_and_validation() -> None:
+    database = AuditDB(":memory:")
+    tables = {
+        row["name"]
+        for row in database._connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    assert "shared_canaries" in tables
+
+    now = datetime.now(timezone.utc)
+    digest_a = hashlib.sha256(b"token-a").hexdigest()
+    digest_b = hashlib.sha256(b"token-b").hexdigest()
+
+    assert (
+        database.upsert_shared_canaries(
+            [digest_a.upper(), digest_a, digest_b],
+            origin_server="filesystem",
+            ttl_seconds=30,
+            now=now,
+        )
+        == 2
+    )
+    assert database.get_active_shared_canary_hashes(now=now + timedelta(seconds=10)) == frozenset(
+        {digest_a, digest_b}
+    )
+
+    # Shorter TTL on re-upsert must not shorten existing expiration
+    database.upsert_shared_canaries(
+        [digest_a],
+        origin_server="filesystem",
+        ttl_seconds=5,
+        now=now + timedelta(seconds=1),
+    )
+    assert digest_a in database.get_active_shared_canary_hashes(now=now + timedelta(seconds=20))
+
+    # Expired rows are excluded and pruned
+    assert database.get_active_shared_canary_hashes(now=now + timedelta(seconds=31)) == frozenset()
+    assert database.prune_expired_shared_canaries(now=now + timedelta(seconds=31)) == 2
+
+    # Raw secrets or non-64-hex values must be rejected
+    with pytest.raises(ValueError):
+        database.upsert_shared_canaries(["raw-secret-plaintext"])
+    with pytest.raises(ValueError):
+        database.upsert_shared_canaries(["z" * 64])
+
+    # clear_shared_taint must not wipe active shared_canaries
+    database.upsert_shared_canaries([digest_b], origin_server="fs", ttl_seconds=60, now=now)
+    database.upsert_shared_taint(
+        "UNTRUSTED_INPUT", "fetch", "fetch", "https://example.invalid", "Untrusted", now=now
+    )
+    assert database.clear_shared_taint(now=now + timedelta(seconds=1)) is True
+    assert digest_b in database.get_active_shared_canary_hashes(now=now + timedelta(seconds=2))
+    database.close()
+
+
+def test_canary_salt_lifecycle_permissions_and_symlink_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    workspace = tmp_path / "workspace"
+    db_path = workspace / ".intentguard" / "audit.sqlite3"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+
+    # In-memory DB uses ephemeral salt without writing to disk
+    mem_db = AuditDB(":memory:")
+    mem_salt = mem_db.get_canary_salt()
+    assert len(mem_salt) == 32
+    assert not runtime_dir.exists()
+    mem_db.close()
+
+    # File-backed DB creates salt outside workspace with 0700/0600 permissions
+    db1 = AuditDB(db_path)
+    db2 = AuditDB(db_path)
+    salt1 = db1.get_canary_salt()
+    salt2 = db2.get_canary_salt()
+    assert len(salt1) == 32
+    assert salt1 == salt2
+
+    expected_salt_file = canary_salt_path(workspace=workspace, database_path=db_path)
+    assert expected_salt_file.exists()
+    assert workspace not in expected_salt_file.parents
+    if sys.platform != "win32":
+        assert (expected_salt_file.parent.stat().st_mode & 0o777) == 0o700
+        assert (expected_salt_file.stat().st_mode & 0o777) == 0o600
+    db1.close()
+    db2.close()
+
+    # Symlinked canary.salt must be refused
+    if hasattr(os, "symlink"):
+        symlink_salt = tmp_path / "symlink.salt"
+        target_file = tmp_path / "target.txt"
+        target_file.write_text("00" * 32, encoding="utf-8")
+        os.symlink(target_file, symlink_salt)
+        sym_db = AuditDB(tmp_path / "sym.sqlite3", canary_salt_path=symlink_salt)
+        with pytest.raises(PermissionError):
+            sym_db.get_canary_salt()
+        sym_db.close()

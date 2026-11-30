@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from intentguard.config_installer import install_config, uninstall_config
 from intentguard.engine.policy_engine import PolicyEngine
@@ -21,6 +22,7 @@ from intentguard.proxy.http_streamable import (
 )
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
 from intentguard.storage.audit_db import AuditDB
+from intentguard.storage.audit_export import export_audit, write_export_file
 
 
 def _audit_command(database_path: Path, limit: int) -> int:
@@ -64,6 +66,42 @@ def _audit_verify_command(database_path: Path) -> int:
         return 1
 
 
+def _audit_export_command(
+    database_path: Path,
+    fmt: Literal["json", "csv"],
+    *,
+    output_path: Path | None = None,
+    limit: int | None = None,
+    decision: str | None = None,
+    server_name: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> int:
+    try:
+        if not database_path.is_file():
+            raise FileNotFoundError(
+                f"Audit database does not exist: {database_path}"
+            )
+        with AuditDB(database_path) as database:
+            payload = export_audit(
+                database,
+                fmt,
+                limit=limit,
+                decision=decision,
+                server_name=server_name,
+                since=since,
+                until=until,
+            )
+        if output_path is None:
+            sys.stdout.write(payload)
+        else:
+            write_export_file(output_path, payload)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"IntentGuard audit export failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 async def _run_wrap(
     target: list[str],
     workspace: Path,
@@ -72,6 +110,7 @@ async def _run_wrap(
     server_name: str | None = None,
     policy_path: Path | None = None,
     dashboard_connect_port: int | None = None,
+    jsonl_sink_path: Path | None = None,
 ) -> int:
     if dashboard_port is not None and dashboard_connect_port is not None:
         raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
@@ -85,14 +124,18 @@ async def _run_wrap(
             workspace=workspace,
             connect_only=(dashboard_connect_port is not None),
             record_audit=False,
+            jsonl_sink_path=jsonl_sink_path,
         )
         if target_dashboard_port is not None
         else None
     )
     try:
-        with AuditDB(database_path) as database:
+        with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
             engine = PolicyEngine(
-                workspace, policy_path=policy_path, audit_db_path=database_path
+                workspace,
+                policy_path=policy_path,
+                audit_db_path=database_path,
+                audit_jsonl_path=jsonl_sink_path,
             )
             provenance = ProvenanceTracker(workspace, database)
             return await run_stdio_proxy(
@@ -130,6 +173,7 @@ async def _run_http_proxy(
     server_name: str | None,
     allowed_upstream: list[str] | None,
     dashboard_connect_port: int | None = None,
+    jsonl_sink_path: Path | None = None,
 ) -> None:
     if dashboard_port is not None and dashboard_connect_port is not None:
         raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
@@ -143,14 +187,18 @@ async def _run_http_proxy(
             workspace=workspace,
             connect_only=(dashboard_connect_port is not None),
             record_audit=False,
+            jsonl_sink_path=jsonl_sink_path,
         )
         if target_dashboard_port is not None
         else None
     )
     try:
-        with AuditDB(database_path) as database:
+        with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
             engine = PolicyEngine(
-                workspace, policy_path=policy_path, audit_db_path=database_path
+                workspace,
+                policy_path=policy_path,
+                audit_db_path=database_path,
+                audit_jsonl_path=jsonl_sink_path,
             )
             provenance = ProvenanceTracker(workspace, database)
             app = create_http_proxy_app(
@@ -221,6 +269,11 @@ def main(argv: list[str] | None = None) -> int:
             type=Path,
             help="SQLite audit database path.",
         )
+        wrap_parser.add_argument(
+            "--audit-jsonl",
+            type=Path,
+            help="Optional JSONL file sink for structured audit decisions.",
+        )
         try:
             separator = arguments.index("--")
         except ValueError:
@@ -229,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(
                 "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
-                "[--server-name NAME] [--policy PATH] [--db PATH] "
+                "[--server-name NAME] [--policy PATH] [--db PATH] [--audit-jsonl PATH] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
             )
@@ -264,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["policy_path"] = wrap_options.policy
             if wrap_options.dashboard_connect is not None:
                 run_kwargs["dashboard_connect_port"] = wrap_options.dashboard_connect
+            if wrap_options.audit_jsonl is not None:
+                run_kwargs["jsonl_sink_path"] = wrap_options.audit_jsonl
             return asyncio.run(_run_wrap(*run_args, **run_kwargs))
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard wrap failed: {error}", file=sys.stderr)
@@ -288,6 +343,53 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
+    )
+    export_parser = audit_actions.add_parser(
+        "export", help="Export audit decisions as JSON or RFC 4180 CSV."
+    )
+    export_parser.add_argument(
+        "--db",
+        type=Path,
+        default=Path(".intentguard") / "audit.sqlite3",
+        help="SQLite audit database path.",
+    )
+    export_parser.add_argument(
+        "--format",
+        choices=["json", "csv"],
+        required=True,
+        help="Output format (json or csv).",
+    )
+    export_parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Destination file path (defaults to stdout).",
+    )
+    export_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of most recent matching decisions to export.",
+    )
+    export_parser.add_argument(
+        "--decision",
+        default=None,
+        help="Filter by exact decision value (e.g. DENY, ALLOW, ASK_USER).",
+    )
+    export_parser.add_argument(
+        "--server-name",
+        default=None,
+        help="Filter by exact server name.",
+    )
+    export_parser.add_argument(
+        "--since",
+        default=None,
+        help="Filter decisions at or after this ISO-8601 UTC timestamp.",
+    )
+    export_parser.add_argument(
+        "--until",
+        default=None,
+        help="Filter decisions at or before this ISO-8601 UTC timestamp.",
     )
     install_parser = subparsers.add_parser(
         "install",
@@ -334,6 +436,11 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
     )
+    proxy_parser.add_argument(
+        "--audit-jsonl",
+        type=Path,
+        help="Optional JSONL file sink for structured audit decisions.",
+    )
     proxy_dashboard = proxy_parser.add_mutually_exclusive_group()
     proxy_dashboard.add_argument(
         "--dashboard",
@@ -369,6 +476,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
+    )
+    dashboard_parser.add_argument(
+        "--audit-jsonl",
+        type=Path,
+        help="Optional JSONL file sink for structured audit decisions.",
     )
     policy_parser = subparsers.add_parser(
         "policy", help="Validate policy YAML files and explain dry-run decisions."
@@ -454,6 +566,19 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.subcommand == "audit":
         if parsed.audit_action == "verify":
             return _audit_verify_command(parsed.db)
+        if parsed.audit_action == "export":
+            if parsed.limit is not None and parsed.limit < 1:
+                parser.error("--limit must be a positive integer.")
+            return _audit_export_command(
+                parsed.db,
+                parsed.format,
+                output_path=parsed.output,
+                limit=parsed.limit,
+                decision=parsed.decision,
+                server_name=parsed.server_name,
+                since=parsed.since,
+                until=parsed.until,
+            )
         if parsed.limit < 1:
             parser.error("--limit must be a positive integer.")
         return _audit_command(parsed.db, parsed.limit)
@@ -501,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
                     parsed.server_name,
                     parsed.allowed_upstream,
                     dashboard_connect_port=parsed.dashboard_connect,
+                    jsonl_sink_path=parsed.audit_jsonl,
                 )
             )
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
@@ -509,7 +635,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         asyncio.run(
-            DashboardServer(parsed.db, port=parsed.port, workspace=Path.cwd()).serve()
+            DashboardServer(
+                parsed.db,
+                port=parsed.port,
+                workspace=Path.cwd(),
+                jsonl_sink_path=parsed.audit_jsonl,
+            ).serve()
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         print(f"IntentGuard dashboard failed: {error}", file=sys.stderr)

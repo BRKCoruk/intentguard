@@ -69,7 +69,9 @@ button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}
 <option>TOOL_SCHEMA_DRIFT</option><option>TOOL_SCHEMA_DRIFT_DENIED</option>
 <option>TOOL_SCHEMA_REPINNED</option><option>APPROVE_REPIN</option></select>
 <input id="audit-server" placeholder="Sunucu adına göre filtrele" aria-label="Sunucu adına göre filtrele">
-<button id="audit-refresh" type="button" class="tab">Yenile</button></div>
+<button id="audit-refresh" type="button" class="tab">Yenile</button>
+<button id="audit-export-json" type="button" class="tab">JSON İndir</button>
+<button id="audit-export-csv" type="button" class="tab">CSV İndir</button></div>
 <div id="audit-table" class="empty">Denetim kayıtları yükleniyor…</div></section>
 <div class="grid">
 <section class="panel"><h2>Etkin Oturumlar</h2><div id="sessions" class="empty">Oturumlar bekleniyor…</div></section>
@@ -110,6 +112,14 @@ async function refreshAudit(){const decision=document.querySelector('#audit-deci
  server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({limit:'100'});
  if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
  const response=await fetch(`/api/audit?${query}`,{headers:{'X-IntentGuard-Token':csrf}});if(response.ok)showAudit((await response.json()).events)}
+async function exportAudit(format){const decision=document.querySelector('#audit-decision').value,
+ server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({format,limit:'1000'});
+ if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
+ const response=await fetch(`/api/audit/export?${query}`,{headers:{'X-IntentGuard-Token':csrf}});
+ if(!response.ok)return;
+ const blob=await response.blob(),url=URL.createObjectURL(blob),link=document.createElement('a');
+ link.href=url;link.download=`intentguard-audit.${format}`;document.body.append(link);link.click();link.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),1000)}
 function removeApproval(id){const timer=timers.get(id);if(timer)clearInterval(timer);timers.delete(id);
  const card=approvals.querySelector(`[data-approval-id="${CSS.escape(id)}"]`);if(card)card.remove();
  if(!approvals.children.length)approvals.append(el('div','empty','Bekleyen onay yok'))}
@@ -202,6 +212,8 @@ document.querySelector('#audit-decision').addEventListener('change',refreshAudit
 document.querySelector('#audit-server').addEventListener('input',()=>{
  clearTimeout(window.auditFilterTimer);window.auditFilterTimer=setTimeout(refreshAudit,250)});
 document.querySelector('#audit-refresh').addEventListener('click',refreshAudit);
+document.querySelector('#audit-export-json').addEventListener('click',()=>exportAudit('json'));
+document.querySelector('#audit-export-csv').addEventListener('click',()=>exportAudit('csv'));
 const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(csrf)}`);
 ws.onopen=()=>{document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent='Canlı'};
 ws.onclose=()=>{document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent='Yeniden bağlanıyor';setTimeout(()=>location.reload(),2500)};

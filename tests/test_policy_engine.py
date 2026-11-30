@@ -1450,3 +1450,59 @@ per_server_overrides:
         )[0]
         == Decision.DENY
     )
+
+
+def test_audit_jsonl_sink_inside_workspace_is_blocked_by_no_access_paths(
+    tmp_path: Path,
+) -> None:
+    from intentguard.engine.provenance import ProvenanceTracker
+    from intentguard.proxy.interceptor import Interceptor
+    from intentguard.storage.audit_db import AuditDB
+
+    sink_path = tmp_path / "logs" / "siem.jsonl"
+    sink_path.parent.mkdir(parents=True, exist_ok=True)
+    sink_path.write_text('{"event":"existing"}\n', encoding="utf-8")
+
+    engine = PolicyEngine(tmp_path, audit_jsonl_path=sink_path)
+    for action in ("read_file", "write_file", "edit_file", "delete_file", "tool_call"):
+        decision, reason = engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action=action,
+                path=str(sink_path),
+                user_approved=True,
+            )
+        )
+        assert decision == Decision.DENY
+        assert "no-access" in reason.lower()
+
+    for command in (
+        f"cat {sink_path}",
+        "cat logs/siem.jsonl",
+        "cat logs/*.jsonl",
+        "rm -f logs/siem.jsonl",
+    ):
+        shell_decision, _ = engine.evaluate(
+            PolicyRequest(
+                scope="clean",
+                action="shell",
+                command=command,
+                user_approved=True,
+            )
+        )
+        assert shell_decision == Decision.DENY
+
+    # Interceptor auto-protects audit_db.jsonl_sink_path when engine wasn't given it directly
+    auto_engine = PolicyEngine(tmp_path)
+    with AuditDB(tmp_path / ".intentguard" / "audit.sqlite3", jsonl_sink_path=sink_path) as db:
+        provenance = ProvenanceTracker(tmp_path, db)
+        Interceptor(auto_engine, tmp_path, db, provenance, scope="auto")
+    auto_decision, _ = auto_engine.evaluate(
+        PolicyRequest(
+            scope="clean",
+            action="read_file",
+            path="logs/siem.jsonl",
+            user_approved=True,
+        )
+    )
+    assert auto_decision == Decision.DENY

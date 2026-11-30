@@ -32,7 +32,7 @@ from urllib.request import (
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from intentguard.storage.audit_db import (
@@ -40,6 +40,7 @@ from intentguard.storage.audit_db import (
     approval_request_digest,
     redact_sensitive_data,
 )
+from intentguard.storage.audit_export import export_audit
 
 def _load_dashboard_html() -> str:
     """Load the Web HITL dashboard HTML template from package resources."""
@@ -776,8 +777,17 @@ def _dashboard_request_json(
 
 
 class DashboardHub:
-    def __init__(self, database_path: str | Path, port: int = 8765) -> None:
+    def __init__(
+        self,
+        database_path: str | Path,
+        port: int = 8765,
+        *,
+        jsonl_sink_path: str | Path | None = None,
+    ) -> None:
         self.database_path = Path(database_path)
+        self.jsonl_sink_path = (
+            Path(jsonl_sink_path) if jsonl_sink_path is not None else None
+        )
         self.port = port
         self.csrf_token = secrets.token_urlsafe(24)
         self._sessions: dict[str, str] = {}
@@ -939,7 +949,9 @@ class DashboardHub:
                 command_metadata=submission.command_metadata,
                 request_hash=expected_hash,
             )
-            with AuditDB(self.database_path) as database:
+            with AuditDB(
+                self.database_path, jsonl_sink_path=self.jsonl_sink_path
+            ) as database:
                 database.record_approval_request(
                     submission.approval_id,
                     submission.session_id,
@@ -1011,7 +1023,9 @@ class DashboardHub:
                 else "Rejected through the local dashboard."
             )
             try:
-                with AuditDB(self.database_path) as database:
+                with AuditDB(
+                    self.database_path, jsonl_sink_path=self.jsonl_sink_path
+                ) as database:
                     persisted = database.resolve_approval(
                         approval_id,
                         decision,
@@ -1020,7 +1034,9 @@ class DashboardHub:
                         candidate_hash=approval.candidate_hash,
                         expected_request_hash=approval.request_hash,
                     )
-            except sqlite3.Error as error:
+            except PermissionError:
+                raise
+            except (sqlite3.Error, OSError) as error:
                 persisted = False
                 decision = "DENY"
                 resolution_reason = "Audit storage failed; approval denied."
@@ -1187,6 +1203,43 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
             ]
         }
 
+    @app.get("/api/audit/export")
+    async def audit_export(
+        format: Literal["json", "csv"] = Query(default="json"),
+        decision: str | None = Query(default=None, max_length=64),
+        server_name: str | None = Query(default=None, max_length=256),
+        since: str | None = Query(default=None, max_length=64),
+        until: str | None = Query(default=None, max_length=64),
+        limit: int = Query(default=1000, ge=1, le=10000),
+    ) -> Response:
+        try:
+            with AuditDB(hub.database_path) as database:
+                payload = export_audit(
+                    database,
+                    format,
+                    limit=limit,
+                    decision=decision,
+                    server_name=server_name,
+                    since=since,
+                    until=until,
+                )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        media_type = (
+            "application/json; charset=utf-8"
+            if format == "json"
+            else "text/csv; charset=utf-8"
+        )
+        filename = f"intentguard-audit.{format}"
+        return Response(
+            content=payload.encode("utf-8"),
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     @app.get("/api/approvals")
     async def pending_approvals() -> dict[str, object]:
         return {"approvals": hub.pending_approvals()}
@@ -1206,7 +1259,9 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                     detail="Decision events require tool_name, decision, reason, and state.",
                 )
             if event.record_audit:
-                with AuditDB(hub.database_path) as database:
+                with AuditDB(
+                    hub.database_path, jsonl_sink_path=hub.jsonl_sink_path
+                ) as database:
                     database.record_decision(
                         event.session_id,
                         event.tool_name,
@@ -1353,13 +1408,17 @@ class DashboardServer:
         port: int = 8765,
         workspace: str | Path | None = None,
         token_path: str | Path | None = None,
+        *,
+        jsonl_sink_path: str | Path | None = None,
     ) -> None:
         if not 0 < port < 65536:
             raise ValueError("Dashboard port must be between 1 and 65535.")
         self.port = port
         self._workspace = Path(workspace) if workspace is not None else None
         self._explicit_token_path = Path(token_path) if token_path is not None else None
-        self.hub = DashboardHub(database_path, port)
+        self.hub = DashboardHub(
+            database_path, port, jsonl_sink_path=jsonl_sink_path
+        )
         config = uvicorn.Config(
             create_dashboard_app(self.hub),
             host="127.0.0.1",
@@ -1517,6 +1576,7 @@ async def acquire_dashboard(
     token_path: str | Path | None = None,
     connect_only: bool = False,
     record_audit: bool = False,
+    jsonl_sink_path: str | Path | None = None,
 ) -> DashboardConnection:
     """Acquire an owned dashboard server on 127.0.0.1 or attach to a verified existing one."""
     if not 0 < port < 65536:
@@ -1541,6 +1601,7 @@ async def acquire_dashboard(
         port=port,
         workspace=workspace,
         token_path=token_path,
+        jsonl_sink_path=jsonl_sink_path,
     )
     try:
         await server.start()

@@ -9,7 +9,9 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import sys
+import errno
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -257,11 +259,15 @@ class AuditDB:
         path: str | Path,
         *,
         canary_salt_path: str | Path | None = None,
+        jsonl_sink_path: str | Path | None = None,
     ) -> None:
         database_path = str(path)
         self.database_path = database_path
         self._explicit_canary_salt_path = (
             Path(canary_salt_path) if canary_salt_path is not None else None
+        )
+        self.jsonl_sink_path: Path | None = (
+            Path(jsonl_sink_path) if jsonl_sink_path is not None else None
         )
         self._canary_salt: bytes | None = None
         if database_path != ":memory:":
@@ -874,6 +880,82 @@ class AuditDB:
             raise RuntimeError("Tool schema pin disappeared after observation.")
         return pin, drift_started
 
+    @classmethod
+    def _parse_iso_timestamp(cls, value: str | datetime, field_name: str) -> datetime:
+        if isinstance(value, datetime):
+            return cls._utc_timestamp(value)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be a valid ISO-8601 timestamp.")
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError as error:
+            raise ValueError(
+                f"{field_name} must be a valid ISO-8601 timestamp: {value!r}"
+            ) from error
+        return cls._utc_timestamp(parsed)
+
+    def _append_jsonl_sink(self, record: AuditRecord) -> None:
+        if self.jsonl_sink_path is None:
+            return
+        sink_path = self.jsonl_sink_path
+        if sink_path.is_symlink():
+            raise PermissionError(
+                f"Refusing to write audit JSONL sink through a symlink: {sink_path}"
+            )
+        payload = redact_sensitive_data(
+            {
+                "timestamp": record.timestamp,
+                "session_id": record.session_id,
+                "server_name": record.server_name,
+                "transport": record.transport,
+                "tool_name": record.tool_name,
+                "decision": record.decision,
+                "reason": record.reason,
+                "session_state_before": record.session_state_before,
+                "session_state_after": record.session_state_after,
+                "event_hash": record.event_hash,
+            }
+        )
+        encoded = (
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+        sink_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(sink_path, flags, 0o600)
+        except OSError as error:
+            if error.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
+                raise PermissionError(
+                    f"Refusing to write audit JSONL sink through a symlink: {sink_path}"
+                ) from error
+            raise
+        try:
+            file_stat = os.fstat(descriptor)
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise PermissionError(
+                    f"Audit JSONL sink target must be a regular file: {sink_path}"
+                )
+            if sys.platform != "win32":
+                if hasattr(os, "fchmod"):
+                    os.fchmod(descriptor, 0o600)
+                else:
+                    os.chmod(sink_path, 0o600)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with os.fdopen(descriptor, "ab") as handle:
+            handle.write(encoded)
+            handle.flush()
+
     def record_decision(
         self,
         session_id: str,
@@ -885,6 +967,8 @@ class AuditDB:
         session_state_after: str | None = None,
         server_name: str | None = None,
         transport: str = "stdio",
+        *,
+        timestamp: datetime | None = None,
     ) -> AuditRecord:
         if transport not in {"stdio", "http", "sse"}:
             raise ValueError(f"Unknown MCP transport: {transport}")
@@ -896,7 +980,12 @@ class AuditDB:
         )
         state_before = session_state_before or session_state
         state_after = session_state_after or session_state
-        row_id, timestamp, prev_hash, event_hash = self._insert_audit_log(
+        event_timestamp = (
+            self._utc_timestamp(timestamp).isoformat()
+            if timestamp is not None
+            else None
+        )
+        row_id, committed_timestamp, prev_hash, event_hash = self._insert_audit_log(
             session_id,
             tool_name,
             decision,
@@ -905,11 +994,12 @@ class AuditDB:
             state_before,
             state_after,
             server_name=safe_server_name,
+            timestamp=event_timestamp,
             transport=transport,
         )
-        return AuditRecord(
+        record = AuditRecord(
             id=row_id,
-            timestamp=timestamp,
+            timestamp=committed_timestamp,
             session_id=session_id,
             tool_name=tool_name,
             decision=decision,
@@ -922,6 +1012,79 @@ class AuditDB:
             event_hash=event_hash,
             transport=transport,
         )
+        self._append_jsonl_sink(record)
+        return record
+
+    def query_decisions(
+        self,
+        limit: int | None = None,
+        decision: str | None = None,
+        server_name: str | None = None,
+        since: str | datetime | None = None,
+        until: str | datetime | None = None,
+    ) -> list[AuditRecord]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be a positive integer.")
+        since_dt = (
+            self._parse_iso_timestamp(since, "since") if since is not None else None
+        )
+        until_dt = (
+            self._parse_iso_timestamp(until, "until") if until is not None else None
+        )
+        filters: list[str] = []
+        values: list[object] = []
+        if decision:
+            filters.append("decision = ?")
+            values.append(decision)
+        if server_name:
+            filters.append("server_name = ?")
+            values.append(server_name)
+        where = f"WHERE {' AND '.join(filters)}" if filters else ""
+        if since_dt is None and until_dt is None:
+            limit_clause = "LIMIT ?" if limit is not None else ""
+            if limit is not None:
+                values.append(limit)
+            rows = self._connection.execute(
+                f"""
+                SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
+                       COALESCE(session_state_before, session_state) AS session_state_before,
+                       COALESCE(session_state_after, session_state) AS session_state_after,
+                       server_name, prev_hash, event_hash, transport
+                FROM audit_logs
+                {where}
+                ORDER BY id DESC
+                {limit_clause}
+                """,
+                values,
+            ).fetchall()
+            records = [AuditRecord(**dict(row)) for row in rows]
+            records.reverse()
+            return records
+
+        rows = self._connection.execute(
+            f"""
+            SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
+                   COALESCE(session_state_before, session_state) AS session_state_before,
+                   COALESCE(session_state_after, session_state) AS session_state_after,
+                   server_name, prev_hash, event_hash, transport
+            FROM audit_logs
+            {where}
+            ORDER BY id DESC
+            """,
+            values,
+        ).fetchall()
+        matched: list[AuditRecord] = []
+        for row in rows:
+            record_dt = self._parse_iso_timestamp(str(row["timestamp"]), "timestamp")
+            if since_dt is not None and record_dt < since_dt:
+                continue
+            if until_dt is not None and record_dt > until_dt:
+                continue
+            matched.append(AuditRecord(**dict(row)))
+            if limit is not None and len(matched) >= limit:
+                break
+        matched.reverse()
+        return matched
 
     def recent(self, limit: int = 20) -> list[AuditRecord]:
         if limit < 1:
@@ -1027,11 +1190,12 @@ class AuditDB:
                 computed_hash,
             ),
         )
-        self._insert_audit_log(
+        ask_reason = f"Approval requested: {reason}"
+        row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
             session_id,
             tool_name,
             "ASK_USER",
-            f"Approval requested: {reason}",
+            ask_reason,
             taint_state,
             taint_state,
             taint_state,
@@ -1040,6 +1204,23 @@ class AuditDB:
             timestamp=timestamp,
         )
         self._connection.commit()
+        self._append_jsonl_sink(
+            AuditRecord(
+                id=row_id,
+                timestamp=committed_ts,
+                session_id=session_id,
+                tool_name=tool_name,
+                decision="ASK_USER",
+                reason=str(redact_sensitive_data(ask_reason)),
+                session_state=taint_state,
+                session_state_before=taint_state,
+                session_state_after=taint_state,
+                server_name=safe_server_name,
+                prev_hash=prev_hash,
+                event_hash=event_hash,
+                transport=transport,
+            )
+        )
 
     def resolve_approval(
         self,
@@ -1099,11 +1280,12 @@ class AuditDB:
                 ):
                     state_before = shared.taint_level
                 if state_before == "SECRET_TAINT":
-                    self._insert_audit_log(
+                    deny_reason = "DECLASSIFY rejected because the session is SECRET_TAINT."
+                    row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
                         str(row["session_id"]),
                         str(row["tool_name"]),
                         "DENIED",
-                        "DECLASSIFY rejected because the session is SECRET_TAINT.",
+                        deny_reason,
                         state_before,
                         state_before,
                         state_before,
@@ -1111,6 +1293,23 @@ class AuditDB:
                         transport=row["transport"],
                     )
                     self._connection.commit()
+                    self._append_jsonl_sink(
+                        AuditRecord(
+                            id=row_id,
+                            timestamp=committed_ts,
+                            session_id=str(row["session_id"]),
+                            tool_name=str(row["tool_name"]),
+                            decision="DENIED",
+                            reason=deny_reason,
+                            session_state=state_before,
+                            session_state_before=state_before,
+                            session_state_after=state_before,
+                            server_name=row["server_name"],
+                            prev_hash=prev_hash,
+                            event_hash=event_hash,
+                            transport=str(row["transport"]),
+                        )
+                    )
                     raise PermissionError(
                         "SECRET_TAINT sessions cannot be declassified."
                     )
@@ -1125,7 +1324,7 @@ class AuditDB:
                 if cursor.rowcount != 1:
                     self._connection.rollback()
                     return False
-                self._insert_audit_log(
+                row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
                     str(row["session_id"]),
                     str(row["tool_name"]),
                     "DECLASSIFIED",
@@ -1137,6 +1336,27 @@ class AuditDB:
                     transport=row["transport"],
                 )
                 self._connection.commit()
+                self._append_jsonl_sink(
+                    AuditRecord(
+                        id=row_id,
+                        timestamp=committed_ts,
+                        session_id=str(row["session_id"]),
+                        tool_name=str(row["tool_name"]),
+                        decision="DECLASSIFIED",
+                        reason=str(redact_sensitive_data(reason)),
+                        session_state="CLEAN",
+                        session_state_before=state_before,
+                        session_state_after="CLEAN",
+                        server_name=(
+                            str(redact_sensitive_data(row["server_name"]))
+                            if row["server_name"] is not None
+                            else None
+                        ),
+                        prev_hash=prev_hash,
+                        event_hash=event_hash,
+                        transport=str(row["transport"]),
+                    )
+                )
                 return True
             except PermissionError:
                 if self._connection.in_transaction:
@@ -1170,7 +1390,7 @@ class AuditDB:
                 raise ValueError("Re-pinning requires a server id and candidate hash.")
             self._connection.execute("BEGIN IMMEDIATE")
             try:
-                repinned = self._apply_tool_repin(
+                repin_record = self._apply_tool_repin(
                     server_id,
                     str(row["tool_name"]),
                     candidate_hash,
@@ -1179,7 +1399,7 @@ class AuditDB:
                     row["server_name"],
                     row["transport"],
                 )
-                if not repinned:
+                if repin_record is None:
                     self._connection.rollback()
                     return False
                 resolved_at = datetime.now(timezone.utc).isoformat()
@@ -1193,7 +1413,7 @@ class AuditDB:
                 if cursor.rowcount != 1:
                     self._connection.rollback()
                     return False
-                self._insert_audit_log(
+                row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
                     str(row["session_id"]),
                     str(row["tool_name"]),
                     "APPROVE_REPIN",
@@ -1205,6 +1425,28 @@ class AuditDB:
                     transport=row["transport"],
                 )
                 self._connection.commit()
+                self._append_jsonl_sink(repin_record)
+                self._append_jsonl_sink(
+                    AuditRecord(
+                        id=row_id,
+                        timestamp=committed_ts,
+                        session_id=str(row["session_id"]),
+                        tool_name=str(row["tool_name"]),
+                        decision="APPROVE_REPIN",
+                        reason=str(redact_sensitive_data(reason)),
+                        session_state=state_before,
+                        session_state_before=state_before,
+                        session_state_after=state_before,
+                        server_name=(
+                            str(redact_sensitive_data(row["server_name"]))
+                            if row["server_name"] is not None
+                            else None
+                        ),
+                        prev_hash=prev_hash,
+                        event_hash=event_hash,
+                        transport=str(row["transport"]),
+                    )
+                )
                 return True
             except Exception:
                 self._connection.rollback()
@@ -1225,7 +1467,7 @@ class AuditDB:
         if cursor.rowcount != 1:
             self._connection.rollback()
             return False
-        self._insert_audit_log(
+        row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
             str(row["session_id"]),
             str(row["tool_name"]),
             result,
@@ -1237,6 +1479,27 @@ class AuditDB:
             transport=row["transport"],
         )
         self._connection.commit()
+        self._append_jsonl_sink(
+            AuditRecord(
+                id=row_id,
+                timestamp=committed_ts,
+                session_id=str(row["session_id"]),
+                tool_name=str(row["tool_name"]),
+                decision=result,
+                reason=str(redact_sensitive_data(reason)),
+                session_state=state_after,
+                session_state_before=state_before,
+                session_state_after=state_after,
+                server_name=(
+                    str(redact_sensitive_data(row["server_name"]))
+                    if row["server_name"] is not None
+                    else None
+                ),
+                prev_hash=prev_hash,
+                event_hash=event_hash,
+                transport=str(row["transport"]),
+            )
+        )
         return True
 
     def repin_tool_schema(
@@ -1251,7 +1514,7 @@ class AuditDB:
     ) -> bool:
         self._connection.execute("BEGIN IMMEDIATE")
         try:
-            repinned = self._apply_tool_repin(
+            repin_record = self._apply_tool_repin(
                 server_id,
                 tool_name,
                 candidate_hash,
@@ -1260,10 +1523,11 @@ class AuditDB:
                 server_name,
                 transport,
             )
-            if not repinned:
+            if repin_record is None:
                 self._connection.rollback()
                 return False
             self._connection.commit()
+            self._append_jsonl_sink(repin_record)
             return True
         except Exception:
             self._connection.rollback()
@@ -1278,7 +1542,7 @@ class AuditDB:
         session_state: str,
         server_name: str | None = None,
         transport: str = "stdio",
-    ) -> bool:
+    ) -> AuditRecord | None:
         pin = self._connection.execute(
             """
             SELECT candidate_schema_json FROM tool_pins
@@ -1288,7 +1552,7 @@ class AuditDB:
             (server_id, tool_name, candidate_hash),
         ).fetchone()
         if pin is None:
-            return False
+            return None
         now = datetime.now(timezone.utc).isoformat()
         cursor = self._connection.execute(
             """
@@ -1306,19 +1570,38 @@ class AuditDB:
             (now, now, server_id, tool_name, candidate_hash),
         )
         if cursor.rowcount != 1:
-            return False
-        self._insert_audit_log(
+            return None
+        repin_reason = f"Tool schema re-pinned for server {server_id}."
+        row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
             session_id,
             tool_name,
             "TOOL_SCHEMA_REPINNED",
-            f"Tool schema re-pinned for server {server_id}.",
+            repin_reason,
             session_state,
             session_state,
             session_state,
             server_name=server_name,
             transport=transport,
         )
-        return True
+        return AuditRecord(
+            id=row_id,
+            timestamp=committed_ts,
+            session_id=session_id,
+            tool_name=tool_name,
+            decision="TOOL_SCHEMA_REPINNED",
+            reason=str(redact_sensitive_data(repin_reason)),
+            session_state=session_state,
+            session_state_before=session_state,
+            session_state_after=session_state,
+            server_name=(
+                str(redact_sensitive_data(server_name))
+                if server_name is not None
+                else None
+            ),
+            prev_hash=prev_hash,
+            event_hash=event_hash,
+            transport=transport,
+        )
 
     def _insert_audit_log(
         self,

@@ -99,6 +99,16 @@ class Interceptor:
             self.engine._audit_db_path = Path(
                 os.path.realpath(os.fspath(self.audit_db.database_path))
             )
+        if (
+            self.engine._audit_jsonl_path is None
+            and self.audit_db.jsonl_sink_path is not None
+        ):
+            resolved_jsonl = Path(self.audit_db.jsonl_sink_path).expanduser()
+            if not resolved_jsonl.is_absolute():
+                resolved_jsonl = self.workspace / resolved_jsonl
+            self.engine._audit_jsonl_path = Path(
+                os.path.realpath(os.fspath(resolved_jsonl))
+            )
         if self.engine.provenance is None:
             self.engine.provenance = provenance
         self.provenance = provenance

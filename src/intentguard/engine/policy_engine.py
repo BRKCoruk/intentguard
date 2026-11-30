@@ -515,6 +515,7 @@ class PolicyEngine:
         config: PolicyConfig | None = None,
         audit_db_path: str | Path | None = None,
         provenance: ProvenanceTracker | None = None,
+        audit_jsonl_path: str | Path | None = None,
     ) -> None:
         self.workspace = Path(workspace)
         self.provenance = provenance
@@ -523,6 +524,15 @@ class PolicyEngine:
             if audit_db_path is not None and str(audit_db_path) != ":memory:"
             else None
         )
+        if audit_jsonl_path is not None:
+            resolved_jsonl = Path(audit_jsonl_path).expanduser()
+            if not resolved_jsonl.is_absolute():
+                resolved_jsonl = self.workspace / resolved_jsonl
+            self._audit_jsonl_path: Path | None = Path(
+                os.path.realpath(os.fspath(resolved_jsonl))
+            )
+        else:
+            self._audit_jsonl_path = None
         if config is not None and policy_path is not None:
             raise ValueError("Provide either config or policy_path, not both.")
         if config is None:
@@ -1278,6 +1288,12 @@ class PolicyEngine:
             == os.path.normcase(os.fspath(self._active_policy_path))
         ):
             return True
+        if (
+            self._audit_jsonl_path is not None
+            and os.path.normcase(os.path.realpath(path))
+            == os.path.normcase(os.fspath(self._audit_jsonl_path))
+        ):
+            return True
         runtime_root = os.fspath(dashboard_runtime_root())
         token_dir = os.fspath(dashboard_token_dir(self.workspace, self._audit_db_path))
         home_run = os.path.realpath(os.fspath(Path.home() / ".intentguard" / "run"))
@@ -1291,6 +1307,8 @@ class PolicyEngine:
             dynamic_patterns.extend(
                 [db_str, f"{db_str}-wal", f"{db_str}-shm", f"{db_str}-journal"]
             )
+        if self._audit_jsonl_path is not None:
+            dynamic_patterns.append(os.fspath(self._audit_jsonl_path))
         return matches_path_patterns(
             path,
             self.workspace,
@@ -1300,10 +1318,16 @@ class PolicyEngine:
     def _is_protected_path(self, path: str) -> bool:
         if matches_path_patterns(path, self.workspace, self.config.protected_paths):
             return True
-        return (
+        if (
             self._active_policy_path is not None
             and os.path.normcase(os.path.realpath(path))
             == os.path.normcase(os.fspath(self._active_policy_path))
+        ):
+            return True
+        return (
+            self._audit_jsonl_path is not None
+            and os.path.normcase(os.path.realpath(path))
+            == os.path.normcase(os.fspath(self._audit_jsonl_path))
         )
 
     def _shell_command_context(
@@ -1495,6 +1519,8 @@ class PolicyEngine:
             targets.append(self._active_policy_path)
         if self._audit_db_path is not None:
             targets.append(self._audit_db_path)
+        if self._audit_jsonl_path is not None:
+            targets.append(self._audit_jsonl_path)
         return self._shell_glob_matches_any_target(canonical_path, targets)
 
     def _is_protected_shell_path(self, canonical_path: str) -> bool:
@@ -1514,6 +1540,8 @@ class PolicyEngine:
         ]
         if self._active_policy_path is not None:
             targets.append(self._active_policy_path)
+        if self._audit_jsonl_path is not None:
+            targets.append(self._audit_jsonl_path)
         return self._shell_glob_matches_any_target(canonical_path, targets)
 
     @staticmethod

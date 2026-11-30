@@ -186,9 +186,11 @@ neden gösterilir.
 Risk ve transport rozetleri, üç parçalı insan dili özeti, kritik parametreler
 ve son beş etkinliğin oturum zaman çizelgesi onay kararını destekler.
 Filtrelenebilir Denetim Geçmişi sekmesi karar (`SECRET_DETECTED` dahil) ve sunucu
-adına göre arama sunar; sunucu adının yanında `STDIO`, `HTTP` veya `SSE`
-rozetini gösterir. Yüksek riskli izinlerde yanlış tıklamayı önlemek için iki
-adımlı onay ister.
+adına göre arama, ayrıca etkin filtrelerle `JSON İndir` ve `CSV İndir`
+düğmeleri sunar (`/api/audit/export`, token yalnızca `X-IntentGuard-Token` /
+`Authorization: Bearer` başlığında gönderilir, URL query'ye yazılmaz); sunucu
+adının yanında `STDIO`, `HTTP` veya `SSE` rozetini gösterir. Yüksek riskli
+izinlerde yanlış tıklamayı önlemek için iki adımlı onay ister.
 
 ### Yapılandırma otomasyonu ve audit doğrulaması
 
@@ -397,14 +399,34 @@ npm paketini ilk çalıştırmada indirebilir. `intentguard` PATH'te değilse
 seferlik çalıştırma için `uvx --from intentguard-mcp intentguard wrap ...`
 seçeneği de vardır.
 
-### Denetim, politika doğrulama ve demo
+### Denetim, dışa aktarma, SIEM JSONL sink ve politika doğrulama
 
-Son denetim kayıtlarını listeleyin:
+Son denetim kayıtlarını listeleyin, hash zincirini doğrulayın veya JSON/CSV
+olarak dışa aktarın (`redact_sensitive_data` uygulanır; CSV çıktısında RFC 4180
+biçimi ve `=`, `+`, `-`, `@`, `\t`, `\r` formül enjeksiyonu koruması bulunur):
 
 ```console
 intentguard audit
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
+intentguard audit verify --db .intentguard/audit.sqlite3
+intentguard audit export --db .intentguard/audit.sqlite3 --format json --decision DENY --limit 100
+intentguard audit export --db .intentguard/audit.sqlite3 --format csv --server-name fetch --since 2026-11-30T00:00:00Z --output audit.csv
 ```
+
+Kurumsal SIEM / log toplayıcılar için `wrap`, `proxy` ve `dashboard`
+komutlarına `--audit-jsonl PATH` vererek her politika kararının ardından tek
+satır yapılandırılmış ve maskelenmiş JSONL kaydı yazabilirsiniz (`0600` dosya
+izinleri, `O_NOFOLLOW` ile sembolik bağ reddi; çalışma alanı içindeki sink yolu
+`no_access_paths` ile ajan erişimine kapatılır):
+
+```console
+intentguard wrap --audit-jsonl .intentguard/siem.jsonl -- <mcp-server-komutu> [argümanlar...]
+intentguard proxy --target https://mcp.example.com/mcp --audit-jsonl /var/log/intentguard/siem.jsonl
+intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
+```
+
+(`ASK_USER` kararları tarayıcıdaki Approve/Deny panelinde
+bekler.)
 
 Politika YAML dosyalarını başlatmadan önce doğrulayın ve tekil araç çağrıları için kuru çalıştırma (dry-run) kararı alın:
 
@@ -563,7 +585,7 @@ yönlendirmeleri ve sistem vekili devre dışıdır; yetkisiz/yabancı bir servi
 token gönderilmez), ardından `dashboard.token` ile `200` yanıtını doğrulayarak
 `POST /api/events` ve HITL onay uçlarına bağlanır; ikincil süreçler kapandığında
 ortak `dashboard.token` dosyasına dokunmaz. Ana sayfa, tüm `GET`/`POST /api/*` uçları
-(`/api/state`, `/api/events`, `/api/audit`, `/api/approvals`, karar ve bekleme
+(`/api/state`, `/api/events`, `/api/audit`, `/api/audit/export`, `/api/approvals`, karar ve bekleme
 uçları) ile `/ws` WebSocket bağlantısı token doğrulaması (`Authorization: Bearer`
 veya `X-IntentGuard-Token`; sabit zamanlı `hmac.compare_digest` karşılaştırması)
 gerektirir. Karar API'si ayrıca `Origin` denetimi yapar ve her onay kararını

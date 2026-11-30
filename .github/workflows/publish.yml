@@ -16,9 +16,68 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Verify release tag matches pyproject.toml and package version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          sys.path.insert(0, "src")
+          import intentguard
+
+          tag = os.environ["RELEASE_TAG"]
+          if not tag.startswith("v"):
+              raise SystemExit(f"Release tag must start with 'v': {tag!r}")
+          expected_version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          if tag[1:] != expected_version:
+              raise SystemExit(
+                  f"Release tag {tag!r} does not match pyproject.toml version {expected_version!r}"
+              )
+          if intentguard.__version__ != expected_version:
+              raise SystemExit(
+                  f"intentguard.__version__ {intentguard.__version__!r} does not match {expected_version!r}"
+              )
+          print(f"Verified release tag {tag} matches package version {expected_version}")
+          PY
+      - name: Verify policy file parity
+        run: >-
+          python -c "from pathlib import Path;
+          assert Path('policies/default_policy.yaml').read_bytes()
+          == Path('src/intentguard/policies/default_policy.yaml').read_bytes(),
+          'default_policy.yaml copies differ'"
+      - name: Install test dependencies
+        run: python -m pip install -e ".[test]"
+      - name: Run tests
+        run: pytest -v
       - name: Install build tools
         run: python -m pip install build
       - name: Build source and wheel distributions
         run: python -m build
+      - name: Verify packaged data in wheel
+        run: |
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected exactly one wheel in dist/, found: {wheels}")
+          with zipfile.ZipFile(wheels[0], "r") as zf:
+              names = set(zf.namelist())
+          required = {
+              "intentguard/policies/default_policy.yaml",
+              "intentguard/hitl/static/dashboard.html",
+          }
+          missing = sorted(required - names)
+          if missing:
+              raise SystemExit(f"Wheel {wheels[0].name} is missing packaged files: {missing}")
+          print(f"Verified wheel {wheels[0].name} contains: {sorted(required)}")
+          PY
       - name: Publish to PyPI with trusted publishing
         uses: pypa/gh-action-pypi-publish@release/v1

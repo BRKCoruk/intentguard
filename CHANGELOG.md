@@ -4,7 +4,20 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
 ### Eklenenler
+- **Çoklu platform CI matrisi, statik analiz ve yayın doğrulaması:**
+  `.github/workflows/ci.yml` içine `ubuntu-latest` (`3.11`, `3.12`, `3.13`),
+  `macos-latest` (`3.12`) ve `windows-latest` (`3.12`) test matrisi, platform
+  bağımsız politika bayt eşitliği kontrolü ve `static-analysis` işi (`compileall`,
+  `ruff`, `mypy`; `dev` opsiyonel bağımlılık grubu altında) eklendi.
+  `.github/workflows/publish.yml` ise paket oluşturma ve PyPI yayını öncesinde
+  git tag / `pyproject.toml` / `intentguard.__version__` tutarlılığını, politika
+  eşliğini, tam test suite'ini ve üretilen wheel içindeki paket verilerini doğrular.
+- **`SECURITY.md` eklendi:** Desteklenen sürüm politikası, GitHub Security
+  Advisories üzerinden sorumlu zafiyet bildirimi süreci ve kapsam içi/dışı
+  tehdit modeli özeti belgelendi.
 - **Çoklu MCP sunucusu için paylaşılan Dashboard istemci modu:**
   `intentguard wrap` ve `intentguard proxy` komutlarına `--dashboard-connect [PORT]`
   eklendi; `--dashboard [PORT]` ise port hâlihazırda çalışan doğrulanmış bir
@@ -17,6 +30,13 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
   parametresiyle hem sarmalanan stdio `wrap` argümanlarına hem de üretilen uzak
   `proxy` komutlarına `--dashboard <PORT>` ekler ve uzak proxy portlarını
   dashboard portuyla çakışmayacak şekilde ayırır; `uninstall` temiz geri yükler.
+
+### Değiştirilenler
+- **Dashboard HTML/CSS/JS şablonu ayrı paket dosyasına taşındı:**
+  `src/intentguard/hitl/dashboard.py` içindeki gömülü `_DASHBOARD_HTML` şablonu
+  `src/intentguard/hitl/static/dashboard.html` dosyasına ayrıştırılarak
+  `importlib.resources` üzerinden yüklenir hâle getirildi ve `pyproject.toml`
+  `[tool.setuptools.package-data]` listesine `hitl/static/*.html` eklendi.
 
 ### Düzeltilenler
 - **HTTP/SSE oturum TTL, LRU kapasite sınırı ve kopan SSE akışı temizliği:**

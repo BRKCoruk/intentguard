@@ -4,18 +4,63 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  static-analysis:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify policy file parity
+        run: >-
+          python -c "from pathlib import Path;
+          assert Path('policies/default_policy.yaml').read_bytes()
+          == Path('src/intentguard/policies/default_policy.yaml').read_bytes(),
+          'default_policy.yaml copies differ'"
+      - name: Bytecode syntax check
+        run: python -m compileall -q src tests
+      - name: Install dev static analysis tools
+        run: python -m pip install -e ".[dev]"
+      - name: Run Ruff critical checks
+        run: ruff check --select E9,F63,F7,F82 src tests
+      - name: Run Ruff full lint (advisory)
+        continue-on-error: true
+        run: ruff check src tests
+      - name: Run Mypy type check (advisory)
+        continue-on-error: true
+        run: mypy --ignore-missing-imports src
+
+  test:
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Verify policy file parity
+        run: >-
+          python -c "from pathlib import Path;
+          assert Path('policies/default_policy.yaml').read_bytes()
+          == Path('src/intentguard/policies/default_policy.yaml').read_bytes(),
+          'default_policy.yaml copies differ'"
       - name: Install test dependencies
         run: python -m pip install -e ".[test]"
       - name: Run tests

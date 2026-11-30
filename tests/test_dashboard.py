@@ -1,10 +1,14 @@
 import asyncio
 import hashlib
+from importlib import resources
 import json
 import os
 import socket
 import stat
+import subprocess
 import sys
+import tomllib
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -14,6 +18,7 @@ import websockets
 from intentguard.engine.policy_engine import PolicyConfig, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
+from intentguard.hitl import dashboard as dashboard_module
 from intentguard.hitl.dashboard import (
     DashboardApprovalClient,
     DashboardHub,
@@ -1525,3 +1530,97 @@ def test_dashboard_ui_supports_secret_detected_and_turkish_empty_states() -> Non
     assert "No policy events yet" not in _DASHBOARD_HTML
     assert "Etkin oturum yok" in _DASHBOARD_HTML
     assert "Henüz politika olayı yok" in _DASHBOARD_HTML
+
+
+def test_dashboard_html_loaded_from_packaged_static_file() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    static_html = repo_root / "src" / "intentguard" / "hitl" / "static" / "dashboard.html"
+    dashboard_py = repo_root / "src" / "intentguard" / "hitl" / "dashboard.py"
+    pyproject_path = repo_root / "pyproject.toml"
+
+    assert static_html.is_file()
+    packaged_text = (
+        resources.files("intentguard.hitl")
+        .joinpath("static", "dashboard.html")
+        .read_text(encoding="utf-8")
+    )
+    assert packaged_text == _DASHBOARD_HTML
+    assert packaged_text == dashboard_module._load_dashboard_html()
+    assert "<!doctype html>" in _DASHBOARD_HTML
+    assert "__CSRF_TOKEN__" in _DASHBOARD_HTML
+    assert "<!doctype html>" not in dashboard_py.read_text(encoding="utf-8")
+
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    package_data = pyproject["tool"]["setuptools"]["package-data"]["intentguard"]
+    assert "hitl/static/*.html" in package_data
+    assert "policies/*.yaml" in package_data
+
+
+def test_dashboard_html_loads_from_installed_wheel_layout(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    pkg_root = repo_root / "src" / "intentguard"
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    package_data_globs = pyproject["tool"]["setuptools"]["package-data"]["intentguard"]
+
+    wheel_path = tmp_path / "intentguard_mcp-0.5.0-py3-none-any.whl"
+    added: set[str] = set()
+    with zipfile.ZipFile(wheel_path, "w") as wheel_zip:
+        for py_file in sorted(pkg_root.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            arcname = f"intentguard/{py_file.relative_to(pkg_root).as_posix()}"
+            if arcname not in added:
+                wheel_zip.write(py_file, arcname)
+                added.add(arcname)
+        for pattern in package_data_globs:
+            for data_file in sorted(pkg_root.glob(pattern)):
+                if data_file.is_file():
+                    arcname = f"intentguard/{data_file.relative_to(pkg_root).as_posix()}"
+                    if arcname not in added:
+                        wheel_zip.write(data_file, arcname)
+                        added.add(arcname)
+
+    with zipfile.ZipFile(wheel_path, "r") as wheel_zip:
+        names = set(wheel_zip.namelist())
+        assert "intentguard/hitl/static/dashboard.html" in names
+        assert "intentguard/policies/default_policy.yaml" in names
+        site_packages = tmp_path / "site-packages"
+        wheel_zip.extractall(site_packages)
+
+    probe_script = f"""
+import asyncio
+import sys
+from pathlib import Path
+import httpx
+
+site_packages = Path({str(site_packages)!r}).resolve()
+sys.path.insert(0, str(site_packages))
+
+from intentguard.hitl import dashboard
+
+assert Path(dashboard.__file__).resolve().is_relative_to(site_packages)
+html = dashboard._load_dashboard_html()
+assert "<!doctype html>" in html
+assert "__CSRF_TOKEN__" in html
+
+hub = dashboard.DashboardHub(Path({str(tmp_path / "audit.sqlite3")!r}))
+app = dashboard.create_dashboard_app(hub)
+
+async def check() -> None:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        response = await client.get("/", params={{"token": hub.csrf_token}})
+        assert response.status_code == 200
+        assert hub.csrf_token in response.text
+        assert "__CSRF_TOKEN__" not in response.text
+
+asyncio.run(check())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

@@ -1,6 +1,6 @@
 # IntentGuard
 
-[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp?v=0.4.1)](https://pypi.org/project/intentguard-mcp/)
+[![PyPI](https://img.shields.io/pypi/v/intentguard-mcp?v=0.5.0)](https://pypi.org/project/intentguard-mcp/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-6A5ACD)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -530,6 +530,9 @@ onaylanan çağrının (`session_id` + araç adı + kanonik argümanlar) SHA-256
 zorunlu kılar, bu nedenle başka bir çağrı aynı `approval_id` ile onaylanamaz.
 Token'ı paylaşmayın. Audit veritabanı varsayılan olarak çalışma alanındaki
 `.intentguard/audit.sqlite3` konumuna yazılır.
+
+Güvenlik açığı bildirimi, desteklenen sürümler ve tehdit modeli özeti için
+[`SECURITY.md`](SECURITY.md) dosyasına bakın.
 
 ## Lisans
 

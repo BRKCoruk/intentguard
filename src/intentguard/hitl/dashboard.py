@@ -16,11 +16,12 @@ import secrets
 import socket
 import sqlite3
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from importlib import resources
 from pathlib import Path
 from typing import Literal
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
@@ -40,219 +41,16 @@ from intentguard.storage.audit_db import (
     redact_sensitive_data,
 )
 
-_DASHBOARD_HTML = """<!doctype html>
-<html lang="tr">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="intentguard-token" content="__CSRF_TOKEN__">
-<title>IntentGuard</title>
-<style>
-:root{color-scheme:dark;--bg:#0b1020;--panel:#131b2e;--line:#25314b;--text:#e5ecf8;
---muted:#91a0ba;--green:#42d392;--red:#ff667d;--amber:#f6c453;--blue:#6ca8ff}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#172441,var(--bg) 55%);
-color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
-main{max-width:1180px;margin:0 auto;padding:36px 22px}header{display:flex;justify-content:space-between;
-align-items:center;margin-bottom:26px}h1{font-size:25px;margin:0;letter-spacing:.02em}
-.live{color:var(--muted);font-size:13px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;
-background:var(--amber);margin-right:8px}.dot.on{background:var(--green);box-shadow:0 0 12px var(--green)}
-.grid{display:grid;grid-template-columns:1fr 2fr;gap:18px}.panel{background:rgba(19,27,46,.92);
-border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:0 12px 35px #0002}
-h2{font-size:14px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:0 0 16px}
-.session{padding:12px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;
-gap:12px}.session:first-child{border-top:0}.id{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
-.badge{font-size:11px;font-weight:700;border-radius:999px;padding:4px 8px;white-space:nowrap}
-.transport{color:#c7d7f5;background:#26344f;letter-spacing:.04em}
-.CLEAN,.ALLOW,.ALLOW_ONCE,.DECLASSIFIED{color:var(--green);background:#123a30}.UNTRUSTED_INPUT,.ASK_USER{color:var(--amber);background:#41351b}
-.SECRET_TAINT,.DENY,.DENIED,.SECRET_DETECTED{color:var(--red);background:#451f2b}.event{display:grid;grid-template-columns:150px minmax(100px,max-content) 1fr;
-gap:12px;padding:11px 0;border-top:1px solid var(--line);align-items:start}.event:first-child{border-top:0}
-.reason,.muted{color:var(--muted);overflow-wrap:anywhere}.empty{color:var(--muted);padding:10px 0}
-.tabs{display:flex;gap:8px;margin-bottom:14px}.tab{background:#1b263d;color:var(--muted);border:1px solid var(--line)}
-.tab.active{color:var(--text);border-color:var(--blue);background:#1b3153}.tab-panel[hidden]{display:none}
-.pending{margin-bottom:18px}.approval{border:1px solid #55451e;border-radius:10px;padding:18px;margin-top:12px;
-background:linear-gradient(130deg,#241f19,#171c2a)}.approval-head{display:flex;justify-content:space-between;
-align-items:center;gap:12px;flex-wrap:wrap}.approval-meta{color:var(--muted);font-size:13px;margin:8px 0}
-.approval-reason{color:#f3d996;margin:10px 0}.schema-change{margin-top:12px}.approval pre{white-space:pre-wrap;overflow-wrap:anywhere;
-max-height:220px;overflow:auto;background:#0a0e19;border:1px solid var(--line);padding:12px;border-radius:8px;
-font:12px/1.5 ui-monospace,monospace;color:#d4def0}.approval-actions{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap}
-.decision-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:16px 0}
-.decision-box{background:#0e1627;border:1px solid var(--line);border-radius:9px;padding:12px}
-.decision-box strong{display:block;color:#b8c9e6;font-size:12px;margin-bottom:5px}
-.risk{font-size:11px;font-weight:800;border-radius:999px;padding:5px 10px}
-.risk-LOW{color:var(--green);background:#123a30}.risk-MEDIUM{color:var(--amber);background:#41351b}
-.risk-HIGH{color:#ffb36b;background:#482d1b}.risk-CRITICAL{color:var(--red);background:#451f2b}
-.param-list{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.param{background:#101a2d;border:1px solid var(--line);
-border-radius:8px;padding:7px 10px;font-size:12px;overflow-wrap:anywhere}.param strong{color:#b8c9e6}
-.timeline{border-left:2px solid #344463;margin:8px 0 0 5px;padding-left:14px}.timeline-item{position:relative;
-padding:3px 0 8px;color:var(--muted);font-size:12px}.timeline-item:before{content:'';position:absolute;left:-20px;top:10px;
-width:8px;height:8px;border-radius:50%;background:var(--blue)}
-.effect{font-size:12px;color:var(--muted);margin-top:8px}.filters{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}
-.filters select,.filters input{background:#0e1627;color:var(--text);border:1px solid var(--line)}
-table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--line);
-vertical-align:top}th{color:#b8c9e6}td{overflow-wrap:anywhere}
-button,select,input{border-radius:8px;padding:8px 14px;font:inherit}button{border:0;font-weight:700;cursor:pointer}
-button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}.deny{background:#9e3145;color:white}
-.confirm{background:#bc7621;color:#17100a}.countdown{font-variant-numeric:tabular-nums;color:var(--amber);font-weight:700}
-@media(max-width:760px){.grid{grid-template-columns:1fr}.event{grid-template-columns:1fr;gap:4px}header{align-items:flex-start;gap:12px;flex-direction:column}.decision-grid{grid-template-columns:1fr}}
-</style>
-</head>
-<body><main>
-<header><h1>IntentGuard <span style="color:#6ca8ff">/</span> Runtime Monitor</h1>
-<div class="live"><span id="dot" class="dot"></span><span id="connection">Bağlanıyor</span></div></header>
-<nav class="tabs" aria-label="Panel bölümleri">
-<button type="button" class="tab active" data-tab="pending-panel">Bekleyen Onaylar</button>
-<button type="button" class="tab" data-tab="audit-panel">Denetim Geçmişi (Audit Log)</button></nav>
-<section id="pending-panel" class="tab-panel panel pending"><h2>Bekleyen Onaylar</h2>
-<div id="approvals" class="empty">Bekleyen onay yok</div></section>
-<section id="audit-panel" class="tab-panel panel pending" hidden><h2>Denetim Geçmişi (Audit Log)</h2>
-<div class="filters"><select id="audit-decision" aria-label="Karara göre filtrele">
-<option value="">Tüm kararlar</option><option>DENY</option><option>DENIED</option><option>SECRET_DETECTED</option><option>ASK_USER</option>
-<option>ALLOW</option><option>ALLOW_ONCE</option><option>DECLASSIFIED</option>
-<option>TOOL_SCHEMA_DRIFT</option><option>TOOL_SCHEMA_DRIFT_DENIED</option>
-<option>TOOL_SCHEMA_REPINNED</option><option>APPROVE_REPIN</option></select>
-<input id="audit-server" placeholder="Sunucu adına göre filtrele" aria-label="Sunucu adına göre filtrele">
-<button id="audit-refresh" type="button" class="tab">Yenile</button></div>
-<div id="audit-table" class="empty">Denetim kayıtları yükleniyor…</div></section>
-<div class="grid">
-<section class="panel"><h2>Etkin Oturumlar</h2><div id="sessions" class="empty">Oturumlar bekleniyor…</div></section>
-<section class="panel"><h2>Son Politika Olayları</h2><div id="events" class="empty">Denetim kayıtları yükleniyor…</div></section>
-</div></main>
-<script>
-const sessions=document.querySelector('#sessions'),events=document.querySelector('#events'),
-approvals=document.querySelector('#approvals'),auditTable=document.querySelector('#audit-table'),
-csrf=document.querySelector('meta[name="intentguard-token"]').content;
-const timers=new Map();
-function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n}
-function transportBadge(value){const transport=String(value||'stdio').toLowerCase();
- return el('span',`badge transport transport-${transport}`,transport.toUpperCase())}
-function showSessions(items){sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty','Etkin oturum yok'));return}
- for(const s of items){const row=el('div','session'),name=el('span','id',s.session_id),state=el('span','badge '+s.state,s.state);
- row.append(name,state);sessions.append(row)}}
-function showEvents(items){events.replaceChildren();if(!items.length){events.append(el('div','empty','Henüz politika olayı yok'));return}
- for(const e of items){const row=el('div','event'),when=el('span','id',new Date(e.timestamp).toLocaleTimeString()),
- decision=el('span','badge '+e.decision,e.decision),details=el('div','reason');
- details.append(el('strong','',e.server_name||'mcp-server'),transportBadge(e.transport),
-  el('div','',e.tool_name||'resource'),el('div','',e.reason));
- if(e.command_metadata)details.append(el('div','',`Komut: ${e.command_metadata.binary||'bilinmiyor'}; ${e.command_metadata.plain_reason||''}`));
- row.append(when,decision,details);events.append(row)}}
-function showAudit(items){auditTable.replaceChildren();if(!items.length){auditTable.append(el('div','empty','Filtrelerle eşleşen kayıt yok'));return}
- const table=el('table'),head=el('thead'),header=el('tr');
- for(const label of ['Zaman','Karar','Sunucu','Araç','Taint','Açıklama'])header.append(el('th','',label));
- head.append(header);const body=el('tbody');
- for(const item of [...items].reverse()){const row=el('tr');
-  for(const value of [new Date(item.timestamp).toLocaleString(),item.decision])
-   row.append(el('td','',String(value||'')));
-  const server=el('td');server.append(document.createTextNode(String(item.server_name||'mcp-server')+' '),
-   transportBadge(item.transport));row.append(server);
-  for(const value of [item.tool_name,item.taint_after,item.reason])
-   row.append(el('td','',String(value||'')));
-  body.append(row)}
- table.append(head,body);auditTable.append(table)}
-async function refreshAudit(){const decision=document.querySelector('#audit-decision').value,
- server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({limit:'100'});
- if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
- const response=await fetch(`/api/audit?${query}`,{headers:{'X-IntentGuard-Token':csrf}});if(response.ok)showAudit((await response.json()).events)}
-function removeApproval(id){const timer=timers.get(id);if(timer)clearInterval(timer);timers.delete(id);
- const card=approvals.querySelector(`[data-approval-id="${CSS.escape(id)}"]`);if(card)card.remove();
- if(!approvals.children.length)approvals.append(el('div','empty','Bekleyen onay yok'))}
-function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.escape(a.approval_id)}"]`))return;
- const empty=approvals.querySelector('.empty');if(empty)empty.remove();
- const card=el('article','approval');card.dataset.approvalId=a.approval_id;
- const brief=a.decision_brief||{},risk=brief.risk_level||'LOW';
- const head=el('div','approval-head'),identity=el('strong','',`${a.server_name||'mcp-server'} · ${a.tool_name}`),
- timer=el('span','countdown',''),badge=el('span',`risk risk-${risk}`,risk);
- head.append(identity,transportBadge(a.transport),badge,timer);card.append(head);
- card.append(el('div','approval-meta',`Oturum: ${a.session_id} · Taint: ${a.taint_state}`));
- const summary=el('div','decision-grid');
- for(const [title,value] of [['Ne Yapmak İstiyor?',brief.what_it_wants],
-  ['Neden Durduruldu?',brief.why_stopped],['Onaylarsanız Ne Olur?',brief.impact_summary]]){
-  const box=el('div','decision-box');box.append(el('strong','',title),el('div','',value||'Bilgi yok'));summary.append(box)}
- card.append(summary);
- if(a.highlighted_params&&a.highlighted_params.length){const params=el('div','param-list');
-  for(const item of a.highlighted_params){const chip=el('span','param');
-   chip.append(el('strong','',`${item.label}: `),document.createTextNode(item.value));params.append(chip)}
-  card.append(params)}
- if(a.taint_provenance){const provenance=el('div','approval-meta');
-  for(const key of ['origin_server','origin_tool','origin_resource','reason'])
-   if(a.taint_provenance[key])provenance.append(el('div','',`${key.replace(/_/g,' ')}: ${a.taint_provenance[key]}`));
-  card.append(provenance)}
- if(a.command_metadata&&a.command_metadata.plain_reason)
-  card.append(el('div','approval-reason',a.command_metadata.plain_reason));
- card.append(el('div','approval-meta',`Politika açıklaması: ${a.reason}`));
- if(a.old_schema&&a.new_schema){
-  const diff=el('div','schema-diff');diff.append(el('strong','','Şema Değişikliği'));
-  for(const key of ['description','inputSchema']){
-   if(JSON.stringify(a.old_schema[key])===JSON.stringify(a.new_schema[key]))continue;
-   const section=el('section','schema-change'),title=el('strong','',key);
-   section.append(title,el('div','approval-meta','Sabitlenen sürüm'),
-    el('pre','',JSON.stringify(a.old_schema[key]??null,null,2)),
-    el('div','approval-meta','Yeni aday sürüm'),
-    el('pre','',JSON.stringify(a.new_schema[key]??null,null,2)));
-   diff.append(section)}
-  card.append(diff)}
- const actions=el('div','approval-actions'),approve=el('button','approve','Approve Once'),
- deny=el('button','deny','Deny'),buttons=[approve,deny];
- approve.type='button';approve.dataset.label='Approve Once';deny.type='button';actions.append(approve);
- if(a.available_decisions&&a.available_decisions.includes('DECLASSIFY')){
-  const declassify=el('button','approve','Approve & Declassify');declassify.type='button';
-  declassify.dataset.label='Approve & Declassify';
-  actions.append(declassify);buttons.push(declassify);
-  declassify.addEventListener('click',()=>confirmDecision('DECLASSIFY',declassify))}
- if(a.available_decisions&&a.available_decisions.includes('APPROVE_REPIN')){
-  const repin=el('button','approve','Approve & Re-pin');repin.type='button';
-  repin.dataset.label='Approve & Re-pin';
-  actions.append(repin);buttons.push(repin);
-  repin.addEventListener('click',()=>confirmDecision('APPROVE_REPIN',repin))}
- actions.append(deny);card.append(actions);
- card.append(el('div','effect',brief.impact_summary||'Onay yalnızca bekleyen çağrı için geçerlidir.'));
- const timeline=el('section','schema-change');timeline.append(el('strong','','Oturum Zaman Çizelgesi (Son 5 Adım)'));
- const steps=a.recent_activity||[];
- if(!steps.length)timeline.append(el('div','muted','Önceki araç çağrısı bulunmuyor.'));
- else{const list=el('div','timeline');for(const item of steps){const step=el('div','timeline-item');
-  step.append(document.createTextNode(`${item.server_name} `),transportBadge(item.transport),
-   document.createTextNode(` · ${item.tool_name} · ${item.decision} · ${item.taint_after}`));list.append(step)}
-  timeline.append(list)}
- card.append(timeline);
- const raw=el('details','schema-change'),summaryRaw=el('summary','','Teknik Detaylar & Ham JSON');
- raw.append(summaryRaw,el('pre','',JSON.stringify(a.arguments,null,2)));card.append(raw);
- approvals.append(card);
- const updateTimer=()=>{const left=Math.max(0,Math.ceil((Date.parse(a.expires_at)-Date.now())/1000));
- timer.textContent=`Otomatik ret: ${left} sn`};
- updateTimer();timers.set(a.approval_id,setInterval(updateTimer,1000));
- const confirmDecision=(decision,button)=>{if(risk!=='HIGH'&&risk!=='CRITICAL'){sendDecision(decision);return}
-  if(button.dataset.confirmed==='true'){sendDecision(decision);return}
-  for(const item of buttons){item.dataset.confirmed='false';item.textContent=item.dataset.label||item.textContent;item.classList.remove('confirm')}
-  button.dataset.confirmed='true';button.textContent='Eminim, İzin Ver';button.classList.add('confirm')};
- const sendDecision=async decision=>{for(const button of buttons)button.disabled=true;
- try{const response=await fetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decision`,{
- method:'POST',headers:{'Content-Type':'application/json','X-IntentGuard-Token':csrf},
- body:JSON.stringify({decision,request_hash:a.request_hash})});
- if(!response.ok)throw new Error(`Karar reddedildi (${response.status})`);
- }catch(error){timer.textContent=error.message;for(const button of buttons)button.disabled=false}};
- approve.addEventListener('click',()=>confirmDecision('ALLOW_ONCE',approve));
- deny.addEventListener('click',()=>sendDecision('DENY'))}
-function showApprovals(items){for(const timer of timers.values())clearInterval(timer);timers.clear();
- approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty','Bekleyen onay yok'));return}
- for(const item of items)addApproval(item)}
-async function refresh(){const auth={headers:{'X-IntentGuard-Token':csrf}};const [s,e,a]=await Promise.all([fetch('/api/state',auth),fetch('/api/events',auth),fetch('/api/approvals',auth)]);
- showSessions((await s.json()).sessions);showEvents((await e.json()).events);showApprovals((await a.json()).approvals);
- await refreshAudit()}
-for(const tab of document.querySelectorAll('.tab[data-tab]'))tab.addEventListener('click',()=>{
- for(const button of document.querySelectorAll('.tab[data-tab]'))button.classList.toggle('active',button===tab);
- for(const panel of document.querySelectorAll('.tab-panel'))panel.hidden=panel.id!==tab.dataset.tab});
-document.querySelector('#audit-decision').addEventListener('change',refreshAudit);
-document.querySelector('#audit-server').addEventListener('input',()=>{
- clearTimeout(window.auditFilterTimer);window.auditFilterTimer=setTimeout(refreshAudit,250)});
-document.querySelector('#audit-refresh').addEventListener('click',refreshAudit);
-const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(csrf)}`);
-ws.onopen=()=>{document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent='Canlı'};
-ws.onclose=()=>{document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent='Yeniden bağlanıyor';setTimeout(()=>location.reload(),2500)};
-ws.onmessage=event=>{const data=JSON.parse(event.data);if(data.type==='snapshot'){showSessions(data.sessions);showEvents(data.events);showApprovals(data.approvals);return}
- if(data.type==='approval_requested'){addApproval(data);refresh()}
- if(data.type==='approval_resolved'){removeApproval(data.approval_id);refresh()}
- if(data.type==='session'||data.type==='session_closed'||data.type==='state'||data.type==='decision'){refresh()}};
-refresh();
-</script></body></html>"""
+def _load_dashboard_html() -> str:
+    """Load the Web HITL dashboard HTML template from package resources."""
+    return (
+        resources.files("intentguard.hitl")
+        .joinpath("static", "dashboard.html")
+        .read_text(encoding="utf-8")
+    )
+
+
+_DASHBOARD_HTML = _load_dashboard_html()
 
 
 def build_decision_brief(approval: dict[str, object]) -> dict[str, object]:

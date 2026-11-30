@@ -3,6 +3,7 @@ import json
 import socket
 import sqlite3
 import sys
+import tomllib
 from pathlib import Path
 
 import httpx
@@ -15,8 +16,14 @@ from intentguard.hitl.dashboard import dashboard_token_path
 from intentguard.storage.audit_db import AuditDB
 
 
-def test_package_version_is_041() -> None:
-    assert __version__ == "0.4.1"
+def test_package_version_matches_release_050() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    assert __version__ == "0.5.0"
+    assert pyproject["project"]["version"] == __version__
+    assert "## [0.5.0]" in changelog
 
 
 @pytest.mark.parametrize("help_flag", ["-h", "--help"])

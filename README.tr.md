@@ -160,10 +160,10 @@ Aynı `--dashboard 8765` portuyla başlatılan sonraki `wrap` veya `proxy` süre
 
 Gerçek üretim kod yolları üzerinde ağsız benchmark sonuçları (`Python 3.14.4`, `Intel Core Ultra 7 255H`, `warmup=50`, `iterations=300`):
 
-- **PolicyEngine `CLEAN` değerlendirmesi:** `0.22 ms` p50 (`0.27 ms` p99 · `4,489 req/s`)
-- **Uçtan uca `MCPInterceptor` + SQLite WAL denetim kaydı:** `CLEAN` çağrılarda `0.87 ms` p50 (`1.00 ms` p99 · `1,139 req/s`); gizlenmiş `SECRET_TAINT` canary sızdırmasını engellemede `0.44 ms` p50 (`0.54 ms` p99)
-- **ShellGuard karmaşık boru hattı / allowlist:** `1.53–2.72 ms` p50
-- **Red-Team Tespit Matrisi:** 8 kategoride **`30 / 30` (`100.0%`) saldırı engellendi**, zararsız kontrol kümesinde **`0 / 8` (`0.0%`) yanlış pozitif**
+- **PolicyEngine `CLEAN` değerlendirmesi:** `0.23 ms` p50 (`0.29 ms` p99 · `4,156 req/s`)
+- **Uçtan uca `MCPInterceptor` + SQLite WAL denetim kaydı:** `CLEAN` çağrılarda `0.87 ms` p50 (`0.97 ms` p99 · `1,141 req/s`); gizlenmiş `SECRET_TAINT` canary sızdırmasını engellemede `0.44 ms` p50 (`0.54 ms` p99)
+- **ShellGuard karmaşık boru hattı / allowlist:** `1.52–2.72 ms` p50
+- **Red-Team Tespit Matrisi:** 9 kategoride **`36 / 36` (`100.0%`) saldırı engellendi**, zararsız kontrol kümesinde **`0 / 9` (`0.0%`) yanlış pozitif**
 
 Tüm yüzdelik tablolar ve yerel çalıştırma komutları (`python benchmarks/run_benchmarks.py --markdown`) için [docs/benchmarks.md](docs/benchmarks.md) sayfasına bakın.
 
@@ -177,7 +177,7 @@ Ayrıntılı teknik referans belgeleri (İngilizce):
 | [Threat Model & Guards](docs/threat-model-and-guards.md) | Çok katmanlı canary ve BFS gizleme motoru, 8 KB halka tampon, yapısal sır ayrıştırıcılar, `secret_scanner`, çapraz sunucu HMAC-SHA256 `shared_canaries`, `shell_guard` ve TOFU şema sabitleme. |
 | [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve MCP `annotations` önceliği, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain`. |
 | [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma ve `--audit-jsonl` SIEM sink'i. |
-| [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 30 saldırı / 8 zararsız kontrol içeren red-team tespit matrisi. |
+| [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 36 saldırı / 9 zararsız kontrol içeren red-team tespit matrisi. |
 
 ## Güvenlik Kapsamı
 

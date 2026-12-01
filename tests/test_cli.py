@@ -16,14 +16,14 @@ from intentguard.hitl.dashboard import dashboard_token_path
 from intentguard.storage.audit_db import AuditDB
 
 
-def test_package_version_matches_release_060() -> None:
+def test_package_version_matches_release_061() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert __version__ == "0.6.0"
+    assert __version__ == "0.6.1"
     assert pyproject["project"]["version"] == __version__
-    assert "## [0.6.0]" in changelog
+    assert "## [0.6.1]" in changelog
 
 
 @pytest.mark.parametrize("help_flag", ["-h", "--help"])

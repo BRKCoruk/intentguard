@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intentguard-mcp"
-version = "0.6.0"
+version = "0.6.1"
 description = "Deterministic local runtime security proxy and taint engine for MCP servers"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { file = "LICENSE" }

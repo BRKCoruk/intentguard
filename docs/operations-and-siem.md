@@ -8,7 +8,7 @@ Implemented in `src/intentguard/hitl/dashboard.py` with the UI template packaged
 
 - **Loopback-only binding:** `DashboardServer` binds exclusively to `127.0.0.1` (default port `8765`), using `SO_EXCLUSIVEADDRUSE` on Windows, `SO_REUSEADDR` on POSIX, and `set_inheritable(False)` on the listening socket.
 - **`Host` header validation:** Shared `is_allowed_host_header` middleware (also used by the HTTP/SSE proxy) accepts only `127.0.0.1` or `localhost` (with optional valid port) and rejects any other `Host` header with HTTP `403` (`{"detail": "Forbidden"}`).
-- **`Origin` validation:** `_is_allowed_origin` is enforced on all `POST` requests (when an `Origin` header is present) and `/ws` WebSocket connections, requiring `http://`, a loopback host, matching port, and no credentials, query, or fragment.
+- **`Origin` validation:** `_is_allowed_origin` is enforced on all `POST` requests (when an `Origin` header is present) and `/ws` WebSocket connections, requiring `http://`, a loopback host, matching port, and no credentials, query, or fragment. Likewise, the HTTP/SSE proxy (`intentguard proxy`) enforces loopback-only `Origin` validation (`403`) alongside `Host` checks and strict `application/json` `Content-Type` enforcement (`415`) on `POST /mcp` and `POST /messages`.
 - **Token isolation, permissions, and lifecycle (`dashboard.token`):**
   - Stored outside the workspace in a user-private runtime directory:
     - **Linux/macOS:** `$XDG_RUNTIME_DIR/intentguard/<workspace-hash>/dashboard.token` (or `~/.intentguard/run/<workspace-hash>/dashboard.token` when `XDG_RUNTIME_DIR` is unset), directory mode `0700`, file mode `0600`.

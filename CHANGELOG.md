@@ -2,6 +2,22 @@
 
 Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izler.
 
+## [0.6.1] - 2026-12-01
+
+### Added
+- **Mandatory cross-platform red-team CI gate:** Added `--assert-strict` to `benchmarks/run_benchmarks.py` and wired `python benchmarks/run_benchmarks.py --suite security --assert-strict` into `.github/workflows/ci.yml` across Linux, macOS, and Windows (fails non-zero unless 100% of attacks are blocked with 0 false positives).
+- **Expanded HTTP/SSE red-team security matrix (`36/36` blocked · `9/9` benign):** Added 6 Streamable HTTP and Legacy SSE attack scenarios plus 1 benign HTTP control in `benchmarks/security_matrix.py`, added 37 regression tests in `tests/test_http_sse_redteam.py` (bringing the suite to `709` passing tests), and fixed cross-platform `file://` URI construction in the matrix via `Path.as_uri()`.
+
+### Security
+- **Streamable HTTP & Legacy SSE transport hardening (`src/intentguard/proxy/http_streamable.py`, `jsonrpc.py`):**
+  - Disabled implicit proxy environment hijacking (`trust_env=False`) on the upstream `httpx.AsyncClient` so `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` cannot divert traffic.
+  - Added `parse_json_strict()` (`DEFAULT_MAX_JSON_DEPTH=128`, duplicate JSON key rejection, non-recursive depth guard, `-32700` / `502` fail-closed handling) and replaced raw body passthrough with canonical `encode_message(forward)` re-serialization on `/mcp` and `/messages`.
+  - Bounded client request, upstream response, and SSE event buffering via `max_body_bytes` (`DEFAULT_MAX_HTTP_BODY_BYTES=10 MiB`), returning `413` (`-32600`) or `502` (`-32603`) instead of unbounded reads.
+  - Added browser CSRF / CORS simple-request defenses: `Origin` validation rejecting non-loopback / `"null"` origins (`403`) alongside `Host` validation, plus strict `application/json` `Content-Type` enforcement (`415`) on `/mcp` and `/messages`.
+  - Rejected upstream `3xx` redirects fail-closed (`502` `-32002`) across all proxy routes and hardened `_validate_target()` against control chars, backslashes, trailing-dot IP literals (`127.0.0.1.`), and bracketed IPv6 allowlist mismatches.
+  - Hardened `_rewrite_legacy_endpoint()` and `_format_sse_event()` against `//` / `///` protocol-relative spoofing, `../` / `%2e%2e` traversal, backslashes, fragments, CRLF / `%0d%0a` smuggling, and non-canonical query strings.
+  - Preserved and mirrored `SECRET_TAINT` / `UNTRUSTED_INPUT` across Legacy SSE session eviction, TTL expiry, disconnect, and concurrent in-flight Streamable HTTP LRU eviction.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added

@@ -60,11 +60,13 @@ Implemented in `src/intentguard/proxy/mcp_stdio.py`:
 
 Implemented in `src/intentguard/proxy/http_streamable.py` (`POST /mcp` and `DELETE /mcp`):
 
-- Listens on `127.0.0.1:8766` by default (`--listen HOST:PORT`) and enforces loopback-only `Host` headers via the shared `is_allowed_host_header` middleware (`127.0.0.1` or `localhost`, optional valid port; returns HTTP `403` otherwise).
-- Validates the `--target` upstream URL as HTTP(S) without embedded credentials or fragments; HTTPS upstream connections keep TLS certificate verification enabled (`verify=True`).
-- Supports repeatable `--allowed-upstream HOST` patterns (including globs such as `*.example.com`) to restrict which upstream hostnames the proxy may connect to.
+- Listens on `127.0.0.1:8766` by default (`--listen HOST:PORT`) and enforces loopback-only `Host` and `Origin` headers via middleware (`is_allowed_host_header` + `_is_allowed_proxy_origin`: `http://127.0.0.1` or `http://localhost`, optional valid port; rejects foreign or `"null"` origins with HTTP `403`).
+- Enforces `Content-Type: application/json` on `POST /mcp` (returning HTTP `415` / JSON-RPC `-32600` otherwise) to block CORS simple-request CSRF attempts.
+- Validates the `--target` upstream URL as HTTP(S) without embedded credentials, fragments, ASCII control characters, backslashes, or trailing-dot IP literals (`127.0.0.1.`), keeps TLS certificate verification enabled (`verify=True`), disables implicit proxy environment variables (`trust_env=False` on `httpx.AsyncClient` so `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` cannot divert traffic), and rejects upstream `3xx` redirects fail-closed (`502` / `-32002`).
+- Supports repeatable `--allowed-upstream HOST` patterns (including globs such as `*.example.com` and normalized bracketed/unbracketed IPv6 literals such as `[::1]` / `::1`) to restrict which upstream hostnames the proxy may connect to.
+- Parses all client and upstream JSON payloads with `parse_json_strict()` (`DEFAULT_MAX_JSON_DEPTH = 128`, non-recursive depth check, strict `NaN`/`Infinity` and duplicate JSON object key rejection `-32700`/`502`), forwards canonically re-encoded `encode_message(forward)` JSON instead of raw request bytes, and enforces bounded streaming `max_body_bytes` caps (`10 MiB` default: HTTP `413` on oversized client requests, HTTP `502` / `-32603` on oversized upstream responses or SSE frames).
 - Strips hop-by-hop request headers (`connection`, `content-length`, `host`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`) and forwards only allowlisted response headers (`cache-control`, `content-type`, `mcp-protocol-version`, `mcp-session-id`, `x-accel-buffering`).
-- Inspects both `application/json` responses and `text/event-stream` SSE response streams from `POST /mcp`, returning JSON-RPC `-32002` (HTTP `502`) on upstream unavailability/interruption and `-32603` (HTTP `502`) on malformed upstream JSON-RPC payloads.
+- Inspects both `application/json` responses and `text/event-stream` SSE response streams from `POST /mcp`, returning JSON-RPC `-32002` (HTTP `502`) on upstream unavailability/interruption/redirects and `-32603` (HTTP `502`) on malformed or oversized upstream JSON-RPC payloads.
 - Handles `DELETE /mcp` by forwarding session teardown upstream and evicting the matching local HTTP session entry (while preserving any taint state—see [Bounded Session Lifecycle](#bounded-http-and-sse-session-lifecycle)).
 - When running without `--dashboard` or `--dashboard-connect`, `ASK_USER` decisions fail closed via `_DenyWithoutDashboard`.
 
@@ -72,13 +74,13 @@ Implemented in `src/intentguard/proxy/http_streamable.py` (`POST /mcp` and `DELE
 
 Implemented in `src/intentguard/proxy/http_streamable.py` (`GET /sse` and `POST /messages`):
 
-- Automatically derives the upstream SSE endpoint from `--target` (converting trailing `/mcp` to `/sse` if needed) when clients connect to `GET /sse`.
-- Validates every upstream `event: endpoint` frame via `_rewrite_legacy_endpoint`:
-  - Resolves relative endpoints against the SSE URL, forbids embedded credentials or fragments, and verifies **strict origin equality** (`scheme`, `hostname`, `port`) against `--target`.
-  - Rejects ambiguous duplicate `sessionId` query parameters and rewrites the endpoint to a local `/messages?sessionId=...` path.
-  - Records a `DENY` audit entry (`legacy-sse-endpoint`) and returns HTTP `403` (or `-32003` SSE error event mid-stream) if origin validation fails.
-- Inspects all upstream `message` (and unnamed data) SSE frames through `Interceptor.handle_server_message()`.
-- Routes client `POST /messages?sessionId=...` requests to the verified upstream endpoint through the session's `Interceptor` (returning `-32004` / HTTP `404` for unknown sessions).
+- Automatically derives the upstream SSE endpoint from `--target` (converting trailing `/mcp` to `/sse` if needed) when clients connect to `GET /sse`, enforcing `trust_env=False` and fail-closed `3xx` redirect rejection (`502`).
+- Validates every upstream `event: endpoint` frame via `_rewrite_legacy_endpoint()`:
+  - Rejects `//` / `///` protocol-relative spoofing, `..` / `%2e%2e` path-traversal segments, backslashes, raw and percent-encoded control chars (`%0d`/`%0a`/`%00`/`%5c`), embedded credentials, fragments, whitespace/control `sessionId` values, and ambiguous duplicate `sessionId` parameters.
+  - Resolves relative endpoints against the SSE URL, verifies **strict origin equality** (`scheme`, `hostname`, `port`) against `--target`, and canonically re-encodes the local `/messages?sessionId=...` query string.
+  - Records a `DENY` audit entry (`legacy-sse-endpoint`) and returns HTTP `403` (or `-32003` SSE error event mid-stream) if validation fails; `_format_sse_event()` also rejects CR/LF frame injection in metadata, event names, and endpoint frames.
+- Inspects all upstream `message` (and unnamed data) SSE frames through `parse_json_strict()` and `Interceptor.handle_server_message()`, bounded by `max_body_bytes`.
+- Enforces `application/json` `Content-Type` (`415`), `parse_json_strict()`, canonical `encode_message(forward)` re-encoding, and `10 MiB` body limits on `POST /messages?sessionId=...` before routing to the verified upstream endpoint (returning `-32004` / HTTP `404` for unknown sessions).
 
 ## Extended MCP Method Coverage
 
@@ -114,14 +116,15 @@ Standard policy or user denials returned to the MCP client also use JSON-RPC err
 
 ## Bounded HTTP and SSE Session Lifecycle
 
-`create_http_proxy_app()` bounds in-memory session state with two configurable parameters:
+`create_http_proxy_app()` bounds in-memory session state and payload buffering with three configurable parameters:
 
 - `session_ttl_seconds: float = 3600.0` (must be positive and finite)
 - `max_sessions: int = 256` (must be a positive integer)
+- `max_body_bytes: int = 10 * 1024 * 1024` (`DEFAULT_MAX_HTTP_BODY_BYTES`, 10 MiB positive integer)
 
 How eviction and cleanup work:
 
 - **Monotonic LRU + TTL tracking:** Every Streamable HTTP session (`sessions`) and Legacy SSE session (`legacy_interceptors`) updates a monotonic `(timestamp, sequence)` stamp (`last_seen`) on access and on incoming SSE frames.
 - **Idle expiration & overflow eviction:** Before creating or accessing sessions, expired entries exceeding `session_ttl_seconds` are purged, and if `len(sessions) + len(legacy_interceptors) > max_sessions`, the least-recently-used session (excluding the currently active session) is evicted.
-- **Taint preservation on eviction:** When an HTTP session is evicted from `sessions`, `evict_http_session()` transfers any `UNTRUSTED_INPUT` or `SECRET_TAINT` state from `evicted.scope` onto `session_id` in `engine.state`. Reusing an evicted `mcp-session-id` header later cannot downgrade or reset taint.
-- **Per-stream SSE cleanup:** When a Legacy SSE connection drops, is cancelled, or fails mid-stream, its `finally` block cleans up only the `legacy_message_endpoints`, `legacy_interceptors`, and `legacy_last_seen` entries owned by that stream (`owned_sessions`), leaving unrelated active sessions untouched.
+- **Bidirectional taint preservation & in-flight mirroring:** When a Streamable HTTP or Legacy SSE session is evicted (via LRU overflow, TTL expiration, or disconnect) or re-assigned, `evict_http_session()` and `evict_legacy_session()` synchronize `UNTRUSTED_INPUT` / `SECRET_TAINT` onto canonical `session_id` / `legacy-sse:<session_id>` scopes, `touch_http_session()` / `touch_legacy_session()` restore any previously evicted taint, and taint is mirrored immediately across `await` boundaries (`handle_client_message()`, `handle_server_message()`, and `_stream_sse()`). Reconnecting or reusing an evicted session ID under concurrent load cannot downgrade or reset `SECRET_TAINT`.
+- **Per-stream SSE cleanup:** When a Legacy SSE connection drops, is cancelled, or fails mid-stream, its `finally` block calls `evict_legacy_session()` only for the sessions owned by that stream (`owned_sessions`), preserving taint while leaving unrelated active sessions untouched.

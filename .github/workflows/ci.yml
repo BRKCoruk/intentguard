@@ -65,3 +65,5 @@ jobs:
         run: python -m pip install -e ".[test]"
       - name: Run tests
         run: pytest -v
+      - name: Run red-team security gate
+        run: python benchmarks/run_benchmarks.py --suite security --assert-strict

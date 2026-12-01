@@ -520,6 +520,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", dest="as_json", action="store_true")
     parser.add_argument("--markdown", dest="as_markdown", action="store_true")
+    parser.add_argument(
+        "--assert-strict",
+        action="store_true",
+        help="Exit non-zero unless 100%% of red-team attacks are blocked with 0 false positives.",
+    )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -527,6 +532,8 @@ def main(argv: list[str] | None = None) -> int:
     iterations = 25 if args.fast else args.iterations
     if warmup < 0 or iterations < 1:
         parser.error("--warmup must be >= 0 and --iterations must be >= 1.")
+    if args.assert_strict and args.suite == "latency":
+        parser.error("--assert-strict requires --suite security or --suite all.")
 
     report = run_all_benchmarks(warmup=warmup, iterations=iterations, suite=args.suite)
     if args.as_json:
@@ -539,6 +546,28 @@ def main(argv: list[str] | None = None) -> int:
         args.output.write_text(output_text, encoding="utf-8")
     else:
         sys.stdout.write(output_text)
+
+    if args.assert_strict:
+        sec = report.get("security_matrix")
+        if not isinstance(sec, dict):
+            sys.stderr.write("STRICT SECURITY GATE FAILED: missing security_matrix report.\n")
+            return 1
+        attacks_total = int(sec.get("attacks_total", 0))
+        attacks_blocked = int(sec.get("attacks_blocked", 0))
+        benign_fps = int(sec.get("benign_false_positives", 0))
+        if attacks_total < 1 or attacks_blocked != attacks_total or benign_fps != 0:
+            failing_ids = [
+                str(item.get("id", "<unknown>"))
+                for item in sec.get("scenarios", [])
+                if isinstance(item, dict) and not item.get("passed", False)
+            ]
+            sys.stderr.write(
+                "STRICT SECURITY GATE FAILED: "
+                f"blocked={attacks_blocked}/{attacks_total}, "
+                f"false_positives={benign_fps}, "
+                f"failing_scenarios={failing_ids}\n"
+            )
+            return 1
     return 0
 
 

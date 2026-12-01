@@ -1568,7 +1568,7 @@ def test_dashboard_html_loads_from_installed_wheel_layout(tmp_path: Path) -> Non
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     package_data_globs = pyproject["tool"]["setuptools"]["package-data"]["intentguard"]
 
-    wheel_path = tmp_path / "intentguard_mcp-0.7.0-py3-none-any.whl"
+    wheel_path = tmp_path / "intentguard_mcp-0.8.0-py3-none-any.whl"
     added: set[str] = set()
     with zipfile.ZipFile(wheel_path, "w") as wheel_zip:
         for py_file in sorted(pkg_root.rglob("*.py")):

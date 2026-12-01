@@ -32,6 +32,7 @@ from intentguard.storage.audit_db import (
     server_id_for_command,
     server_name_for_command,
 )
+from intentguard.telemetry import TelemetryRecorder
 
 
 def _parse_json(line: bytes) -> object:
@@ -61,6 +62,8 @@ async def run_stdio_proxy(
     stderr_stream: BinaryIO | TextIO | None = None,
     server_name: str | None = None,
     sandbox_config: SandboxConfig | None = None,
+    telemetry: TelemetryRecorder | None = None,
+    dashboard_records_hitl: bool = False,
 ) -> int:
     if not command:
         raise ValueError("A target MCP server command is required.")
@@ -164,6 +167,9 @@ async def run_stdio_proxy(
         dashboard_approval=dashboard_approval,
         server_id=server_id_for_command(command),
         server_name=server_name or server_name_for_command(command),
+        telemetry=telemetry,
+        sandbox_backend=prepared.backend,
+        dashboard_records_hitl=dashboard_records_hitl,
     )
     queue: asyncio.Queue[bytes | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()

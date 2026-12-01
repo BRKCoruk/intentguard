@@ -129,3 +129,74 @@ intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
 
 - **Schema:** `timestamp`, `session_id`, `server_name`, `transport`, `tool_name`, `decision`, `reason`, `session_state_before`, `session_state_after`, `event_hash` (redacted via `redact_sensitive_data()`).
 - **Hardening:** Opened with `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW`, verified with `stat.S_ISREG` (refusing symlinks and non-regular files), enforced at `0600` permissions on POSIX, and dynamically added to `no_access_paths` and `protected_paths` so MCP tools cannot read or alter the sink file.
+
+## Optional OpenTelemetry Observability (`--otel`)
+
+IntentGuard supports optional OpenTelemetry OTLP/HTTP tracing and metrics via the `[otel]` extra, with zero mandatory runtime dependencies and zero hot-path overhead when disabled (`NoOpTelemetryRecorder`).
+
+### Installation & CLI Configuration
+
+```console
+pip install "intentguard-mcp[otel]"
+
+# Export spans and metrics to a local or remote OTLP/HTTP collector
+intentguard wrap --otel --otel-endpoint http://127.0.0.1:4318 -- npx -y @modelcontextprotocol/server-filesystem .
+intentguard proxy --target https://mcp.example.com/mcp --otel --otel-endpoint http://127.0.0.1:4318
+intentguard dashboard --port 8765 --otel
+```
+
+- **CLI flags (on `wrap`, `proxy`, `dashboard`):**
+  - `--otel`: enables OTLP/HTTP tracing and metrics (`OTelTelemetryRecorder`, lazy-imported only when enabled). Fails fast with an actionable `pip install "intentguard-mcp[otel]"` error if the optional packages are missing.
+  - `--otel-endpoint URL`: optional OTLP/HTTP base URL (e.g. `http://127.0.0.1:4318`, automatically deriving `/v1/traces` and `/v1/metrics`). Validated against control characters, backslashes, embedded credentials, queries, fragments, `..` traversal, and non-HTTP(S) schemes; requires `--otel`.
+- **Standard environment variables:**
+  - `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) when `--otel-endpoint` is omitted.
+  - `OTEL_SERVICE_NAME` (defaults to `intentguard`).
+
+### Exported Span & Metrics Schema
+
+- **Span:** `intentguard.intercept` (status `OK` on `ALLOW` / approved decisions, `ERROR` with fixed `intentguard.reason_code` on `DENY` or upstream failure):
+  - `mcp.method`: JSON-RPC method (`tools/call`, `resources/read`, `tools/list`, `server/response`, etc.)
+  - `mcp.tool`: tool name when applicable (omitted for non-tool methods)
+  - `intentguard.server`: sanitized server identifier (query/fragment/credentials stripped)
+  - `intentguard.transport`: `stdio`, `http`, or `sse`
+  - `intentguard.decision`: `ALLOW`, `DENY`, `ALLOW_ONCE`, `DECLASSIFIED`, `APPROVE_REPIN`, `DENIED`, `TOOL_SCHEMA_DRIFT`, `TOOL_SCHEMA_DRIFT_DENIED`, `SECRET_DETECTED`, or `ERROR`
+  - `intentguard.taint_state`: `CLEAN`, `UNTRUSTED_INPUT`, or `SECRET_TAINT`
+  - `intentguard.sandbox`: active OS sandbox backend (`off`, `bwrap`, `seatbelt`)
+  - `intentguard.reason_code`: bounded static reason classification (e.g., `POLICY_ALLOW`, `CANARY_DETECTED`, `NO_ACCESS_PATH`, `TAINTED_EXTERNAL_NETWORK`, `SHELL_GUARD_DENY`, `UPSTREAM_ERROR`)
+  - `intentguard.schema_drift`: boolean indicating TOFU schema drift
+- **Metrics:**
+  - `intentguard.decisions.total` (Counter): labels `decision`, `transport`, `server`, `taint_state`
+  - `intentguard.canary.blocks.total` (Counter): labels `transport`, `server`, `taint_state`
+  - `intentguard.intercept.duration_ms` (Histogram, `ms`): labels `decision`, `transport`
+  - `intentguard.session.resets.total` (Counter): labels `actor` (`dashboard`, `cli`, `interceptor`), `scope` (`all`, `session`)
+  - `intentguard.hitl.decisions.total` (Counter): labels `decision`, `transport`, `source` (`dashboard`, `tty`, `interceptor`)
+
+### Redaction & Resilience Guarantees
+
+- **Strict secret redaction:** Span attributes are restricted to `ALLOWED_SPAN_ATTRIBUTES`. Raw secrets, raw tool arguments, file paths/contents, URL queries/fragments/credentials, free-form audit `reason` strings, and canary values are **never** emitted to span attributes, span events, or metric labels.
+- **Fail-open telemetry, fail-closed security:** Exporter or collector errors are caught internally and can never crash the proxy or turn a `DENY`/`ASK_USER` verdict into `ALLOW`. Shutdown invokes short-timeout (`2000 ms`) `force_flush()` / `shutdown()` in `finally` blocks across `wrap`, `proxy`, and `dashboard` so unreachable collectors never hang exit.
+
+## Environment Diagnostics (`intentguard doctor`)
+
+Run a fast, strictly read-only health check across runtime, OS sandboxing, policy schema/hygiene, audit database integrity, optional `[otel]` readiness, and optional MCP client configuration coverage:
+
+```console
+intentguard doctor
+intentguard doctor --profile strict --db .intentguard/audit.sqlite3 --config path/to/mcp.json --json
+intentguard doctor --strict
+```
+
+- **CLI flags:**
+  - `--policy PATH` or `--profile {default,strict}` (mutually exclusive): validates the selected policy with `PolicyConfig` (`extra="forbid"`) and surfaces policy hygiene warnings.
+  - `--db PATH` (default `.intentguard/audit.sqlite3`): verifies POSIX permissions (`0600`), SQLite `WAL` mode, and the SHA-256 hash chain using SQLite URI `?mode=ro` (`PRAGMA query_only = ON`) without creating or mutating any database file.
+  - `--config PATH`: inspects Claude Desktop/Cursor (`mcpServers`) or VS Code (`servers`) JSON configurations read-only and reports wrapped vs unwrapped server counts without printing `env` values, arguments, or URL credentials/queries.
+  - `--json`: outputs structured JSON (`ok`, `strict`, `summary`, `checks`).
+  - `--strict`: exits `1` on `WARN` as well as `FAIL` (default exits `1` only on `FAIL`).
+- **Checks performed:**
+  1. **Runtime & Version:** Python `>=3.11`, IntentGuard version, OS platform.
+  2. **OS Sandbox Readiness:** Probes `bwrap` + user namespaces (Linux) or `sandbox-exec` (macOS); reports a clear platform limitation `WARN` on Windows.
+  3. **Policy Validation & Hygiene:** Strict Pydantic validation and `collect_policy_warnings()`.
+  4. **Audit DB & Hash Chain:** Symlink rejection, POSIX permissions, `WAL` mode, and `AuditDB.verify_chain()` (`PASS` if not initialized yet).
+  5. **OpenTelemetry (`[otel]`):** Checks `[otel]` package availability via `importlib.util.find_spec` and validates `OTEL_EXPORTER_OTLP_*` endpoints if set (redacting any userinfo/query/fragment in output).
+  6. **MCP Client Config (with `--config`):** Reports wrapped vs unwrapped servers read-only.
+- **Zero-leakage guarantee:** `intentguard doctor` never reads or prints `dashboard.token`, `canary.salt`, `OTEL_EXPORTER_OTLP_HEADERS`, API keys, or URL credentials/queries.

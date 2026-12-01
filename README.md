@@ -27,8 +27,9 @@ Python 3.11+ is required.
 ### Install & Wrap an MCP Server
 
 ```console
-# Install from PyPI (or run ephemerally with uvx)
+# Install from PyPI (or with optional OpenTelemetry OTLP support, or run ephemerally with uvx)
 pip install intentguard-mcp
+pip install "intentguard-mcp[otel]"
 uvx --from intentguard-mcp intentguard --help
 
 # Or install from source for local development
@@ -93,15 +94,17 @@ intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 -
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
 
-# Validate policies (or built-in strict profile) and dry-run decisions without starting any server
+# Validate policies (or built-in strict profile), diagnose environment, and dry-run decisions
+intentguard doctor --strict --db .intentguard/audit.sqlite3
 intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
 
 # Human-only explicit recovery from taint lockouts (logged as hash-chained SESSION_RESET)
 intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 
-# Run standalone dashboard or inspect/verify/export/stream audit logs
+# Run standalone dashboard or inspect/verify/export/stream audit logs & optional OTel telemetry
 intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
+intentguard wrap --otel --otel-endpoint http://127.0.0.1:4318 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
 intentguard audit verify --db .intentguard/audit.sqlite3
 intentguard audit export --db .intentguard/audit.sqlite3 --format csv --decision DENY --since 2026-11-30T00:00:00Z --output audit.csv
@@ -151,7 +154,7 @@ See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/
 | [Architecture & Transport Layer](https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, extended MCP method coverage, `-32600` batch rejection, synthetic `-32001` upstream errors, and TTL/LRU bounded sessions. |
 | [Threat Model & Guards](https://github.com/BRKCoruk/intentguard/blob/main/docs/threat-model-and-guards.md) | Multi-layer canary & BFS obfuscation engine, 8 KB ring buffer, structured secret parsers, `secret_scanner`, cross-server HMAC-SHA256 `shared_canaries`, `shell_guard`, and TOFU schema pinning. |
 | [Policy Reference](https://github.com/BRKCoruk/intentguard/blob/main/docs/policy-reference.md) | Strict `extra="forbid"` schema, `no_access_paths` vs `protected_paths`, `tool_guard` & MCP `annotations` precedence, `allowed_domains`, monotonic `per_server_overrides`, and `policy check` / `explain`. |
-| [Operations, HITL & SIEM](https://github.com/BRKCoruk/intentguard/blob/main/docs/operations-and-siem.md) | Loopback dashboard hardening (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `audit verify`, redacted CSV/JSON export, and `--audit-jsonl` SIEM sink. |
+| [Operations, HITL & SIEM](https://github.com/BRKCoruk/intentguard/blob/main/docs/operations-and-siem.md) | Loopback dashboard hardening (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `doctor`, `audit verify`, redacted CSV/JSON export, `--audit-jsonl` SIEM sink, and optional `--otel` OpenTelemetry tracing/metrics. |
 | [Benchmarks & Security Evaluation](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) | Reproducible zero-network latency benchmarks (`p50`/`p95`/`p99`) and the 36-attack / 9-benign red-team detection matrix. |
 
 ## Security Scope

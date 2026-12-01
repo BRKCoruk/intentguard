@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import hmac
 import json
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +36,27 @@ from intentguard.storage.audit_db import (
     canonical_tool_schema,
     server_id_for_command,
     server_name_for_command,
+)
+from intentguard.telemetry import (
+    NOOP_TELEMETRY,
+    TelemetryRecorder,
+    classify_reason_code,
+)
+
+
+@dataclass
+class _InterceptTelemetryState:
+    method: str = "unknown"
+    tool_name: str | None = None
+    decision: str = "ALLOW"
+    taint_state: str = "CLEAN"
+    reason_code: str = "POLICY_ALLOW"
+    schema_drift: bool = False
+    record_decision_metric: bool = True
+
+
+_ACTIVE_INTERCEPT_TRACE: contextvars.ContextVar[_InterceptTelemetryState | None] = (
+    contextvars.ContextVar("intentguard_active_intercept_trace", default=None)
 )
 
 
@@ -85,6 +108,9 @@ class Interceptor:
         server_id: str | None = None,
         server_name: str | None = None,
         transport: str = "stdio",
+        telemetry: TelemetryRecorder | None = None,
+        sandbox_backend: str = "off",
+        dashboard_records_hitl: bool = False,
     ) -> None:
         if transport not in {"stdio", "http", "sse"}:
             raise ValueError(f"Unknown MCP transport: {transport}")
@@ -119,6 +145,12 @@ class Interceptor:
         self.server_id = server_id or server_id_for_command()
         self.server_name = server_name or server_name_for_command()
         self.transport = transport
+        self.telemetry: TelemetryRecorder = (
+            telemetry if telemetry is not None else NOOP_TELEMETRY
+        )
+        self._telemetry_enabled: bool = bool(self.telemetry.enabled)
+        self.sandbox_backend = sandbox_backend
+        self._dashboard_records_hitl = dashboard_records_hitl
         self.pending: dict[str | int, PendingToolCall] = {}
         self.server_pending: dict[str | int, PendingServerRequest] = {}
         self.pending_tool_lists: set[str | int] = set()
@@ -130,6 +162,71 @@ class Interceptor:
 
     def _effective_config(self):
         return self.engine.effective_config(self.server_name)
+
+    def _set_active_trace(
+        self,
+        *,
+        method: str | None = None,
+        tool_name: str | None = None,
+        decision: str | None = None,
+        taint_state: str | None = None,
+        reason_code: str | None = None,
+        schema_drift: bool | None = None,
+    ) -> None:
+        if not self._telemetry_enabled:
+            return
+        trace = _ACTIVE_INTERCEPT_TRACE.get()
+        if trace is None:
+            return
+        if method is not None:
+            trace.method = method
+        if tool_name is not None:
+            trace.tool_name = tool_name
+        if decision is not None:
+            trace.decision = decision
+        if taint_state is not None:
+            trace.taint_state = taint_state
+        if reason_code is not None:
+            trace.reason_code = reason_code
+        if schema_drift is not None:
+            trace.schema_drift = schema_drift
+
+    def _emit_telemetry_intercept(
+        self,
+        *,
+        method: str,
+        tool_name: str | None = None,
+        decision: str = "ALLOW",
+        taint_state: str | None = None,
+        reason_code: str = "POLICY_ALLOW",
+        schema_drift: bool = False,
+        duration_ms: float = 0.0,
+        start_time_ns: int | None = None,
+        end_time_ns: int | None = None,
+        upstream_error: bool = False,
+        record_decision_metric: bool = True,
+    ) -> None:
+        if not self._telemetry_enabled:
+            return
+        try:
+            self.telemetry.record_intercept(
+                method=method,
+                tool_name=tool_name,
+                server=self.server_name,
+                transport=self.transport,
+                decision=decision,
+                taint_state=taint_state or self.engine.state.get_state(self.scope).name,
+                sandbox=self.sandbox_backend,
+                reason_code=reason_code,
+                schema_drift=schema_drift,
+                duration_ms=duration_ms,
+                start_time_ns=start_time_ns,
+                end_time_ns=end_time_ns,
+                upstream_error=upstream_error,
+                record_decision_metric=record_decision_metric,
+            )
+        except Exception:
+            pass
 
     def _record_decision(
         self,
@@ -193,6 +290,13 @@ class Interceptor:
             self.engine.canaries.clear()
             self._local_taint_floor = TaintState.CLEAN
             self._last_shared_taint_level = TaintState.CLEAN
+            if self._telemetry_enabled:
+                try:
+                    self.telemetry.record_session_reset(
+                        actor="interceptor", reset_all=False
+                    )
+                except Exception:
+                    pass
         self._sync_shared_canaries()
         if not self._cross_server_taint_enabled():
             return
@@ -351,6 +455,18 @@ class Interceptor:
     ) -> tuple[None, dict[str, object] | None]:
         self.engine.state.mark_secret(self.scope, reason)
         self._persist_shared_taint(TaintState.SECRET_TAINT, method_label, None)
+        if self._telemetry_enabled:
+            try:
+                self.telemetry.record_canary_block(
+                    transport=self.transport,
+                    server=self.server_name,
+                    taint_state=TaintState.SECRET_TAINT.name,
+                )
+            except Exception:
+                pass
+            trace = _ACTIVE_INTERCEPT_TRACE.get()
+            if trace is not None and trace.method == "unknown":
+                trace.method = method_label
         rejection = await self._record_rejection(
             None if drop else request_id, method_label, reason
         )
@@ -362,6 +478,49 @@ class Interceptor:
         return error
 
     async def handle_client_message(
+        self, message: dict[str, object]
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        if not self._telemetry_enabled:
+            return await self._handle_client_message_core(message)
+        raw_method = message.get("method")
+        initial_method = (
+            raw_method
+            if isinstance(raw_method, str) and raw_method
+            else (
+                "client/response"
+                if "id" in message and ("result" in message or "error" in message)
+                else "unknown"
+            )
+        )
+        trace_state = _InterceptTelemetryState(
+            method=initial_method,
+            taint_state=self.engine.state.get_state(self.scope).name,
+        )
+        token = _ACTIVE_INTERCEPT_TRACE.set(trace_state)
+        start_ns = time.time_ns()
+        start_perf = time.perf_counter()
+        try:
+            return await self._handle_client_message_core(message)
+        finally:
+            end_ns = time.time_ns()
+            duration_ms = (time.perf_counter() - start_perf) * 1000.0
+            _ACTIVE_INTERCEPT_TRACE.reset(token)
+            if trace_state.taint_state == "CLEAN":
+                trace_state.taint_state = self.engine.state.get_state(self.scope).name
+            self._emit_telemetry_intercept(
+                method=trace_state.method,
+                tool_name=trace_state.tool_name,
+                decision=trace_state.decision,
+                taint_state=trace_state.taint_state,
+                reason_code=trace_state.reason_code,
+                schema_drift=trace_state.schema_drift,
+                duration_ms=duration_ms,
+                start_time_ns=start_ns,
+                end_time_ns=end_ns,
+                record_decision_metric=trace_state.record_decision_metric,
+            )
+
+    async def _handle_client_message_core(
         self, message: dict[str, object]
     ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
         self.synthetic_upstream_error = None
@@ -379,6 +538,7 @@ class Interceptor:
                 method_label = (
                     server_req.method if server_req is not None else "client/response"
                 )
+                self._set_active_trace(method=method_label)
                 payload_candidates = [
                     message[key] for key in ("result", "error") if key in message
                 ]
@@ -629,12 +789,13 @@ class Interceptor:
             and request_id in self.pending
         ):
             duplicate_reason = "A tool call with this JSON-RPC id is already pending."
+            current_state = self.engine.state.get_state(self.scope).name
             self._record_decision(
                 self.scope,
                 tool_name,
                 Decision.DENY.value,
                 duplicate_reason,
-                self.engine.state.get_state(self.scope).name,
+                current_state,
                 server_name=self.server_name,
             )
             await self._publish_event(
@@ -644,11 +805,17 @@ class Interceptor:
                     "tool_name": tool_name,
                     "decision": Decision.DENY.value,
                     "reason": duplicate_reason,
-                    "state": self.engine.state.get_state(self.scope).name,
+                    "state": current_state,
                 }
             )
             self._record_tool_activity(
                 tool_name, Decision.DENY.value, duplicate_reason
+            )
+            self._set_active_trace(
+                tool_name=tool_name,
+                decision=Decision.DENY.value,
+                taint_state=current_state,
+                reason_code="DUPLICATE_REQUEST_ID",
             )
             return None, self._error_response(request_id, -32600, duplicate_reason)
 
@@ -738,15 +905,25 @@ class Interceptor:
             )
         )
         command_metadata = self.engine.last_decision_metadata
-        if (
+        canary_hit = bool(
             command_metadata is not None
             and command_metadata.get("canary_detected") is True
-        ):
+        )
+        if canary_hit:
             self._persist_shared_taint(
                 TaintState.SECRET_TAINT,
                 tool_name,
                 self._tool_origin_resource(arguments, paths),
             )
+            if self._telemetry_enabled:
+                try:
+                    self.telemetry.record_canary_block(
+                        transport=self.transport,
+                        server=self.server_name,
+                        taint_state=TaintState.SECRET_TAINT.name,
+                    )
+                except Exception:
+                    pass
         if (
             command_metadata is not None
             and decision != Decision.DENY
@@ -887,6 +1064,19 @@ class Interceptor:
                 "command_metadata": command_metadata,
             }
         )
+        if self._telemetry_enabled:
+            self._set_active_trace(
+                tool_name=tool_name,
+                decision=audit_decision,
+                taint_state=state_after_decision.name,
+                reason_code=classify_reason_code(
+                    reason,
+                    audit_decision,
+                    canary_detected=canary_hit,
+                    schema_drift=(drift_pin is not None),
+                ),
+                schema_drift=(drift_pin is not None),
+            )
         if decision == Decision.DENY:
             self._record_tool_activity(tool_name, audit_decision, reason)
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
@@ -1125,6 +1315,12 @@ class Interceptor:
                 "state_after": state_after_decision.name,
             }
         )
+        if self._telemetry_enabled:
+            self._set_active_trace(
+                decision=audit_decision,
+                taint_state=state_after_decision.name,
+                reason_code=classify_reason_code(reason, audit_decision),
+            )
         if decision == Decision.DENY:
             self._record_tool_activity(method_name, audit_decision, reason)
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
@@ -1288,6 +1484,12 @@ class Interceptor:
                 rejection = await self._record_rejection(
                     request_id, "sampling/createMessage", reason
                 )
+                self._emit_telemetry_intercept(
+                    method="sampling/createMessage",
+                    decision=Decision.DENY.value,
+                    taint_state=TaintState.SECRET_TAINT.name,
+                    reason_code="SAMPLING_BLOCKED",
+                )
                 return rejection or self._error_response(request_id, -32001, reason)
             if self.engine.canaries.contains(
                 message.get("params"),
@@ -1295,10 +1497,24 @@ class Interceptor:
                 scope=self.scope,
                 record=False,
             ):
+                if self._telemetry_enabled:
+                    try:
+                        self.telemetry.record_canary_block(
+                            transport=self.transport,
+                            server=self.server_name,
+                            taint_state=self.engine.state.get_state(self.scope).name,
+                        )
+                    except Exception:
+                        pass
                 rejection = await self._record_rejection(
                     request_id,
                     "sampling/createMessage",
                     "Sampling request contains a sensitive canary.",
+                )
+                self._emit_telemetry_intercept(
+                    method="sampling/createMessage",
+                    decision=Decision.DENY.value,
+                    reason_code="CANARY_DETECTED",
                 )
                 return rejection or self._error_response(
                     request_id,
@@ -1316,8 +1532,22 @@ class Interceptor:
                 scope=self.scope,
                 record=False,
             ):
+                if self._telemetry_enabled:
+                    try:
+                        self.telemetry.record_canary_block(
+                            transport=self.transport,
+                            server=self.server_name,
+                            taint_state=self.engine.state.get_state(self.scope).name,
+                        )
+                    except Exception:
+                        pass
                 reason = f"Server request '{method}' contains a sensitive canary."
                 rejection = await self._record_rejection(request_id, method, reason)
+                self._emit_telemetry_intercept(
+                    method=method,
+                    decision=Decision.DENY.value,
+                    reason_code="CANARY_DETECTED",
+                )
                 return rejection or self._error_response(request_id, -32001, reason)
             self.server_pending[request_id] = PendingServerRequest(method=method)
         return message
@@ -1494,13 +1724,23 @@ class Interceptor:
             elif pending.path is not None:
                 resolution = canonicalize_path(pending.path, self.workspace)
                 if not resolution.allowed:
+                    current_state = self.engine.state.get_state(self.scope).name
                     self._record_decision(
                         self.scope,
                         pending.tool_name,
                         Decision.DENY.value,
                         "Resource path resolved outside the workspace while processing a read result.",
-                        self.engine.state.get_state(self.scope).name,
+                        current_state,
                         server_name=self.server_name,
+                    )
+                    self._emit_telemetry_intercept(
+                        method="server/response",
+                        tool_name=None
+                        if "/" in pending.tool_name
+                        else pending.tool_name,
+                        decision=Decision.DENY.value,
+                        taint_state=current_state,
+                        reason_code="WORKSPACE_ESCAPE",
                     )
                     return self._error_response(
                         response_id,
@@ -1544,16 +1784,24 @@ class Interceptor:
             ]
             if any(not resolution.allowed for resolution in resolutions):
                 reason = "File path resolved outside the workspace while processing a read result."
+                current_state = self.engine.state.get_state(self.scope).name
                 self._record_decision(
                     self.scope,
                     pending.tool_name,
                     Decision.DENY.value,
                     reason,
-                    self.engine.state.get_state(self.scope).name,
+                    current_state,
                     server_name=self.server_name,
                 )
                 self._record_tool_activity(
                     pending.tool_name, Decision.DENY.value, reason
+                )
+                self._emit_telemetry_intercept(
+                    method="server/response",
+                    tool_name=pending.tool_name,
+                    decision=Decision.DENY.value,
+                    taint_state=current_state,
+                    reason_code="WORKSPACE_ESCAPE",
                 )
                 return self._error_response(response_id, -32001, reason)
             secret_path = next(
@@ -1607,16 +1855,24 @@ class Interceptor:
                     self._write_content(pending.arguments),
                 )
             except PermissionError as error:
+                current_state = self.engine.state.get_state(self.scope).name
                 self._record_decision(
                     self.scope,
                     pending.tool_name,
                     Decision.DENY.value,
                     str(error),
-                    self.engine.state.get_state(self.scope).name,
+                    current_state,
                     server_name=self.server_name,
                 )
                 self._record_tool_activity(
                     pending.tool_name, Decision.DENY.value, str(error)
+                )
+                self._emit_telemetry_intercept(
+                    method="server/response",
+                    tool_name=pending.tool_name,
+                    decision=Decision.DENY.value,
+                    taint_state=current_state,
+                    reason_code=classify_reason_code(str(error), Decision.DENY.value),
                 )
                 return self._error_response(response_id, -32001, str(error))
 
@@ -1673,6 +1929,22 @@ class Interceptor:
             }
         )
         self._record_tool_activity(tool_name, Decision.DENY.value, reason)
+        if self._telemetry_enabled:
+            try:
+                self.telemetry.record_canary_block(
+                    transport=self.transport,
+                    server=self.server_name,
+                    taint_state=state_after.name,
+                )
+            except Exception:
+                pass
+            self._emit_telemetry_intercept(
+                method="server/response",
+                tool_name=None if "/" in tool_name else tool_name,
+                decision=Decision.DENY.value,
+                taint_state=state_after.name,
+                reason_code="CANARY_DETECTED",
+            )
         return self._error_response(
             response_id,
             -32001,
@@ -1769,6 +2041,14 @@ class Interceptor:
                     "state_after": state,
                 }
             )
+            self._emit_telemetry_intercept(
+                method="tools/list",
+                tool_name=tool_name,
+                decision="TOOL_SCHEMA_DRIFT",
+                taint_state=state,
+                reason_code="TOOL_SCHEMA_DRIFT",
+                schema_drift=True,
+            )
 
     @staticmethod
     def _tool_schema_drift(pin: ToolPinRecord) -> dict[str, object]:
@@ -1856,15 +2136,52 @@ class Interceptor:
                     ) or not hmac.compare_digest(
                         response.request_hash.lower(), expected_hash
                     ):
+                        if self._telemetry_enabled:
+                            try:
+                                self.telemetry.record_hitl_decision(
+                                    decision="DENY",
+                                    transport=self.transport,
+                                    source="interceptor",
+                                )
+                            except Exception:
+                                pass
                         return "DENY", False
-                    return self._normalize_approval_decision(response.decision), (
-                        response.audit_recorded
-                    )
-                return self._normalize_approval_decision(response), False
+                    normalized = self._normalize_approval_decision(response.decision)
+                    if self._telemetry_enabled and not self._dashboard_records_hitl:
+                        try:
+                            self.telemetry.record_hitl_decision(
+                                decision=normalized,
+                                transport=self.transport,
+                                source="dashboard",
+                            )
+                        except Exception:
+                            pass
+                    return normalized, response.audit_recorded
+                normalized = self._normalize_approval_decision(response)
+                if self._telemetry_enabled and not self._dashboard_records_hitl:
+                    try:
+                        self.telemetry.record_hitl_decision(
+                            decision=normalized,
+                            transport=self.transport,
+                            source="dashboard",
+                        )
+                    except Exception:
+                        pass
+                return normalized, False
             except DashboardUnavailable:
                 pass
         response = await self.prompt.confirm(reason, self.scope, self.engine.state)
-        return self._normalize_approval_decision(response), False
+        normalized = self._normalize_approval_decision(response)
+        if self._telemetry_enabled:
+            try:
+                self.telemetry.record_hitl_decision(
+                    decision=normalized,
+                    transport=self.transport,
+                    source="tty",
+                )
+            except Exception:
+                pass
+        return normalized, False
 
     @staticmethod
     def _normalize_approval_decision(response: bool | str) -> str:
@@ -1903,6 +2220,19 @@ class Interceptor:
             }
         )
         self._record_tool_activity(tool_name, audit_decision, reason)
+        if self._telemetry_enabled:
+            is_drift = audit_decision == "TOOL_SCHEMA_DRIFT_DENIED"
+            self._set_active_trace(
+                tool_name=None
+                if "/" in tool_name or tool_name == "client/response"
+                else tool_name,
+                decision=audit_decision,
+                taint_state=state,
+                reason_code=classify_reason_code(
+                    reason, audit_decision, schema_drift=is_drift
+                ),
+                schema_drift=is_drift,
+            )
         if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
             return self._error_response(request_id, -32001, reason)
         return None
@@ -2091,6 +2421,13 @@ class Interceptor:
                     "state_before": state_before.name,
                     "state_after": state_after.name,
                 }
+            )
+            self._emit_telemetry_intercept(
+                method="server/response",
+                tool_name=None if "/" in tool_name else tool_name,
+                decision="SECRET_DETECTED",
+                taint_state=state_after.name,
+                reason_code="SECRET_DETECTED",
             )
 
     def _is_secret_response_source(

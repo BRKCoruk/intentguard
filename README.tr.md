@@ -27,8 +27,9 @@ Python 3.11 veya üzeri gereklidir.
 ### Kurulum ve MCP Sunucusunu Sarma
 
 ```console
-# PyPI'dan kurulum (veya uvx ile kurulumsuz çalıştırma)
+# PyPI'dan kurulum (veya isteğe bağlı OpenTelemetry OTLP desteğiyle, ya da uvx ile kurulumsuz çalıştırma)
 pip install intentguard-mcp
+pip install "intentguard-mcp[otel]"
 uvx --from intentguard-mcp intentguard --help
 
 # Veya yerel geliştirme için kaynak koddan kurulum
@@ -116,15 +117,17 @@ intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 -
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
 
-# Sunucu başlatmadan politika veya strict profil doğrulama ve kuru çalıştırma karar analizi
+# Sunucu başlatmadan ortam tanılama, politika veya strict profil doğrulama ve kuru çalıştırma karar analizi
+intentguard doctor --strict --db .intentguard/audit.sqlite3
 intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
 
 # Taint kilidinden yalnızca insan onayıyla denetimli sıfırlama (hash zincirli SESSION_RESET)
 intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 
-# Tek başına dashboard çalıştırma ve denetim kayıtlarını listeleme, doğrulama, dışa aktarma, SIEM JSONL akışı
+# Tek başına dashboard çalıştırma ve denetim kayıtlarını listeleme, doğrulama, dışa aktarma, SIEM JSONL / isteğe bağlı OTel telemetri
 intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
+intentguard wrap --otel --otel-endpoint http://127.0.0.1:4318 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
 intentguard audit verify --db .intentguard/audit.sqlite3
 intentguard audit export --db .intentguard/audit.sqlite3 --format csv --decision DENY --since 2026-11-30T00:00:00Z --output audit.csv
@@ -176,7 +179,7 @@ Ayrıntılı teknik referans belgeleri (İngilizce):
 | [Architecture & Transport Layer](docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, genişletilmiş MCP metot kapsamı, `-32600` batch reddi, sentetik `-32001` upstream hataları ve TTL/LRU sınırlı oturumlar. |
 | [Threat Model & Guards](docs/threat-model-and-guards.md) | Çok katmanlı canary ve BFS gizleme motoru, 8 KB halka tampon, yapısal sır ayrıştırıcılar, `secret_scanner`, çapraz sunucu HMAC-SHA256 `shared_canaries`, `shell_guard` ve TOFU şema sabitleme. |
 | [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve MCP `annotations` önceliği, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain`. |
-| [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma ve `--audit-jsonl` SIEM sink'i. |
+| [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `doctor`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma, `--audit-jsonl` SIEM sink'i ve isteğe bağlı `--otel` OpenTelemetry izleme/metrikleri. |
 | [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 36 saldırı / 9 zararsız kontrol içeren red-team tespit matrisi. |
 
 ## Güvenlik Kapsamı

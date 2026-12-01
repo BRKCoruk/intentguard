@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from intentguard.config_installer import install_config, uninstall_config
+from intentguard.doctor import run_doctor
 from intentguard.engine.policy_engine import BUILTIN_PROFILES, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardServer, acquire_dashboard
@@ -24,6 +25,11 @@ from intentguard.proxy.mcp_stdio import run_stdio_proxy
 from intentguard.sandbox import SANDBOX_MODES, SandboxConfig
 from intentguard.storage.audit_db import AuditDB
 from intentguard.storage.audit_export import export_audit, write_export_file
+from intentguard.telemetry import (
+    NOOP_TELEMETRY,
+    TelemetryConfig,
+    create_telemetry_recorder,
+)
 
 
 def _audit_command(database_path: Path, limit: int) -> int:
@@ -155,27 +161,32 @@ async def _run_wrap(
     jsonl_sink_path: Path | None = None,
     profile: str | None = None,
     sandbox_config: SandboxConfig | None = None,
+    telemetry_config: TelemetryConfig | None = None,
 ) -> int:
     if policy_path is not None and profile is not None:
         raise ValueError("--policy and --profile cannot be used together.")
     if dashboard_port is not None and dashboard_connect_port is not None:
         raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
-    target_dashboard_port = (
-        dashboard_connect_port if dashboard_connect_port is not None else dashboard_port
-    )
-    dashboard_conn = (
-        await acquire_dashboard(
-            database_path,
-            target_dashboard_port,
-            workspace=workspace,
-            connect_only=(dashboard_connect_port is not None),
-            record_audit=False,
-            jsonl_sink_path=jsonl_sink_path,
-        )
-        if target_dashboard_port is not None
-        else None
-    )
+    telemetry = create_telemetry_recorder(telemetry_config)
+    dashboard_conn = None
     try:
+        target_dashboard_port = (
+            dashboard_connect_port if dashboard_connect_port is not None else dashboard_port
+        )
+        if target_dashboard_port is not None:
+            acquire_kwargs: dict[str, object] = {
+                "workspace": workspace,
+                "connect_only": (dashboard_connect_port is not None),
+                "record_audit": False,
+                "jsonl_sink_path": jsonl_sink_path,
+            }
+            if telemetry.enabled:
+                acquire_kwargs["telemetry"] = telemetry
+            dashboard_conn = await acquire_dashboard(
+                database_path,
+                target_dashboard_port,
+                **acquire_kwargs,  # type: ignore[arg-type]
+            )
         with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
             engine = PolicyEngine(
                 workspace,
@@ -201,6 +212,10 @@ async def _run_wrap(
             }
             if sandbox_config is not None:
                 wrap_kwargs["sandbox_config"] = sandbox_config
+            if telemetry.enabled:
+                wrap_kwargs["telemetry"] = telemetry
+                if dashboard_conn is not None and dashboard_conn.owns_server:
+                    wrap_kwargs["dashboard_records_hitl"] = True
             return await run_stdio_proxy(
                 target,
                 engine,
@@ -210,8 +225,11 @@ async def _run_wrap(
                 **wrap_kwargs,  # type: ignore[arg-type]
             )
     finally:
-        if dashboard_conn is not None:
-            await dashboard_conn.close()
+        try:
+            if dashboard_conn is not None:
+                await dashboard_conn.close()
+        finally:
+            telemetry.shutdown()
 
 
 async def _run_http_proxy(
@@ -227,27 +245,32 @@ async def _run_http_proxy(
     dashboard_connect_port: int | None = None,
     jsonl_sink_path: Path | None = None,
     profile: str | None = None,
+    telemetry_config: TelemetryConfig | None = None,
 ) -> None:
     if policy_path is not None and profile is not None:
         raise ValueError("--policy and --profile cannot be used together.")
     if dashboard_port is not None and dashboard_connect_port is not None:
         raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
-    target_dashboard_port = (
-        dashboard_connect_port if dashboard_connect_port is not None else dashboard_port
-    )
-    dashboard_conn = (
-        await acquire_dashboard(
-            database_path,
-            target_dashboard_port,
-            workspace=workspace,
-            connect_only=(dashboard_connect_port is not None),
-            record_audit=False,
-            jsonl_sink_path=jsonl_sink_path,
-        )
-        if target_dashboard_port is not None
-        else None
-    )
+    telemetry = create_telemetry_recorder(telemetry_config)
+    dashboard_conn = None
     try:
+        target_dashboard_port = (
+            dashboard_connect_port if dashboard_connect_port is not None else dashboard_port
+        )
+        if target_dashboard_port is not None:
+            acquire_kwargs: dict[str, object] = {
+                "workspace": workspace,
+                "connect_only": (dashboard_connect_port is not None),
+                "record_audit": False,
+                "jsonl_sink_path": jsonl_sink_path,
+            }
+            if telemetry.enabled:
+                acquire_kwargs["telemetry"] = telemetry
+            dashboard_conn = await acquire_dashboard(
+                database_path,
+                target_dashboard_port,
+                **acquire_kwargs,  # type: ignore[arg-type]
+            )
         with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
             engine = PolicyEngine(
                 workspace,
@@ -257,29 +280,39 @@ async def _run_http_proxy(
                 audit_jsonl_path=jsonl_sink_path,
             )
             provenance = ProvenanceTracker(workspace, database)
+            proxy_kwargs: dict[str, object] = {
+                "server_name": server_name,
+                "dashboard_approval": (
+                    dashboard_conn.approval_client
+                    if dashboard_conn is not None
+                    else None
+                ),
+                "allowed_upstream": allowed_upstream,
+                "event_publisher": (
+                    dashboard_conn.event_publisher
+                    if dashboard_conn is not None
+                    else None
+                ),
+            }
+            if telemetry.enabled:
+                proxy_kwargs["telemetry"] = telemetry
+                if dashboard_conn is not None and dashboard_conn.owns_server:
+                    proxy_kwargs["dashboard_records_hitl"] = True
             app = create_http_proxy_app(
                 engine,
                 workspace,
                 database,
                 provenance,
                 target_url,
-                server_name=server_name,
-                dashboard_approval=(
-                    dashboard_conn.approval_client
-                    if dashboard_conn is not None
-                    else None
-                ),
-                allowed_upstream=allowed_upstream,
-                event_publisher=(
-                    dashboard_conn.event_publisher
-                    if dashboard_conn is not None
-                    else None
-                ),
+                **proxy_kwargs,  # type: ignore[arg-type]
             )
             await serve_http_proxy(app, host, port)
     finally:
-        if dashboard_conn is not None:
-            await dashboard_conn.close()
+        try:
+            if dashboard_conn is not None:
+                await dashboard_conn.close()
+        finally:
+            telemetry.shutdown()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -366,6 +399,18 @@ def main(argv: list[str] | None = None) -> int:
             metavar="PATH",
             help="Additional read-write host path inside the OS sandbox; repeatable.",
         )
+        wrap_parser.add_argument(
+            "--otel",
+            action="store_true",
+            default=False,
+            help="Enable optional OpenTelemetry OTLP tracing and metrics (requires intentguard-mcp[otel]).",
+        )
+        wrap_parser.add_argument(
+            "--otel-endpoint",
+            default=None,
+            metavar="URL",
+            help="Optional OTLP HTTP collector URL (e.g. http://127.0.0.1:4318).",
+        )
         try:
             separator = arguments.index("--")
         except ValueError:
@@ -376,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
                 "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
                 "[--server-name NAME] [--policy PATH | --profile PROFILE] [--db PATH] "
                 "[--audit-jsonl PATH] [--sandbox {off,auto,strict}] "
+                "[--otel] [--otel-endpoint URL] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
             )
@@ -404,6 +450,10 @@ def main(argv: list[str] | None = None) -> int:
                 ro_paths=tuple(wrap_options.sandbox_ro),
                 rw_paths=tuple(wrap_options.sandbox_rw),
             )
+            telemetry_cfg = TelemetryConfig(
+                enabled=wrap_options.otel,
+                endpoint=wrap_options.otel_endpoint,
+            )
             run_args = (
                 target,
                 workspace,
@@ -422,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["jsonl_sink_path"] = wrap_options.audit_jsonl
             if sandbox_cfg.mode != "off":
                 run_kwargs["sandbox_config"] = sandbox_cfg
+            if telemetry_cfg.enabled:
+                run_kwargs["telemetry_config"] = telemetry_cfg
             return asyncio.run(_run_wrap(*run_args, **run_kwargs))
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard wrap failed: {error}", file=sys.stderr)
@@ -610,6 +662,18 @@ def main(argv: list[str] | None = None) -> int:
         metavar="HOST",
         help="Allowed upstream hostname pattern; may be supplied more than once.",
     )
+    proxy_parser.add_argument(
+        "--otel",
+        action="store_true",
+        default=False,
+        help="Enable optional OpenTelemetry OTLP tracing and metrics (requires intentguard-mcp[otel]).",
+    )
+    proxy_parser.add_argument(
+        "--otel-endpoint",
+        default=None,
+        metavar="URL",
+        help="Optional OTLP HTTP collector URL (e.g. http://127.0.0.1:4318).",
+    )
     dashboard_parser = subparsers.add_parser(
         "dashboard", help="Run the local security monitoring dashboard."
     )
@@ -624,6 +688,18 @@ def main(argv: list[str] | None = None) -> int:
         "--audit-jsonl",
         type=Path,
         help="Optional JSONL file sink for structured audit decisions.",
+    )
+    dashboard_parser.add_argument(
+        "--otel",
+        action="store_true",
+        default=False,
+        help="Enable optional OpenTelemetry OTLP tracing and metrics (requires intentguard-mcp[otel]).",
+    )
+    dashboard_parser.add_argument(
+        "--otel-endpoint",
+        default=None,
+        metavar="URL",
+        help="Optional OTLP HTTP collector URL (e.g. http://127.0.0.1:4318).",
     )
     policy_parser = subparsers.add_parser(
         "policy", help="Validate policy YAML files and explain dry-run decisions."
@@ -746,7 +822,56 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional operator reason recorded in the hash-chained audit log.",
     )
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Run read-only environment, sandbox, policy, audit DB, and config diagnostics.",
+    )
+    doctor_policy = doctor_parser.add_mutually_exclusive_group()
+    doctor_policy.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help="Policy YAML file to validate (defaults to packaged policy).",
+    )
+    doctor_policy.add_argument(
+        "--profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Built-in policy profile to validate (default or strict).",
+    )
+    doctor_parser.add_argument(
+        "--db",
+        type=Path,
+        default=Path(".intentguard") / "audit.sqlite3",
+        help="SQLite audit database path to verify read-only.",
+    )
+    doctor_parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional MCP client JSON configuration path to inspect read-only.",
+    )
+    doctor_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON diagnostics.",
+    )
+    doctor_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero on warnings as well as failures.",
+    )
     parsed = parser.parse_args(arguments)
+    if parsed.subcommand == "doctor":
+        return run_doctor(
+            policy_path=parsed.policy,
+            profile=parsed.profile,
+            database_path=parsed.db,
+            config_path=parsed.config,
+            as_json=parsed.as_json,
+            strict=parsed.strict,
+        )
     if parsed.subcommand == "session":
         return _session_reset_command(
             parsed.db,
@@ -839,6 +964,17 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.subcommand == "proxy":
         try:
             host, port = parse_listen_address(parsed.listen)
+            telemetry_cfg = TelemetryConfig(
+                enabled=parsed.otel,
+                endpoint=parsed.otel_endpoint,
+            )
+            proxy_run_kwargs: dict[str, object] = {
+                "dashboard_connect_port": parsed.dashboard_connect,
+                "jsonl_sink_path": parsed.audit_jsonl,
+                "profile": parsed.profile,
+            }
+            if telemetry_cfg.enabled:
+                proxy_run_kwargs["telemetry_config"] = telemetry_cfg
             asyncio.run(
                 _run_http_proxy(
                     parsed.target,
@@ -850,27 +986,38 @@ def main(argv: list[str] | None = None) -> int:
                     parsed.policy,
                     parsed.server_name,
                     parsed.allowed_upstream,
-                    dashboard_connect_port=parsed.dashboard_connect,
-                    jsonl_sink_path=parsed.audit_jsonl,
-                    profile=parsed.profile,
+                    **proxy_run_kwargs,  # type: ignore[arg-type]
                 )
             )
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard HTTP proxy failed: {error}", file=sys.stderr)
             return 1
         return 0
+    telemetry = NOOP_TELEMETRY
     try:
+        telemetry_cfg = TelemetryConfig(
+            enabled=parsed.otel,
+            endpoint=parsed.otel_endpoint,
+        )
+        telemetry = create_telemetry_recorder(telemetry_cfg)
+        dashboard_kwargs: dict[str, object] = {
+            "port": parsed.port,
+            "workspace": Path.cwd(),
+            "jsonl_sink_path": parsed.audit_jsonl,
+        }
+        if telemetry.enabled:
+            dashboard_kwargs["telemetry"] = telemetry
         asyncio.run(
             DashboardServer(
                 parsed.db,
-                port=parsed.port,
-                workspace=Path.cwd(),
-                jsonl_sink_path=parsed.audit_jsonl,
+                **dashboard_kwargs,  # type: ignore[arg-type]
             ).serve()
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         print(f"IntentGuard dashboard failed: {error}", file=sys.stderr)
         return 1
+    finally:
+        telemetry.shutdown()
     return 0
 
 

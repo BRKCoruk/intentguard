@@ -33,6 +33,7 @@ from intentguard.proxy.jsonrpc import (
     parse_json_strict,
 )
 from intentguard.storage.audit_db import AuditDB, server_id_for_command
+from intentguard.telemetry import NOOP_TELEMETRY, TelemetryRecorder
 
 DEFAULT_MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024
 
@@ -373,6 +374,8 @@ def create_http_proxy_app(
     session_ttl_seconds: float = 3600.0,
     max_sessions: int = 256,
     max_body_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
+    telemetry: TelemetryRecorder | None = None,
+    dashboard_records_hitl: bool = False,
 ) -> Starlette:
     """Create a Streamable HTTP app; an injected client is useful for ASGI tests."""
     if (
@@ -406,6 +409,49 @@ def create_http_proxy_app(
     legacy_last_seen: dict[str, tuple[float, int]] = {}
     access_seq = 0
     legacy_sse_url = _legacy_sse_target(target_url)
+    active_telemetry: TelemetryRecorder = (
+        telemetry if telemetry is not None else NOOP_TELEMETRY
+    )
+    telemetry_enabled: bool = bool(active_telemetry.enabled)
+
+    def _record_upstream_error(
+        interceptor: Interceptor,
+        message: Mapping[str, object],
+        start_perf: float | None,
+    ) -> None:
+        if not telemetry_enabled:
+            return
+        raw_method = message.get("method")
+        method_name = (
+            raw_method if isinstance(raw_method, str) and raw_method else "unknown"
+        )
+        tool_name: str | None = None
+        if method_name == "tools/call":
+            params = message.get("params")
+            if isinstance(params, Mapping) and isinstance(params.get("name"), str):
+                tool_name = params["name"]
+        duration_ms = (
+            (time.perf_counter() - start_perf) * 1000.0
+            if start_perf is not None
+            else 0.0
+        )
+        try:
+            active_telemetry.record_intercept(
+                method=method_name,
+                tool_name=tool_name,
+                server=stable_server_name,
+                transport=interceptor.transport,
+                decision="ERROR",
+                taint_state=interceptor.engine.state.get_state(
+                    interceptor.scope
+                ).name,
+                sandbox="off",
+                reason_code="UPSTREAM_ERROR",
+                duration_ms=duration_ms,
+                upstream_error=True,
+            )
+        except Exception:
+            pass
 
     def next_access_stamp() -> tuple[float, int]:
         nonlocal access_seq
@@ -576,6 +622,9 @@ def create_http_proxy_app(
             server_id=server_id,
             server_name=stable_server_name,
             transport=transport,
+            telemetry=telemetry,
+            sandbox_backend="off",
+            dashboard_records_hitl=dashboard_records_hitl,
         )
         if session_id and transport != "sse":
             touch_http_session(session_id, interceptor)
@@ -721,6 +770,7 @@ def create_http_proxy_app(
             return Response(status_code=202)
 
         client: httpx.AsyncClient = request.app.state.upstream_client
+        upstream_start = time.perf_counter() if telemetry_enabled else None
         try:
             upstream_request = client.build_request(
                 "POST",
@@ -730,6 +780,7 @@ def create_http_proxy_app(
             )
             upstream_response = await client.send(upstream_request, stream=True)
         except httpx.RequestError:
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
                 status_code=502,
@@ -737,6 +788,7 @@ def create_http_proxy_app(
 
         if 300 <= upstream_response.status_code < 400:
             await upstream_response.aclose()
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -784,6 +836,7 @@ def create_http_proxy_app(
         try:
             body = await _read_upstream_body(upstream_response, max_body_bytes)
         except _PayloadTooLargeError:
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -793,6 +846,7 @@ def create_http_proxy_app(
                 status_code=502,
             )
         except httpx.RequestError:
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -810,6 +864,7 @@ def create_http_proxy_app(
                 headers=response_headers,
             )
         if content_type != "application/json":
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned an unsupported response."),
                 status_code=502,
@@ -817,11 +872,13 @@ def create_http_proxy_app(
         try:
             response_message = parse_json_strict(body)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
                 status_code=502,
             )
         if is_jsonrpc_batch(response_message):
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -831,6 +888,7 @@ def create_http_proxy_app(
                 status_code=502,
             )
         if not is_jsonrpc_message(response_message):
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
                 status_code=502,
@@ -894,6 +952,19 @@ def create_http_proxy_app(
             server_name=interceptor.server_name,
             transport=interceptor.transport,
         )
+        if telemetry_enabled:
+            try:
+                active_telemetry.record_intercept(
+                    method="sse/endpoint",
+                    server=stable_server_name,
+                    transport=interceptor.transport,
+                    decision="DENY",
+                    taint_state=state,
+                    sandbox="off",
+                    reason_code="INVALID_RESOURCE_URI",
+                )
+            except Exception:
+                pass
 
     def mirror_legacy_taint(
         source_interceptor: Interceptor, session_ids: Iterable[str]
@@ -1160,6 +1231,7 @@ def create_http_proxy_app(
             return Response(status_code=202)
 
         client: httpx.AsyncClient = request.app.state.upstream_client
+        upstream_start = time.perf_counter() if telemetry_enabled else None
         try:
             upstream_response = await client.send(
                 client.build_request(
@@ -1171,6 +1243,7 @@ def create_http_proxy_app(
                 stream=True,
             )
         except httpx.RequestError:
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
                 status_code=502,
@@ -1178,6 +1251,7 @@ def create_http_proxy_app(
 
         if 300 <= upstream_response.status_code < 400:
             await upstream_response.aclose()
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -1211,6 +1285,7 @@ def create_http_proxy_app(
         try:
             body = await _read_upstream_body(upstream_response, max_body_bytes)
         except _PayloadTooLargeError:
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -1220,6 +1295,7 @@ def create_http_proxy_app(
                 status_code=502,
             )
         except httpx.RequestError:
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32002, "The upstream response was interrupted."),
                 status_code=502,
@@ -1233,6 +1309,7 @@ def create_http_proxy_app(
                 headers=response_headers,
             )
         if content_type != "application/json":
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned an unsupported response."),
                 status_code=502,
@@ -1240,11 +1317,13 @@ def create_http_proxy_app(
         try:
             response_message = parse_json_strict(body)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
                 status_code=502,
             )
         if is_jsonrpc_batch(response_message):
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
                     request_id,
@@ -1254,6 +1333,7 @@ def create_http_proxy_app(
                 status_code=502,
             )
         if not is_jsonrpc_message(response_message):
+            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
                 status_code=502,

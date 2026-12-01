@@ -41,6 +41,7 @@ from intentguard.storage.audit_db import (
     redact_sensitive_data,
 )
 from intentguard.storage.audit_export import export_audit
+from intentguard.telemetry import NOOP_TELEMETRY, TelemetryRecorder
 
 def _load_dashboard_html() -> str:
     """Load the Web HITL dashboard HTML template from package resources."""
@@ -873,6 +874,7 @@ class DashboardHub:
         port: int = 8765,
         *,
         jsonl_sink_path: str | Path | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self.database_path = Path(database_path)
         self.jsonl_sink_path = (
@@ -885,6 +887,10 @@ class DashboardHub:
         self._approvals: dict[str, PendingApproval] = {}
         self._used_approval_ids: set[str] = set()
         self._approval_lock = asyncio.Lock()
+        self.telemetry: TelemetryRecorder = (
+            telemetry if telemetry is not None else NOOP_TELEMETRY
+        )
+        self._telemetry_enabled: bool = bool(self.telemetry.enabled)
 
     def rotate_token(self) -> str:
         """Generate a fresh dashboard authentication token."""
@@ -1173,6 +1179,15 @@ class DashboardHub:
                 "state": resolved_state,
             }
         )
+        if self._telemetry_enabled:
+            try:
+                self.telemetry.record_hitl_decision(
+                    decision=decision,
+                    transport=approval.transport,
+                    source="dashboard",
+                )
+            except Exception:
+                pass
         return persisted
 
     async def wait_for_approval(
@@ -1257,6 +1272,14 @@ class DashboardHub:
                 "reason": effective_reason,
             }
         )
+        if self._telemetry_enabled:
+            try:
+                self.telemetry.record_session_reset(
+                    actor="dashboard",
+                    reset_all=bool(result["reset_all"]),
+                )
+            except Exception:
+                pass
         return result
 
 
@@ -1570,6 +1593,7 @@ class DashboardServer:
         token_path: str | Path | None = None,
         *,
         jsonl_sink_path: str | Path | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         if not 0 < port < 65536:
             raise ValueError("Dashboard port must be between 1 and 65535.")
@@ -1577,7 +1601,10 @@ class DashboardServer:
         self._workspace = Path(workspace) if workspace is not None else None
         self._explicit_token_path = Path(token_path) if token_path is not None else None
         self.hub = DashboardHub(
-            database_path, port, jsonl_sink_path=jsonl_sink_path
+            database_path,
+            port,
+            jsonl_sink_path=jsonl_sink_path,
+            telemetry=telemetry,
         )
         config = uvicorn.Config(
             create_dashboard_app(self.hub),
@@ -1737,6 +1764,7 @@ async def acquire_dashboard(
     connect_only: bool = False,
     record_audit: bool = False,
     jsonl_sink_path: str | Path | None = None,
+    telemetry: TelemetryRecorder | None = None,
 ) -> DashboardConnection:
     """Acquire an owned dashboard server on 127.0.0.1 or attach to a verified existing one."""
     if not 0 < port < 65536:
@@ -1762,6 +1790,7 @@ async def acquire_dashboard(
         workspace=workspace,
         token_path=token_path,
         jsonl_sink_path=jsonl_sink_path,
+        telemetry=telemetry,
     )
     try:
         await server.start()

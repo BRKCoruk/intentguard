@@ -2,6 +2,21 @@
 
 Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izler.
 
+## [0.8.0] - 2026-12-01
+
+### Added
+- **Optional OpenTelemetry (`[otel]`) tracing & metrics observability (`src/intentguard/telemetry.py`):**
+  - Added `[project.optional-dependencies].otel` (`opentelemetry-api`, `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-http`) in `pyproject.toml` with zero mandatory runtime dependencies (`pip install "intentguard-mcp[otel]"`) and zero latency regression when disabled (`0.87 ms` p50 `clean_allow_e2e` via `NoOpTelemetryRecorder` and fast `_telemetry_enabled` hot-path guards).
+  - Implemented lazy-loaded `OTelTelemetryRecorder` (raising an actionable `TelemetryConfigError` instructing `pip install "intentguard-mcp[otel]"` when `--otel` is passed without the optional extra), supporting `--otel` and `--otel-endpoint URL` across `wrap`, `proxy`, and `dashboard` plus `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` (default `intentguard`).
+  - Exported redacted `intentguard.intercept` spans (`OK`/`ERROR` status, `mcp.method`, `mcp.tool`, `intentguard.server`, `intentguard.transport`, `intentguard.decision`, `intentguard.taint_state`, `intentguard.sandbox`, `intentguard.reason_code`, `intentguard.schema_drift`) and 5 metrics (`intentguard.decisions.total`, `intentguard.canary.blocks.total`, `intentguard.intercept.duration_ms`, `intentguard.session.resets.total`, `intentguard.hitl.decisions.total`), with short-timeout (`2000 ms`) idempotent `shutdown()` in `finally` blocks and fail-open exporter isolation.
+- **Read-only diagnostic CLI `intentguard doctor` (`src/intentguard/doctor.py`, `src/intentguard/cli.py`, `src/intentguard/storage/audit_db.py`):**
+  - Added `intentguard doctor` (`--json`, `--strict`, `--config`, `--policy`, `--profile default|strict`, `--db`) powered by read-only `AuditDB(..., read_only=True)` (SQLite `?mode=ro` URI + `PRAGMA query_only = ON`) and `verify_chain()`, verifying Python/IntentGuard runtime, OS sandbox readiness (`bwrap` / `sandbox-exec` / Windows platform note), strict `PolicyConfig` schema & hygiene, SQLite WAL & SHA-256 audit hash chain integrity, `[otel]` readiness, and MCP client wrapping status without mutating any files or leaking tokens, salts, or secrets.
+
+### Security
+- **OpenTelemetry (`src/intentguard/telemetry.py`) hardening & strict secret scrubbing:**
+  - Rejected non-`http(s)` schemes, embedded credentials (`user:pass@`), queries, fragments, percent-encoded CRLF/NUL/backslash/traversal (`%0d`, `%0a`, `%00`, `%5c`, `%2e%2e`), trailing-colon empty ports, and raw env var control characters before trimming; made `/v1/traces` and `/v1/metrics` endpoint derivation case-insensitive; added `redact_endpoint_for_display()` for safe diagnostics.
+  - Enforced zero-width/BiDi stripping, `_SECRET_PATTERN_RES` scrubbing (`Bearer`/`Basic`, AWS, GitHub, `sk-*`, Stripe, Slack, Google, JWT, PEM, inline credential assignments), 64-char label capping, `mcp.method` / `reason_code` format validation, bounded server label cardinality (`_MAX_SERVER_LABELS = 128`, collapsing overflow to `"other"`), post-shutdown no-op guards, timestamp ordering clamps, and `timeout_millis` propagation on provider `shutdown()`.
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

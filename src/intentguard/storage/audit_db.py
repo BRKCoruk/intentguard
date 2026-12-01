@@ -260,9 +260,11 @@ class AuditDB:
         *,
         canary_salt_path: str | Path | None = None,
         jsonl_sink_path: str | Path | None = None,
+        read_only: bool = False,
     ) -> None:
         database_path = str(path)
         self.database_path = database_path
+        self.read_only = read_only
         self._explicit_canary_salt_path = (
             Path(canary_salt_path) if canary_salt_path is not None else None
         )
@@ -270,6 +272,20 @@ class AuditDB:
             Path(jsonl_sink_path) if jsonl_sink_path is not None else None
         )
         self._canary_salt: bytes | None = None
+        if read_only:
+            if database_path == ":memory:":
+                raise ValueError("Cannot open an in-memory AuditDB in read-only mode.")
+            db_file = Path(database_path)
+            if not db_file.exists():
+                raise FileNotFoundError(
+                    f"Audit database does not exist: {database_path}"
+                )
+            uri = f"{db_file.resolve().as_uri()}?mode=ro"
+            self._connection = sqlite3.connect(uri, uri=True)
+            self._connection.row_factory = sqlite3.Row
+            self._connection.execute("PRAGMA query_only = ON")
+            self._connection.execute("PRAGMA busy_timeout = 5000")
+            return
         if database_path != ":memory:":
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(database_path)
@@ -2010,6 +2026,17 @@ class AuditDB:
             "broken_at_id": None,
             "error": None,
         }
+
+    def journal_mode(self) -> str:
+        """Return the active SQLite journal_mode (e.g. 'wal', 'delete')."""
+        row = self._connection.execute("PRAGMA journal_mode").fetchone()
+        if row is None:
+            return "unknown"
+        return str(row[0]).strip().lower()
+
+    def verify_chain(self) -> dict[str, object]:
+        """Alias for verify_audit_chain()."""
+        return self.verify_audit_chain()
 
     def record_provenance(
         self,

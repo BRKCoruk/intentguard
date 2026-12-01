@@ -668,19 +668,24 @@ def build_seatbelt_profile(
         "(version 1)",
         "(deny default)",
         "(allow process-exec* process-fork sysctl-read mach-lookup)",
+        "(allow process-info* (target self))",
         "(allow signal (target self))",
-        "(allow file-read-metadata)",
+        "(allow file-read-metadata file-map-executable)",
+        '(allow file-ioctl (literal "/dev/dtracehelper"))',
         "(allow file-read*",
+        '  (literal "/")',
         '  (subpath "/usr")',
         '  (subpath "/bin")',
         '  (subpath "/sbin")',
-        '  (subpath "/System/Library")',
+        '  (subpath "/System")',
         '  (subpath "/Library/Frameworks")',
         '  (subpath "/Library/Apple")',
         '  (subpath "/opt/homebrew")',
         '  (subpath "/usr/local")',
         '  (subpath "/private/etc")',
         '  (subpath "/etc")',
+        '  (subpath "/private/var/db/dyld")',
+        '  (subpath "/private/var/db/timezone")',
         '  (literal "/dev/null")',
         '  (literal "/dev/urandom")',
         '  (literal "/dev/random")',
@@ -772,6 +777,7 @@ def prepare_sandbox_command(
     platform_override: str | None = None,
     which: Callable[[str], str | None] | None = None,
     bwrap_probe: Callable[[str], tuple[bool, str]] | None = None,
+    seatbelt_probe: Callable[[str], tuple[bool, str]] | None = None,
 ) -> PreparedSandboxCommand:
     """Prepare OS-sandboxed command argv or apply strict/auto policy on unsupported hosts."""
     if config.mode == "off":
@@ -828,6 +834,14 @@ def prepare_sandbox_command(
             return _handle_unavailable(
                 "OS sandbox backend 'sandbox-exec' was not found on macOS."
             )
+        if platform_override is None or seatbelt_probe is not None:
+            sb_probe_fn = seatbelt_probe or probe_seatbelt_available
+            ok, detail = sb_probe_fn(seatbelt_bin)
+            if not ok:
+                suffix = f" ({detail})" if detail else ""
+                return _handle_unavailable(
+                    f"OS sandbox backend 'sandbox-exec' cannot initialize on this host{suffix}."
+                )
         sandbox_tmp_dir = Path(tempfile.mkdtemp(prefix="intentguard-sb-tmp-"))
         if os.name == "posix":
             os.chmod(sandbox_tmp_dir, 0o700)

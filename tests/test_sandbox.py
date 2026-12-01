@@ -225,6 +225,8 @@ def test_build_seatbelt_profile_and_sbpl_injection_defense(tmp_path: Path) -> No
     )
     assert "(version 1)" in no_net_profile
     assert "(deny default)" in no_net_profile
+    assert "(allow file-read-metadata file-map-executable)" in no_net_profile
+    assert '(subpath "/System")' in no_net_profile
     assert "(deny network*)" in no_net_profile
     assert f'(subpath "{_sbpl_norm(workspace)}")' in no_net_profile
     assert f'(subpath "{_sbpl_norm(home / ".ssh")}")' in no_net_profile
@@ -490,6 +492,13 @@ def test_wrap_cli_strict_sandbox_fails_closed_when_backend_unavailable(
         lambda name: sys.executable if name == "python" else None,
     )
     monkeypatch.setattr(sandbox_mod, "probe_bwrap_available", lambda _: (False, "disabled"))
+    monkeypatch.setattr(sandbox_mod, "probe_seatbelt_available", lambda _: (False, "disabled"))
+    orig_exists = os.path.exists
+    monkeypatch.setattr(
+        sandbox_mod.os.path,
+        "exists",
+        lambda path: False if path == "/usr/bin/sandbox-exec" else orig_exists(path),
+    )
     monkeypatch.setattr(sys, "stdin", io.BytesIO(b""))
 
     rc = main(["wrap", "--sandbox", "strict", "--", "python", "-c", "pass"])

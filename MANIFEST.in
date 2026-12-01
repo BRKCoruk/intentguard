@@ -1,0 +1,23 @@
+include README.md
+include README.tr.md
+include LICENSE
+include CHANGELOG.md
+include SECURITY.md
+include pyproject.toml
+include policies/default_policy.yaml
+include docs/*.md
+include docs/*.png
+include docs/*.svg
+include examples/*.py
+recursive-include tests *.py
+
+prune .intentguard
+prune .venv
+prune .pytest_cache
+prune .vscode
+prune .agent
+prune .github
+prune dist
+prune build
+
+global-exclude __pycache__ *.py[cod] .DS_Store Thumbs.db .env .env.* *.pem *.key *.db *.sqlite* audit.sqlite3* dashboard.token canary.salt

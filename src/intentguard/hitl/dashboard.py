@@ -54,8 +54,11 @@ def _load_dashboard_html() -> str:
 _DASHBOARD_HTML = _load_dashboard_html()
 
 
-def build_decision_brief(approval: dict[str, object]) -> dict[str, object]:
+def build_decision_brief(
+    approval: dict[str, object], lang: str = "en"
+) -> dict[str, object]:
     """Build a deterministic, human-readable summary from an approval request."""
+    locale = "tr" if lang == "tr" else "en"
     arguments = approval.get("arguments")
     arguments = arguments if isinstance(arguments, dict) else {}
     command = approval.get("command_metadata")
@@ -113,89 +116,168 @@ def build_decision_brief(approval: dict[str, object]) -> dict[str, object]:
     else:
         risk = "LOW"
 
-    if is_drift:
-        what_it_wants = (
-            f"'{tool_name}' aracının değişen şemasını kullanarak bekleyen çağrıyı "
-            "çalıştırmak istiyor"
-        )
-    elif is_shell:
-        what_it_wants = (
-            f"Sistemde '{binary or tool_name}' kabuk komutunu çalıştırmak istiyor"
-        )
-    elif is_network and url:
-        action = "veri göndermeye" if any(
-            word in tool_lower for word in ("post", "send", "upload")
-        ) else "erişmeye"
-        what_it_wants = f"Harici '{hostname}' adresine {action} çalışıyor"
-    elif is_network:
-        what_it_wants = f"Harici ağ aracı '{tool_name}' ile iletişim kurmak istiyor"
-    elif is_file_write and file_path:
-        what_it_wants = f"Yerel '{file_path}' dosyasına yazmak istiyor"
-    elif file_path:
-        what_it_wants = f"Yerel '{file_path}' dosyasına erişmek istiyor"
-    else:
-        what_it_wants = f"'{tool_name}' aracını çalıştırmak istiyor"
-
-    if is_drift:
-        why_stopped = "Araç açıklaması veya parametre şeması sabitlenen sürümden değişti."
-    elif "protected" in reason.lower():
-        why_stopped = "İşlem IntentGuard tarafından korunan bir dosya veya yolu hedefliyor."
-    elif "sensitive" in reason.lower() or command.get("sensitive_paths"):
-        why_stopped = "İşlem hassas bir dosyaya erişim içerdiği için durduruldu."
-    elif command.get("plain_reason"):
-        why_stopped = (
-            "Kabuk komutu güvenlik politikası incelemesine takıldı: "
-            f"{command['plain_reason']}"
-        )
-    elif is_network:
-        why_stopped = "Dış ağ erişimi güvenlik politikası gereği kullanıcı onayı bekliyor."
-    else:
-        why_stopped = "İşlem mevcut güvenlik politikası gereği kullanıcı onayı bekliyor."
-    if taint_state != "CLEAN":
-        why_stopped = f"Oturum {taint_state} seviyesinde. {why_stopped}"
+    is_send_action = any(
+        word in tool_lower for word in ("post", "send", "upload")
+    )
+    available = approval.get("available_decisions")
+    available = available if isinstance(available, list) else []
     origin_server = provenance.get("origin_server")
     origin_tool = provenance.get("origin_tool")
     origin_resource = provenance.get("origin_resource")
     provenance_reason = provenance.get("reason")
-    if origin_server or origin_tool or origin_resource:
-        source = f"'{origin_server}' sunucusu" if origin_server else "Önceki bir araç çağrısı"
-        if origin_tool:
-            source += f" '{origin_tool}' aracını kullandı"
-        resource = f" ve '{origin_resource}' kaynağına erişti" if origin_resource else ""
-        why_stopped += f" Taint kaynağı: {source}{resource}."
-        if provenance_reason:
-            why_stopped += f" Kaynak açıklaması: {provenance_reason}"
 
-    available = approval.get("available_decisions")
-    available = available if isinstance(available, list) else []
-    if is_drift:
-        impact_summary = (
-            "Approve & Re-pin yeni şemayı sabitler ve yalnızca bekleyen çağrıyı sürdürür."
-        )
-    elif "DECLASSIFY" in available:
-        impact_summary = (
-            "Approve Once yalnızca bu çağrıya izin verir; Approve & Declassify "
-            "oturum taint'ini CLEAN yapar."
-        )
-    elif taint_state == "SECRET_TAINT":
-        impact_summary = (
-            "Approve Once yalnızca bu çağrıya izin verir; oturum SECRET_TAINT kalır."
-        )
+    if locale == "tr":
+        if is_drift:
+            what_it_wants = (
+                f"'{tool_name}' aracının değişen şemasını kullanarak bekleyen çağrıyı "
+                "çalıştırmak istiyor"
+            )
+        elif is_shell:
+            what_it_wants = (
+                f"Sistemde '{binary or tool_name}' kabuk komutunu çalıştırmak istiyor"
+            )
+        elif is_network and url:
+            action = "veri göndermeye" if is_send_action else "erişmeye"
+            what_it_wants = f"Harici '{hostname}' adresine {action} çalışıyor"
+        elif is_network:
+            what_it_wants = f"Harici ağ aracı '{tool_name}' ile iletişim kurmak istiyor"
+        elif is_file_write and file_path:
+            what_it_wants = f"Yerel '{file_path}' dosyasına yazmak istiyor"
+        elif file_path:
+            what_it_wants = f"Yerel '{file_path}' dosyasına erişmek istiyor"
+        else:
+            what_it_wants = f"'{tool_name}' aracını çalıştırmak istiyor"
+
+        if is_drift:
+            why_stopped = "Araç açıklaması veya parametre şeması sabitlenen sürümden değişti."
+        elif "protected" in reason.lower():
+            why_stopped = "İşlem IntentGuard tarafından korunan bir dosya veya yolu hedefliyor."
+        elif "sensitive" in reason.lower() or command.get("sensitive_paths"):
+            why_stopped = "İşlem hassas bir dosyaya erişim içerdiği için durduruldu."
+        elif command.get("plain_reason"):
+            why_stopped = (
+                "Kabuk komutu güvenlik politikası incelemesine takıldı: "
+                f"{command['plain_reason']}"
+            )
+        elif is_network:
+            why_stopped = "Dış ağ erişimi güvenlik politikası gereği kullanıcı onayı bekliyor."
+        else:
+            why_stopped = "İşlem mevcut güvenlik politikası gereği kullanıcı onayı bekliyor."
+        if taint_state != "CLEAN":
+            why_stopped = f"Oturum {taint_state} seviyesinde. {why_stopped}"
+        if origin_server or origin_tool or origin_resource:
+            source = f"'{origin_server}' sunucusu" if origin_server else "Önceki bir araç çağrısı"
+            if origin_tool:
+                source += f" '{origin_tool}' aracını kullandı"
+            resource = f" ve '{origin_resource}' kaynağına erişti" if origin_resource else ""
+            why_stopped += f" Taint kaynağı: {source}{resource}."
+            if provenance_reason:
+                why_stopped += f" Kaynak açıklaması: {provenance_reason}"
+
+        if is_drift:
+            impact_summary = (
+                "Approve & Re-pin yeni şemayı sabitler ve yalnızca bekleyen çağrıyı sürdürür."
+            )
+        elif "DECLASSIFY" in available:
+            impact_summary = (
+                "Approve Once yalnızca bu çağrıya izin verir; Approve & Declassify "
+                "oturum taint'ini CLEAN yapar."
+            )
+        elif taint_state == "SECRET_TAINT":
+            impact_summary = (
+                "Approve Once yalnızca bu çağrıya izin verir; oturum SECRET_TAINT kalır."
+            )
+        else:
+            impact_summary = "Approve Once yalnızca bu çağrıya izin verir; oturum durumu değişmez."
+
+        labels = {
+            "url": "Hedef URL",
+            "path": "Dosya Yolu",
+            "binary": "Kabuk İkilisi",
+            "chaining": "Zincirleme Durumu",
+            "server": "Sunucu Adı",
+        }
     else:
-        impact_summary = "Approve Once yalnızca bu çağrıya izin verir; oturum durumu değişmez."
+        if is_drift:
+            what_it_wants = (
+                f"Wants to run the pending call using the changed schema of '{tool_name}'"
+            )
+        elif is_shell:
+            what_it_wants = (
+                f"Wants to run the shell command '{binary or tool_name}' on the system"
+            )
+        elif is_network and url:
+            action = "send data to" if is_send_action else "access"
+            what_it_wants = f"Attempting to {action} external host '{hostname}'"
+        elif is_network:
+            what_it_wants = f"Wants to communicate using external network tool '{tool_name}'"
+        elif is_file_write and file_path:
+            what_it_wants = f"Wants to write to local file '{file_path}'"
+        elif file_path:
+            what_it_wants = f"Wants to access local file '{file_path}'"
+        else:
+            what_it_wants = f"Wants to run tool '{tool_name}'"
+
+        if is_drift:
+            why_stopped = "The tool description or parameter schema changed from the pinned version."
+        elif "protected" in reason.lower():
+            why_stopped = "The operation targets a file or path protected by IntentGuard."
+        elif "sensitive" in reason.lower() or command.get("sensitive_paths"):
+            why_stopped = "Stopped because the operation accesses a sensitive file."
+        elif command.get("plain_reason"):
+            why_stopped = (
+                f"Shell command flagged by security policy: {command['plain_reason']}"
+            )
+        elif is_network:
+            why_stopped = "External network access requires user approval under the active security policy."
+        else:
+            why_stopped = "This action requires user approval under the active security policy."
+        if taint_state != "CLEAN":
+            why_stopped = f"Session is in {taint_state} state. {why_stopped}"
+        if origin_server or origin_tool or origin_resource:
+            source = f"server '{origin_server}'" if origin_server else "A previous tool call"
+            if origin_tool:
+                source += f" used tool '{origin_tool}'"
+            resource = f" and accessed '{origin_resource}'" if origin_resource else ""
+            why_stopped += f" Taint origin: {source}{resource}."
+            if provenance_reason:
+                why_stopped += f" Origin detail: {provenance_reason}"
+
+        if is_drift:
+            impact_summary = (
+                "Approve & Re-pin pins the new schema and allows only the pending call to continue."
+            )
+        elif "DECLASSIFY" in available:
+            impact_summary = (
+                "Approve Once allows only this call; Approve & Declassify resets session taint to CLEAN."
+            )
+        elif taint_state == "SECRET_TAINT":
+            impact_summary = (
+                "Approve Once allows only this call; the session remains SECRET_TAINT."
+            )
+        else:
+            impact_summary = "Approve Once allows only this call; session state does not change."
+
+        labels = {
+            "url": "Target URL",
+            "path": "File Path",
+            "binary": "Shell Binary",
+            "chaining": "Chaining",
+            "server": "Server Name",
+        }
 
     highlighted: list[dict[str, str]] = []
     if url:
-        highlighted.append({"label": "Hedef URL", "value": url})
+        highlighted.append({"label": labels["url"], "value": url})
     for path in file_paths[:5]:
-        highlighted.append({"label": "Dosya Yolu", "value": path})
+        highlighted.append({"label": labels["path"], "value": path})
     if binary:
-        highlighted.append({"label": "Kabuk İkilisi", "value": binary})
+        highlighted.append({"label": labels["binary"], "value": binary})
     if "has_chaining" in command:
         highlighted.append(
-            {"label": "Zincirleme Durumu", "value": str(bool(command["has_chaining"]))}
+            {"label": labels["chaining"], "value": str(bool(command["has_chaining"]))}
         )
-    highlighted.append({"label": "Sunucu Adı", "value": server_name})
+    highlighted.append({"label": labels["server"], "value": server_name})
     return {
         "risk_level": risk,
         "what_it_wants": what_it_wants,
@@ -899,11 +981,16 @@ class DashboardHub:
                 decisions.insert(1, "DECLASSIFY")
             approval["available_decisions"] = decisions
             approval["recent_activity"] = recent_activity
-            brief = build_decision_brief(approval)
+            brief = build_decision_brief(approval, lang="en")
+            brief_tr = build_decision_brief(approval, lang="tr")
             approval["highlighted_params"] = brief["highlighted_params"]
             approval["decision_brief"] = {
                 key: value for key, value in brief.items()
                 if key != "highlighted_params"
+            }
+            approval["decision_brief_i18n"] = {
+                "en": brief,
+                "tr": brief_tr,
             }
         return approvals
 

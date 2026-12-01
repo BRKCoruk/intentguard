@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,6 +12,12 @@
 color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
 main{max-width:1180px;margin:0 auto;padding:36px 22px}header{display:flex;justify-content:space-between;
 align-items:center;margin-bottom:26px}h1{font-size:25px;margin:0;letter-spacing:.02em}
+.header-controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.lang-toggle{display:inline-flex;align-items:center;background:#1b263d;border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}
+.lang-sep{color:var(--line);font-size:12px;user-select:none;padding:0 2px}
+.lang-btn{background:transparent;color:var(--muted);padding:4px 10px;border-radius:6px;font-size:12px;font-weight:700}
+.lang-btn.active{background:#1b3153;color:var(--text)}
+.locked-notice{font-size:12px;font-weight:700;color:var(--red);background:#451f2b;border:1px solid #6e2f42;border-radius:8px;padding:7px 11px}
 .live{color:var(--muted);font-size:13px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;
 background:var(--amber);margin-right:8px}.dot.on{background:var(--green);box-shadow:0 0 12px var(--green)}
 .grid{display:grid;grid-template-columns:1fr 2fr;gap:18px}.panel{background:rgba(19,27,46,.92);
@@ -56,28 +62,128 @@ button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}
 </head>
 <body><main>
 <header><h1>IntentGuard <span style="color:#6ca8ff">/</span> Runtime Monitor</h1>
-<div class="live"><span id="dot" class="dot"></span><span id="connection">Bağlanıyor</span></div></header>
-<nav class="tabs" aria-label="Panel bölümleri">
-<button type="button" class="tab active" data-tab="pending-panel">Bekleyen Onaylar</button>
-<button type="button" class="tab" data-tab="audit-panel">Denetim Geçmişi (Audit Log)</button></nav>
-<section id="pending-panel" class="tab-panel panel pending"><h2>Bekleyen Onaylar</h2>
-<div id="approvals" class="empty">Bekleyen onay yok</div></section>
-<section id="audit-panel" class="tab-panel panel pending" hidden><h2>Denetim Geçmişi (Audit Log)</h2>
-<div class="filters"><select id="audit-decision" aria-label="Karara göre filtrele">
-<option value="">Tüm kararlar</option><option>DENY</option><option>DENIED</option><option>SECRET_DETECTED</option><option>ASK_USER</option>
+<div class="header-controls">
+<div class="lang-toggle" role="group" aria-label="Language" data-i18n-aria="langGroupAria">
+<button id="lang-en" type="button" class="lang-btn active" data-lang="en" aria-pressed="true">EN</button>
+<span class="lang-sep" aria-hidden="true">|</span>
+<button id="lang-tr" type="button" class="lang-btn" data-lang="tr" aria-pressed="false">TR</button>
+</div>
+<div class="live"><span id="dot" class="dot"></span><span id="connection">Connecting</span></div>
+</div></header>
+<nav class="tabs" aria-label="Dashboard sections" data-i18n-aria="tabsAria">
+<button type="button" class="tab active" data-tab="pending-panel" data-i18n="pendingTitle">Pending Approvals</button>
+<button type="button" class="tab" data-tab="audit-panel" data-i18n="auditTitle">Audit History</button></nav>
+<section id="pending-panel" class="tab-panel panel pending"><h2 data-i18n="pendingTitle">Pending Approvals</h2>
+<div id="approvals" class="empty" data-i18n="noPending">No pending approvals</div></section>
+<section id="audit-panel" class="tab-panel panel pending" hidden><h2 data-i18n="auditTitle">Audit History</h2>
+<div class="filters"><select id="audit-decision" aria-label="Filter by decision" data-i18n-aria="filterDecisionAria">
+<option value="" data-i18n="allDecisions">All decisions</option><option>DENY</option><option>DENIED</option><option>SECRET_DETECTED</option><option>ASK_USER</option>
 <option>ALLOW</option><option>ALLOW_ONCE</option><option>DECLASSIFIED</option>
 <option>TOOL_SCHEMA_DRIFT</option><option>TOOL_SCHEMA_DRIFT_DENIED</option>
 <option>TOOL_SCHEMA_REPINNED</option><option>APPROVE_REPIN</option></select>
-<input id="audit-server" placeholder="Sunucu adına göre filtrele" aria-label="Sunucu adına göre filtrele">
-<button id="audit-refresh" type="button" class="tab">Yenile</button>
-<button id="audit-export-json" type="button" class="tab">JSON İndir</button>
-<button id="audit-export-csv" type="button" class="tab">CSV İndir</button></div>
-<div id="audit-table" class="empty">Denetim kayıtları yükleniyor…</div></section>
+<input id="audit-server" placeholder="Filter by server name" aria-label="Filter by server name" data-i18n-placeholder="filterServer" data-i18n-aria="filterServer">
+<button id="audit-refresh" type="button" class="tab" data-i18n="refresh">Refresh</button>
+<button id="audit-export-json" type="button" class="tab" data-i18n="exportJson">Export JSON</button>
+<button id="audit-export-csv" type="button" class="tab" data-i18n="exportCsv">Export CSV</button></div>
+<div id="audit-table" class="empty" data-i18n="loadingAudit">Loading audit records…</div></section>
 <div class="grid">
-<section class="panel"><h2>Etkin Oturumlar</h2><div id="sessions" class="empty">Oturumlar bekleniyor…</div></section>
-<section class="panel"><h2>Son Politika Olayları</h2><div id="events" class="empty">Denetim kayıtları yükleniyor…</div></section>
+<section class="panel"><h2 data-i18n="activeSessionsTitle">Active Sessions</h2><div id="sessions" class="empty" data-i18n="waitingSessions">Waiting for sessions…</div></section>
+<section class="panel"><h2 data-i18n="recentEventsTitle">Recent Policy Events</h2><div id="events" class="empty" data-i18n="loadingAudit">Loading audit records…</div></section>
 </div></main>
 <script>
+const LANG_STORAGE_KEY='intentguard.dashboard.lang';
+const I18N={
+ en:{
+  langGroupAria:'Language',tabsAria:'Dashboard sections',
+  connecting:'Connecting',live:'Live',reconnecting:'Reconnecting',
+  pendingTitle:'Pending Approvals',auditTitle:'Audit History',
+  noPending:'No pending approvals',allDecisions:'All decisions',
+  filterDecisionAria:'Filter by decision',filterServer:'Filter by server name',
+  refresh:'Refresh',exportJson:'Export JSON',exportCsv:'Export CSV',
+  loadingAudit:'Loading audit records…',
+  activeSessionsTitle:'Active Sessions',waitingSessions:'Waiting for sessions…',
+  recentEventsTitle:'Recent Policy Events',
+  noActiveSessions:'No active sessions',noPolicyEvents:'No policy events yet',
+  noMatchingRecords:'No records match the current filters',
+  unknown:'unknown',commandPrefix:'Command',
+  auditColumns:['Time','Decision','Server','Tool','Taint','Reason'],
+  sessionLabel:'Session',taintLabel:'Taint',
+  whatItWantsTitle:'What It Wants to Do',whyStoppedTitle:'Why It Was Stopped',
+  impactTitle:'What Happens If You Approve',noInfo:'No details available',
+  policyReasonPrefix:'Policy reason',schemaChange:'Schema Change',
+  pinnedVersion:'Pinned version',candidateVersion:'New candidate version',
+  defaultEffect:'Approval applies only to the pending call.',
+  timelineTitle:'Session Timeline (Last 5 Steps)',noRecentSteps:'No previous tool calls.',
+  technicalDetails:'Technical Details & Raw JSON',
+  autoDenyPrefix:'Auto-deny in',autoDenyUnit:'s',
+  declassifyLocked:'Declassify locked (SECRET_TAINT)',
+  confirmAllow:'Confirm Allow',decisionRejected:'Decision rejected'
+ },
+ tr:{
+  langGroupAria:'Dil',tabsAria:'Panel bölümleri',
+  connecting:'Bağlanıyor',live:'Canlı',reconnecting:'Yeniden bağlanıyor',
+  pendingTitle:'Bekleyen Onaylar',auditTitle:'Denetim Geçmişi (Audit Log)',
+  noPending:'Bekleyen onay yok',allDecisions:'Tüm kararlar',
+  filterDecisionAria:'Karara göre filtrele',filterServer:'Sunucu adına göre filtrele',
+  refresh:'Yenile',exportJson:'JSON İndir',exportCsv:'CSV İndir',
+  loadingAudit:'Denetim kayıtları yükleniyor…',
+  activeSessionsTitle:'Etkin Oturumlar',waitingSessions:'Oturumlar bekleniyor…',
+  recentEventsTitle:'Son Politika Olayları',
+  noActiveSessions:'Etkin oturum yok',noPolicyEvents:'Henüz politika olayı yok',
+  noMatchingRecords:'Filtrelerle eşleşen kayıt yok',
+  unknown:'bilinmiyor',commandPrefix:'Komut',
+  auditColumns:['Zaman','Karar','Sunucu','Araç','Taint','Açıklama'],
+  sessionLabel:'Oturum',taintLabel:'Taint',
+  whatItWantsTitle:'Ne Yapmak İstiyor?',whyStoppedTitle:'Neden Durduruldu?',
+  impactTitle:'Onaylarsanız Ne Olur?',noInfo:'Bilgi yok',
+  policyReasonPrefix:'Politika açıklaması',schemaChange:'Şema Değişikliği',
+  pinnedVersion:'Sabitlenen sürüm',candidateVersion:'Yeni aday sürüm',
+  defaultEffect:'Onay yalnızca bekleyen çağrı için geçerlidir.',
+  timelineTitle:'Oturum Zaman Çizelgesi (Son 5 Adım)',noRecentSteps:'Önceki araç çağrısı bulunmuyor.',
+  technicalDetails:'Teknik Detaylar & Ham JSON',
+  autoDenyPrefix:'Otomatik ret:',autoDenyUnit:'sn',
+  declassifyLocked:'Declassify kilitli (SECRET_TAINT)',
+  confirmAllow:'Eminim, İzin Ver',decisionRejected:'Karar reddedildi'
+ }
+};
+function loadStoredLang(){
+ try{const saved=localStorage.getItem(LANG_STORAGE_KEY);return saved==='tr'?'tr':'en'}
+ catch{return 'en'}
+}
+let currentLang=loadStoredLang();
+let connectionKey='connecting';
+let lastSessions=null,lastEvents=null,lastApprovals=null,lastAudit=null;
+function t(key){return (I18N[currentLang]||I18N.en)[key]||I18N.en[key]||key}
+function applyStaticTranslations(){
+ document.documentElement.lang=currentLang;
+ for(const btn of document.querySelectorAll('.lang-btn')){
+  const active=btn.dataset.lang===currentLang;
+  btn.classList.toggle('active',active);
+  btn.setAttribute('aria-pressed',active?'true':'false');
+ }
+ for(const node of document.querySelectorAll('[data-i18n]')){
+  const key=node.dataset.i18n;
+  if(node.id==='approvals'&&approvals.querySelector('.approval'))continue;
+  if(node.id==='sessions'&&lastSessions!==null)continue;
+  if(node.id==='events'&&lastEvents!==null)continue;
+  if(node.id==='audit-table'&&lastAudit!==null)continue;
+  node.textContent=t(key);
+ }
+ for(const node of document.querySelectorAll('[data-i18n-placeholder]'))
+  node.placeholder=t(node.dataset.i18nPlaceholder);
+ for(const node of document.querySelectorAll('[data-i18n-aria]'))
+  node.setAttribute('aria-label',t(node.dataset.i18nAria));
+ document.querySelector('#connection').textContent=t(connectionKey);
+}
+function setLanguage(nextLang){
+ currentLang=nextLang==='tr'?'tr':'en';
+ try{localStorage.setItem(LANG_STORAGE_KEY,currentLang)}catch{}
+ applyStaticTranslations();
+ if(lastSessions!==null)showSessions(lastSessions);
+ if(lastEvents!==null)showEvents(lastEvents);
+ if(lastApprovals!==null)showApprovals(lastApprovals);
+ if(lastAudit!==null)showAudit(lastAudit);
+}
 const sessions=document.querySelector('#sessions'),events=document.querySelector('#events'),
 approvals=document.querySelector('#approvals'),auditTable=document.querySelector('#audit-table'),
 csrf=document.querySelector('meta[name="intentguard-token"]').content;
@@ -85,19 +191,19 @@ const timers=new Map();
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n}
 function transportBadge(value){const transport=String(value||'stdio').toLowerCase();
  return el('span',`badge transport transport-${transport}`,transport.toUpperCase())}
-function showSessions(items){sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty','Etkin oturum yok'));return}
+function showSessions(items){lastSessions=items;sessions.replaceChildren();if(!items.length){sessions.append(el('div','empty',t('noActiveSessions')));return}
  for(const s of items){const row=el('div','session'),name=el('span','id',s.session_id),state=el('span','badge '+s.state,s.state);
  row.append(name,state);sessions.append(row)}}
-function showEvents(items){events.replaceChildren();if(!items.length){events.append(el('div','empty','Henüz politika olayı yok'));return}
+function showEvents(items){lastEvents=items;events.replaceChildren();if(!items.length){events.append(el('div','empty',t('noPolicyEvents')));return}
  for(const e of items){const row=el('div','event'),when=el('span','id',new Date(e.timestamp).toLocaleTimeString()),
  decision=el('span','badge '+e.decision,e.decision),details=el('div','reason');
  details.append(el('strong','',e.server_name||'mcp-server'),transportBadge(e.transport),
   el('div','',e.tool_name||'resource'),el('div','',e.reason));
- if(e.command_metadata)details.append(el('div','',`Komut: ${e.command_metadata.binary||'bilinmiyor'}; ${e.command_metadata.plain_reason||''}`));
+ if(e.command_metadata)details.append(el('div','',`${t('commandPrefix')}: ${e.command_metadata.binary||t('unknown')}; ${e.command_metadata.plain_reason||''}`));
  row.append(when,decision,details);events.append(row)}}
-function showAudit(items){auditTable.replaceChildren();if(!items.length){auditTable.append(el('div','empty','Filtrelerle eşleşen kayıt yok'));return}
+function showAudit(items){lastAudit=items;auditTable.replaceChildren();if(!items.length){auditTable.append(el('div','empty',t('noMatchingRecords')));return}
  const table=el('table'),head=el('thead'),header=el('tr');
- for(const label of ['Zaman','Karar','Sunucu','Araç','Taint','Açıklama'])header.append(el('th','',label));
+ for(const label of t('auditColumns'))header.append(el('th','',label));
  head.append(header);const body=el('tbody');
  for(const item of [...items].reverse()){const row=el('tr');
   for(const value of [new Date(item.timestamp).toLocaleString(),item.decision])
@@ -122,22 +228,25 @@ async function exportAudit(format){const decision=document.querySelector('#audit
  setTimeout(()=>URL.revokeObjectURL(url),1000)}
 function removeApproval(id){const timer=timers.get(id);if(timer)clearInterval(timer);timers.delete(id);
  const card=approvals.querySelector(`[data-approval-id="${CSS.escape(id)}"]`);if(card)card.remove();
- if(!approvals.children.length)approvals.append(el('div','empty','Bekleyen onay yok'))}
+ if(lastApprovals)lastApprovals=lastApprovals.filter(item=>item.approval_id!==id);
+ if(!approvals.children.length)approvals.append(el('div','empty',t('noPending')))}
 function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.escape(a.approval_id)}"]`))return;
  const empty=approvals.querySelector('.empty');if(empty)empty.remove();
  const card=el('article','approval');card.dataset.approvalId=a.approval_id;
- const brief=a.decision_brief||{},risk=brief.risk_level||'LOW';
+ const localizedBrief=(a.decision_brief_i18n&&a.decision_brief_i18n[currentLang])||null;
+ const brief=localizedBrief||a.decision_brief||{},risk=brief.risk_level||'LOW';
+ const paramsList=(localizedBrief&&localizedBrief.highlighted_params)||a.highlighted_params||[];
  const head=el('div','approval-head'),identity=el('strong','',`${a.server_name||'mcp-server'} · ${a.tool_name}`),
  timer=el('span','countdown',''),badge=el('span',`risk risk-${risk}`,risk);
  head.append(identity,transportBadge(a.transport),badge,timer);card.append(head);
- card.append(el('div','approval-meta',`Oturum: ${a.session_id} · Taint: ${a.taint_state}`));
+ card.append(el('div','approval-meta',`${t('sessionLabel')}: ${a.session_id} · ${t('taintLabel')}: ${a.taint_state}`));
  const summary=el('div','decision-grid');
- for(const [title,value] of [['Ne Yapmak İstiyor?',brief.what_it_wants],
-  ['Neden Durduruldu?',brief.why_stopped],['Onaylarsanız Ne Olur?',brief.impact_summary]]){
-  const box=el('div','decision-box');box.append(el('strong','',title),el('div','',value||'Bilgi yok'));summary.append(box)}
+ for(const [title,value] of [[t('whatItWantsTitle'),brief.what_it_wants],
+  [t('whyStoppedTitle'),brief.why_stopped],[t('impactTitle'),brief.impact_summary]]){
+  const box=el('div','decision-box');box.append(el('strong','',title),el('div','',value||t('noInfo')));summary.append(box)}
  card.append(summary);
- if(a.highlighted_params&&a.highlighted_params.length){const params=el('div','param-list');
-  for(const item of a.highlighted_params){const chip=el('span','param');
+ if(paramsList.length){const params=el('div','param-list');
+  for(const item of paramsList){const chip=el('span','param');
    chip.append(el('strong','',`${item.label}: `),document.createTextNode(item.value));params.append(chip)}
   card.append(params)}
  if(a.taint_provenance){const provenance=el('div','approval-meta');
@@ -146,15 +255,15 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
   card.append(provenance)}
  if(a.command_metadata&&a.command_metadata.plain_reason)
   card.append(el('div','approval-reason',a.command_metadata.plain_reason));
- card.append(el('div','approval-meta',`Politika açıklaması: ${a.reason}`));
+ card.append(el('div','approval-meta',`${t('policyReasonPrefix')}: ${a.reason}`));
  if(a.old_schema&&a.new_schema){
-  const diff=el('div','schema-diff');diff.append(el('strong','','Şema Değişikliği'));
+  const diff=el('div','schema-diff');diff.append(el('strong','',t('schemaChange')));
   for(const key of ['description','inputSchema']){
    if(JSON.stringify(a.old_schema[key])===JSON.stringify(a.new_schema[key]))continue;
    const section=el('section','schema-change'),title=el('strong','',key);
-   section.append(title,el('div','approval-meta','Sabitlenen sürüm'),
+   section.append(title,el('div','approval-meta',t('pinnedVersion')),
     el('pre','',JSON.stringify(a.old_schema[key]??null,null,2)),
-    el('div','approval-meta','Yeni aday sürüm'),
+    el('div','approval-meta',t('candidateVersion')),
     el('pre','',JSON.stringify(a.new_schema[key]??null,null,2)));
    diff.append(section)}
   card.append(diff)}
@@ -171,54 +280,62 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
   repin.dataset.label='Approve & Re-pin';
   actions.append(repin);buttons.push(repin);
   repin.addEventListener('click',()=>confirmDecision('APPROVE_REPIN',repin))}
- actions.append(deny);card.append(actions);
- card.append(el('div','effect',brief.impact_summary||'Onay yalnızca bekleyen çağrı için geçerlidir.'));
- const timeline=el('section','schema-change');timeline.append(el('strong','','Oturum Zaman Çizelgesi (Son 5 Adım)'));
+ actions.append(deny);
+ if(a.taint_state==='SECRET_TAINT'&&!(a.available_decisions&&a.available_decisions.includes('DECLASSIFY')))
+  actions.append(el('span','locked-notice',t('declassifyLocked')));
+ card.append(actions);
+ card.append(el('div','effect',brief.impact_summary||t('defaultEffect')));
+ const timeline=el('section','schema-change');timeline.append(el('strong','',t('timelineTitle')));
  const steps=a.recent_activity||[];
- if(!steps.length)timeline.append(el('div','muted','Önceki araç çağrısı bulunmuyor.'));
+ if(!steps.length)timeline.append(el('div','muted',t('noRecentSteps')));
  else{const list=el('div','timeline');for(const item of steps){const step=el('div','timeline-item');
   step.append(document.createTextNode(`${item.server_name} `),transportBadge(item.transport),
    document.createTextNode(` · ${item.tool_name} · ${item.decision} · ${item.taint_after}`));list.append(step)}
   timeline.append(list)}
  card.append(timeline);
- const raw=el('details','schema-change'),summaryRaw=el('summary','','Teknik Detaylar & Ham JSON');
+ const raw=el('details','schema-change'),summaryRaw=el('summary','',t('technicalDetails'));
  raw.append(summaryRaw,el('pre','',JSON.stringify(a.arguments,null,2)));card.append(raw);
  approvals.append(card);
  const updateTimer=()=>{const left=Math.max(0,Math.ceil((Date.parse(a.expires_at)-Date.now())/1000));
- timer.textContent=`Otomatik ret: ${left} sn`};
+ timer.textContent=`${t('autoDenyPrefix')} ${left}${currentLang==='tr'?' ':''}${t('autoDenyUnit')}`};
  updateTimer();timers.set(a.approval_id,setInterval(updateTimer,1000));
  const confirmDecision=(decision,button)=>{if(risk!=='HIGH'&&risk!=='CRITICAL'){sendDecision(decision);return}
   if(button.dataset.confirmed==='true'){sendDecision(decision);return}
   for(const item of buttons){item.dataset.confirmed='false';item.textContent=item.dataset.label||item.textContent;item.classList.remove('confirm')}
-  button.dataset.confirmed='true';button.textContent='Eminim, İzin Ver';button.classList.add('confirm')};
+  button.dataset.confirmed='true';button.textContent=t('confirmAllow');button.classList.add('confirm')};
  const sendDecision=async decision=>{for(const button of buttons)button.disabled=true;
  try{const response=await fetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/decision`,{
  method:'POST',headers:{'Content-Type':'application/json','X-IntentGuard-Token':csrf},
  body:JSON.stringify({decision,request_hash:a.request_hash})});
- if(!response.ok)throw new Error(`Karar reddedildi (${response.status})`);
+ if(!response.ok)throw new Error(`${t('decisionRejected')} (${response.status})`);
  }catch(error){timer.textContent=error.message;for(const button of buttons)button.disabled=false}};
  approve.addEventListener('click',()=>confirmDecision('ALLOW_ONCE',approve));
  deny.addEventListener('click',()=>sendDecision('DENY'))}
-function showApprovals(items){for(const timer of timers.values())clearInterval(timer);timers.clear();
- approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty','Bekleyen onay yok'));return}
+function showApprovals(items){lastApprovals=items;for(const timer of timers.values())clearInterval(timer);timers.clear();
+ approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty',t('noPending')));return}
  for(const item of items)addApproval(item)}
 async function refresh(){const auth={headers:{'X-IntentGuard-Token':csrf}};const [s,e,a]=await Promise.all([fetch('/api/state',auth),fetch('/api/events',auth),fetch('/api/approvals',auth)]);
  showSessions((await s.json()).sessions);showEvents((await e.json()).events);showApprovals((await a.json()).approvals);
  await refreshAudit()}
-for(const tab of document.querySelectorAll('.tab[data-tab]'))tab.addEventListener('click',()=>{
- for(const button of document.querySelectorAll('.tab[data-tab]'))button.classList.toggle('active',button===tab);
- for(const panel of document.querySelectorAll('.tab-panel'))panel.hidden=panel.id!==tab.dataset.tab});
+function activateTab(tabId){
+ for(const button of document.querySelectorAll('.tab[data-tab]'))button.classList.toggle('active',button.dataset.tab===tabId);
+ for(const panel of document.querySelectorAll('.tab-panel'))panel.hidden=panel.id!==tabId;
+}
+for(const btn of document.querySelectorAll('.lang-btn'))btn.addEventListener('click',()=>setLanguage(btn.dataset.lang));
+for(const tab of document.querySelectorAll('.tab[data-tab]'))tab.addEventListener('click',()=>activateTab(tab.dataset.tab));
+if(location.hash==='#audit')activateTab('audit-panel');
 document.querySelector('#audit-decision').addEventListener('change',refreshAudit);
 document.querySelector('#audit-server').addEventListener('input',()=>{
  clearTimeout(window.auditFilterTimer);window.auditFilterTimer=setTimeout(refreshAudit,250)});
 document.querySelector('#audit-refresh').addEventListener('click',refreshAudit);
 document.querySelector('#audit-export-json').addEventListener('click',()=>exportAudit('json'));
 document.querySelector('#audit-export-csv').addEventListener('click',()=>exportAudit('csv'));
+applyStaticTranslations();
 const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(csrf)}`);
-ws.onopen=()=>{document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent='Canlı'};
-ws.onclose=()=>{document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent='Yeniden bağlanıyor';setTimeout(()=>location.reload(),2500)};
+ws.onopen=()=>{connectionKey='live';document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent=t('live')};
+ws.onclose=()=>{connectionKey='reconnecting';document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent=t('reconnecting');setTimeout(()=>location.reload(),2500)};
 ws.onmessage=event=>{const data=JSON.parse(event.data);if(data.type==='snapshot'){showSessions(data.sessions);showEvents(data.events);showApprovals(data.approvals);return}
- if(data.type==='approval_requested'){addApproval(data);refresh()}
+ if(data.type==='approval_requested'){if(lastApprovals&&!lastApprovals.some(item=>item.approval_id===data.approval_id))lastApprovals=[...lastApprovals,data];addApproval(data);refresh()}
  if(data.type==='approval_resolved'){removeApproval(data.approval_id);refresh()}
  if(data.type==='session'||data.type==='session_closed'||data.type==='state'||data.type==='decision'){refresh()}};
 refresh();

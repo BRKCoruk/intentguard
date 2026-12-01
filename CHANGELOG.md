@@ -4,54 +4,19 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 
 ## [Unreleased]
 
-### Eklenenler
-- **Denetim kayıtları için JSON/CSV dışa aktarma (`intentguard audit export` & `/api/audit/export`):**
-  `AuditDB.query_decisions(limit, decision, server_name, since, until)` ve yeni
-  `src/intentguard/storage/audit_export.py` modülü eklendi. `intentguard audit export`
-  komutu (`--format json|csv`, `--output`, `--limit`, `--decision`, `--server-name`,
-  `--since`, `--until`) ile Dashboard `GET /api/audit/export` ucu ve Denetim Geçmişi
-  sekmesindeki `JSON İndir` / `CSV İndir` düğmeleri eklendi. Tüm dışa aktarımlar
-  `redact_sensitive_data()` uygular; CSV çıktısı RFC 4180 uyumludur ve `=`, `+`,
-  `-`, `@`, `\t`, `\r` önekli hücrelere karşı formül enjeksiyonu koruması (`'`)
-  sağlar. Dashboard indirmeleri `X-IntentGuard-Token` başlığı ile `Blob` üzerinden
-  yapılır ve token URL query'ye yazılmaz.
-- **Opsiyonel yapılandırılmış JSONL SIEM dosya sink'i (`--audit-jsonl`):**
-  `AuditDB(..., jsonl_sink_path=...)` ile `wrap`, `proxy` ve `dashboard`
-  komutlarına `--audit-jsonl PATH` desteği eklendi. Her karar sonrasında
-  `redact_sensitive_data()` uygulanmış tek satır JSON (`timestamp`, `session_id`,
-  `server_name`, `transport`, `tool_name`, `decision`, `reason`,
-  `session_state_before`, `session_state_after`, `event_hash`) eklenir (`0600`
-  dosya izni, `O_NOFOLLOW` sembolik bağ reddi). Çalışma alanı içindeki aktif
-  `jsonl_sink_path` yolu `PolicyEngine._is_no_access_path()` tarafından ajan
-  erişimine kapatılır.
-- **Politika doğrulama ve kuru çalıştırma CLI komutları (`intentguard policy check` / `explain`):**
-  `src/intentguard/policy_cli.py` ve `cli.py` üzerinden YAML söz dizimi, Pydantic
-  şeması (`extra="forbid"`) ve hijyen uyarılarını (`*token*` gibi aşırı geniş
-  desenler, boş `no_access_paths`, çakışan veya etkisiz `allowed_domains`
-  kalıpları) denetleyen `intentguard policy check [--policy PATH]` ile sunucu/ağ
-  başlatmadan `CLEAN`/`UNTRUSTED_INPUT`/`SECRET_TAINT` durumlarında
-  `PolicyEngine.evaluate()` kararını ve nedenini (`--json` dahil) raporlayan
-  `intentguard policy explain` eklendi.
-- **Dış ağ alan adı izin listesi (`allowed_domains`):**
-  `PolicyConfig` ve her iki `default_policy.yaml` kopyasına `allowed_domains`
-  (varsayılan `[]`) eklendi. Dolu olduğunda dış ağ araçları (`external_network_tools`
-  veya `openWorldHint: true`) ve HTTP(S) `resources/read` çağrılarındaki tüm URL
-  host'ları doğrulanır; geçersiz URL, kullanıcı bilgisi (`user:pass@`) veya
-  izin verilmeyen domain `CLEAN` oturumda bile fail-closed `DENY` alır. Taint
-  (`UNTRUSTED_INPUT` / `SECRET_TAINT`) ve canary blokajları her zaman önceliklidir.
-- **Sunucu bazlı politika özelleştirme (`per_server_overrides`):**
-  `PolicyRequest.server_name` ve `Interceptor` üzerinden `server_name` bağlamı
-  politika motoruna taşındı; `per_server_overrides` ile sunucuya özel
-  `allowed_domains`, eklemeli `external_network_tools` / `sensitive_file_patterns`,
-  `tool_guard` ve `shell_guard` kuralları tanımlanabilir hâle getirildi. Sunucu
-  özelleştirmeleri `no_access_paths`, `protected_paths`, `deny_workspace_escape`,
-  global `allowed_domains` veya `SECRET_TAINT` değişmezlerini gevşetemez.
+## [0.5.1] - 2026-12-01
 
-### Güvenlik
-- **Politika alt şemalarının `extra="forbid"` ile sıkılaştırılması:**
-  `ToolPinningConfig`, `CrossServerTaintConfig` ve `ShellGuardConfig` modellerine
-  `ConfigDict(extra="forbid")` eklenerek yanlış yazılan politika alt anahtarlarının
-  sessizce yok sayılması engellendi.
+### Added
+- **Global English documentation & modular `docs/` guides:** Overhauled `README.md` for global English developer onboarding, added synced Turkish `README.tr.md`, and created modular technical references under `docs/` (`architecture.md`, `threat-model-and-guards.md`, `policy-reference.md`, `operations-and-siem.md`).
+- **PyPI packaging hygiene & static architecture diagram:** Added self-contained `docs/architecture.svg`, `MANIFEST.in`, `pyproject.toml` `[tool.setuptools.packages.find]` / `exclude-package-data` exclusions, expanded PyPI metadata/URLs, absolute GitHub URLs in `README.md`, and `twine check --strict` in `.github/workflows/publish.yml`.
+- **Audit export & SIEM JSONL sink (since v0.5.0):** Added `intentguard audit export` (`--format json|csv`), Dashboard `GET /api/audit/export` with RFC 4180 CSV formula-injection protection and redaction, and `--audit-jsonl PATH` (`0600`, `O_NOFOLLOW`, `no_access_paths` protected).
+- **Policy CLI & domain/server controls (since v0.5.0):** Added `intentguard policy check` / `policy explain`, `allowed_domains` external host allowlisting, and monotonic `per_server_overrides`.
+
+### Changed
+- **Default-English Web HITL Dashboard with `EN | TR` toggle:** Localized `dashboard.html` and `build_decision_brief()` to default to English (`lang="en"`), added a top-bar `EN | TR` toggle persisted in `localStorage` (`intentguard.dashboard.lang`), exposed `decision_brief_i18n`, added an explicit `Declassify locked (SECRET_TAINT)` indicator, added i18n key-parity tests, and refreshed English screenshots (`docs/dashboard.png`, `docs/audit-log.png`).
+
+### Security
+- **Strict `extra="forbid"` on all policy sub-schemas:** Added `ConfigDict(extra="forbid")` to `ToolPinningConfig`, `CrossServerTaintConfig`, and `ShellGuardConfig` so unknown keys fail fast.
 
 ## [0.5.0] - 2026-11-30
 

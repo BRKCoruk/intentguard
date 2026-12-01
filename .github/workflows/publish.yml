@@ -56,9 +56,11 @@ jobs:
       - name: Run tests
         run: pytest -v
       - name: Install build tools
-        run: python -m pip install build
+        run: python -m pip install build twine
       - name: Build source and wheel distributions
         run: python -m build
+      - name: Check distribution metadata
+        run: twine check --strict dist/*
       - name: Verify packaged data in wheel
         run: |
           python - <<'PY'

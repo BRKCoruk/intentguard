@@ -4,12 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intentguard-mcp"
-version = "0.5.0"
-description = "Deterministic runtime security policy engine"
-readme = "README.md"
+version = "0.5.1"
+description = "Deterministic local runtime security proxy and taint engine for MCP servers"
+readme = { file = "README.md", content-type = "text/markdown" }
 license = { file = "LICENSE" }
 authors = [{ name = "Burak Çoruk" }]
-keywords = ["mcp", "security", "ai-agents", "policy-engine", "taint-tracking", "hitl"]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "ai-security",
+    "ai-agents",
+    "prompt-injection",
+    "security-proxy",
+    "policy-engine",
+    "taint-tracking",
+    "hitl",
+    "exfiltration",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -50,13 +61,29 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/BRKCoruk/intentguard"
 Repository = "https://github.com/BRKCoruk/intentguard"
+Documentation = "https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md"
+Changelog = "https://github.com/BRKCoruk/intentguard/blob/main/CHANGELOG.md"
 Issues = "https://github.com/BRKCoruk/intentguard/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["tests*", "docs*", "examples*", ".intentguard*"]
 
 [tool.setuptools.package-data]
 intentguard = ["policies/*.yaml", "hitl/static/*.html"]
+
+[tool.setuptools.exclude-package-data]
+"*" = [
+    ".intentguard/*",
+    "*.sqlite*",
+    "*.db",
+    "dashboard.token",
+    "canary.salt",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

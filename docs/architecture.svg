@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" width="980" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">IntentGuard Architecture</title>
+  <desc id="desc">Transport-agnostic security proxy routing MCP stdio, Streamable HTTP, and Legacy HTTP+SSE traffic through Canonicalizer, Taint State Machine, Policy Engine, Canary Scanner, SQLite Provenance and Audit DB, and Loopback Web HITL Dashboard.</desc>
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+    <style>
+      .card-bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .zone { fill: #111c33; stroke: #253451; stroke-width: 1; stroke-dasharray: 4 4; }
+      .box { fill: #1e293b; stroke: #475569; stroke-width: 1.4; }
+      .box-core { fill: #172554; stroke: #60a5fa; stroke-width: 1.8; }
+      .box-allow { fill: #064e3b; stroke: #34d399; stroke-width: 1.5; }
+      .box-hitl { fill: #451a03; stroke: #fbbf24; stroke-width: 1.6; }
+      .box-taint { fill: #3b0764; stroke: #c084fc; stroke-width: 1.5; }
+      .box-canary { fill: #4c0519; stroke: #fb7185; stroke-width: 1.5; }
+      .box-db { fill: #0f2942; stroke: #38bdf8; stroke-width: 1.5; }
+      .h1 { font: 700 13px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #f8fafc; }
+      .sub { font: 500 11px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #cbd5e1; }
+      .lbl { font: 600 10.5px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #94a3b8; }
+      .lbl-green { font: 700 10.5px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #34d399; }
+      .lbl-amber { font: 700 10.5px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #fbbf24; }
+      .lbl-rose { font: 700 10.5px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #fb7185; }
+      .edge { fill: none; stroke: #60a5fa; stroke-width: 1.6; }
+      .edge-green { fill: none; stroke: #34d399; stroke-width: 1.6; }
+      .edge-amber { fill: none; stroke: #fbbf24; stroke-width: 1.6; }
+      .edge-rose { fill: none; stroke: #fb7185; stroke-width: 1.6; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="976" height="416" rx="16" class="card-bg"/>
+
+  <!-- Zone Frames -->
+  <rect x="210" y="18" width="190" height="236" rx="10" class="zone"/>
+  <text x="305" y="34" text-anchor="middle" class="lbl">TRANSPORTS</text>
+
+  <rect x="430" y="18" width="335" height="384" rx="10" class="zone"/>
+  <text x="598" y="34" text-anchor="middle" class="lbl">DETERMINISTIC SECURITY CORE</text>
+
+  <!-- MCP Client -->
+  <rect x="24" y="100" width="150" height="72" rx="10" class="box"/>
+  <text x="99" y="129" text-anchor="middle" class="h1">MCP Client</text>
+  <text x="99" y="148" text-anchor="middle" class="sub">VS Code · Claude · Cursor</text>
+
+  <!-- Transports -->
+  <rect x="224" y="46" width="162" height="54" rx="8" class="box"/>
+  <text x="305" y="69" text-anchor="middle" class="h1">intentguard wrap</text>
+  <text x="305" y="86" text-anchor="middle" class="sub">stdio / NDJSON</text>
+
+  <rect x="224" y="114" width="162" height="54" rx="8" class="box"/>
+  <text x="305" y="137" text-anchor="middle" class="h1">intentguard proxy</text>
+  <text x="305" y="154" text-anchor="middle" class="sub">Streamable HTTP /mcp</text>
+
+  <rect x="224" y="182" width="162" height="54" rx="8" class="box"/>
+  <text x="305" y="205" text-anchor="middle" class="h1">intentguard proxy</text>
+  <text x="305" y="222" text-anchor="middle" class="sub">Legacy SSE /sse + /messages</text>
+
+  <!-- Core Interceptor -->
+  <rect x="448" y="100" width="176" height="72" rx="10" class="box-core"/>
+  <text x="536" y="126" text-anchor="middle" class="h1">Transport-Agnostic</text>
+  <text x="536" y="143" text-anchor="middle" class="h1">Interceptor</text>
+  <text x="536" y="160" text-anchor="middle" class="sub">Batch -32600 · Schema Pin</text>
+
+  <!-- Canonicalizer & Policy Engine -->
+  <rect x="448" y="202" width="144" height="56" rx="8" class="box"/>
+  <text x="520" y="226" text-anchor="middle" class="h1">Canonicalizer</text>
+  <text x="520" y="243" text-anchor="middle" class="sub">Path &amp; Shell AST</text>
+
+  <rect x="614" y="202" width="136" height="56" rx="8" class="box-allow"/>
+  <text x="682" y="226" text-anchor="middle" class="h1">Policy Engine</text>
+  <text x="682" y="243" text-anchor="middle" class="sub">ALLOW · ASK · DENY</text>
+
+  <!-- Taint, Canary, DB -->
+  <rect x="448" y="276" width="144" height="56" rx="8" class="box-taint"/>
+  <text x="520" y="298" text-anchor="middle" class="h1">Taint Machine</text>
+  <text x="520" y="314" text-anchor="middle" class="sub">CLEAN · UNTRUSTED</text>
+  <text x="520" y="326" text-anchor="middle" class="lbl-rose">SECRET_TAINT (Locked)</text>
+
+  <rect x="614" y="276" width="136" height="56" rx="8" class="box-canary"/>
+  <text x="682" y="298" text-anchor="middle" class="h1">Canary Scanner</text>
+  <text x="682" y="314" text-anchor="middle" class="sub">BFS · 8 KB Ring · Secrets</text>
+  <text x="682" y="326" text-anchor="middle" class="sub">HMAC-SHA256 Shared</text>
+
+  <rect x="448" y="346" width="302" height="44" rx="8" class="box-db"/>
+  <text x="599" y="366" text-anchor="middle" class="h1">Provenance &amp; Audit DB (SQLite)</text>
+  <text x="599" y="381" text-anchor="middle" class="sub">SHA-256 Hash Chain · Shared Taint · --audit-jsonl SIEM Sink</text>
+
+  <!-- Target MCP Server -->
+  <rect x="794" y="100" width="162" height="72" rx="10" class="box"/>
+  <text x="875" y="129" text-anchor="middle" class="h1">Target MCP Server</text>
+  <text x="875" y="148" text-anchor="middle" class="sub">stdio / HTTP / SSE</text>
+
+  <!-- Loopback Web HITL -->
+  <rect x="794" y="220" width="162" height="76" rx="10" class="box-hitl"/>
+  <text x="875" y="246" text-anchor="middle" class="h1">Web HITL Dashboard</text>
+  <text x="875" y="264" text-anchor="middle" class="sub">127.0.0.1 · Token Auth</text>
+  <text x="875" y="281" text-anchor="middle" class="lbl-amber">request_hash Bound</text>
+
+  <!-- Edges: Client <-> Transports -->
+  <path d="M 174 124 L 222 73" class="edge" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <path d="M 174 136 L 222 141" class="edge" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <path d="M 174 148 L 222 209" class="edge" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+
+  <!-- Edges: Transports <-> Core -->
+  <path d="M 386 73 L 446 122" class="edge" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <path d="M 386 141 L 446 136" class="edge" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+  <path d="M 386 209 L 446 150" class="edge" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+
+  <!-- Edge: Core <-> Target Server -->
+  <path d="M 624 136 L 792 136" class="edge-green" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>
+  <text x="708" y="128" text-anchor="middle" class="lbl-green">MCP JSON-RPC</text>
+
+  <!-- Edges: Core internal -->
+  <path d="M 480 172 L 480 200" class="edge" marker-end="url(#arrow-blue)"/>
+  <path d="M 592 230 L 612 230" class="edge" marker-end="url(#arrow-blue)"/>
+  <path d="M 660 200 L 598 174" class="edge-green" marker-end="url(#arrow-green)"/>
+  <text x="668" y="186" text-anchor="middle" class="lbl-green">ALLOW / DENY</text>
+
+  <!-- Core <-> Taint & Canary & DB -->
+  <path d="M 438 156 L 438 304 L 446 304" class="edge" marker-end="url(#arrow-blue)"/>
+  <path d="M 580 172 L 642 274" class="edge-rose" marker-end="url(#arrow-rose)"/>
+  <path d="M 438 304 L 438 368 L 446 368" class="edge" marker-end="url(#arrow-blue)"/>
+
+  <!-- Policy <-> HITL Dashboard -->
+  <path d="M 750 232 L 792 246" class="edge-amber" marker-end="url(#arrow-amber)"/>
+  <text x="772" y="224" text-anchor="middle" class="lbl-amber">ASK</text>
+  <path d="M 792 274 L 714 274 L 620 174" class="edge-amber" marker-end="url(#arrow-amber)"/>
+  <text x="875" y="314" text-anchor="middle" class="lbl-amber">Approve Once / Declassify / Deny</text>
+</svg>

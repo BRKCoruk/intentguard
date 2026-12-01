@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from intentguard.engine.policy_engine import BUILTIN_PROFILES
+from intentguard.sandbox import SANDBOX_MODES, SandboxConfig
 
 
 _SERVER_COLLECTIONS = ("mcpServers", "servers")
@@ -24,6 +26,10 @@ def install_config(
     proxy_port: int = 8766,
     proxy_commands: list[str] | None = None,
     dashboard_port: int | None = None,
+    sandbox_mode: str = "off",
+    sandbox_no_network: bool = False,
+    sandbox_ro: Sequence[str | Path] | None = None,
+    sandbox_rw: Sequence[str | Path] | None = None,
 ) -> int:
     """Wrap stdio servers and route remote HTTP servers through local proxies."""
     path = Path(config_path)
@@ -33,6 +39,18 @@ def install_config(
         raise ValueError(
             f"Unknown policy profile {profile!r}. Choose from: {', '.join(BUILTIN_PROFILES)}."
         )
+    if sandbox_mode not in SANDBOX_MODES:
+        raise ValueError(
+            f"Unknown sandbox mode {sandbox_mode!r}. Choose from: {', '.join(SANDBOX_MODES)}."
+        )
+    ro_tuple = tuple(str(item) for item in (sandbox_ro or ()))
+    rw_tuple = tuple(str(item) for item in (sandbox_rw or ()))
+    SandboxConfig(
+        mode=sandbox_mode,  # type: ignore[arg-type]
+        no_network=sandbox_no_network,
+        ro_paths=ro_tuple,
+        rw_paths=rw_tuple,
+    )
     if not intentguard_bin:
         raise ValueError("The IntentGuard executable command cannot be empty.")
     if not 0 < proxy_port < 65536:
@@ -91,6 +109,14 @@ def install_config(
                     wrapper_args.extend(["--profile", profile])
                 if database_path is not None:
                     wrapper_args.extend(["--db", str(database_path)])
+                if sandbox_mode != "off":
+                    wrapper_args.extend(["--sandbox", sandbox_mode])
+                    if sandbox_no_network:
+                        wrapper_args.append("--sandbox-no-network")
+                    for ro_path in ro_tuple:
+                        wrapper_args.extend(["--sandbox-ro", ro_path])
+                    for rw_path in rw_tuple:
+                        wrapper_args.extend(["--sandbox-rw", rw_path])
                 wrapper_args.extend(["--", command, *old_args])
                 entry["command"] = intentguard_bin
                 entry["args"] = wrapper_args

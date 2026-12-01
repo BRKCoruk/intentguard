@@ -52,16 +52,17 @@ intentguard wrap --server-name github --dashboard-connect 8765 -- npx -y @modelc
 `intentguard install` and `intentguard uninstall` (`src/intentguard/config_installer.py`) automate wrapping MCP client JSON configurations supporting both Claude Desktop/Cursor (`mcpServers`) and VS Code (`servers`):
 
 - Creates a `<config>.bak` backup before making the first modification (`uninstall` restores original commands and remote URLs from `.bak`).
-- Wraps local `command` entries with `intentguard wrap --server-name <name> [--dashboard PORT] [--policy PATH] [--db PATH] -- <command> <args...>`.
+- Wraps local `command` entries with `intentguard wrap --server-name <name> [--dashboard PORT] [--policy PATH] [--db PATH] [--sandbox MODE ...] -- <command> <args...>`.
 - Rewrites remote `/mcp` and `/sse` HTTP(S) `url` entries to unique `http://127.0.0.1:<port>/mcp` or `/sse` addresses starting at `--proxy-port` (default `8766`), automatically skipping ports already in use or assigned to `--dashboard`.
 - Prints ready-to-run `intentguard proxy` commands (pre-populated with `--allowed-upstream <host>` and `--dashboard <PORT>` if specified) for every remote server.
 
 ```console
 intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml --dashboard 8765 --proxy-port 8766
+intentguard install --config path/to/mcp.json --profile strict --sandbox strict --sandbox-no-network
 intentguard uninstall --config path/to/mcp.json
 ```
 
-All `install` flags: `--config PATH` (required), `--policy PATH` or `--profile {default,strict}` (mutually exclusive), `--db PATH`, `--intentguard-bin BIN` (default `intentguard`), `--proxy-port PORT` (default `8766`), `--dashboard [PORT]`.
+All `install` flags: `--config PATH` (required), `--policy PATH` or `--profile {default,strict}` (mutually exclusive), `--db PATH`, `--intentguard-bin BIN` (default `intentguard`), `--proxy-port PORT` (default `8766`), `--dashboard [PORT]`, `--sandbox {off,auto,strict}`, `--sandbox-no-network`, `--sandbox-ro PATH` (repeatable), `--sandbox-rw PATH` (repeatable). When `--sandbox` is active (`auto` or `strict`), startup emits `SANDBOX_ACTIVE` or `SANDBOX_FALLBACK` to the audit log / SIEM sink and advertises the active backend (`bwrap`, `seatbelt`, or `off`) in the dashboard `session` event.
 
 ## Human-Only Session Taint Reset (`session reset` & Dashboard)
 

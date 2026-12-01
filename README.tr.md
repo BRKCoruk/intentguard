@@ -112,9 +112,9 @@ flowchart LR
 intentguard proxy --target https://mcp.example.com/mcp --listen 127.0.0.1:8766 --allowed-upstream mcp.example.com --dashboard 8765
 intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 --allowed-upstream "*.example.com" --dashboard-connect 8765
 
-# Birden fazla sarmalanmış stdio sunucusunu tek bir ortak dashboard'a bağlama
+# Birden fazla sarmalanmış stdio sunucusunu tek bir ortak dashboard'a bağlama (isteğe bağlı OS sandbox ile)
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
-intentguard wrap --server-name github --dashboard-connect 8765 -- npx -y @modelcontextprotocol/server-github
+intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
 
 # Sunucu başlatmadan politika veya strict profil doğrulama ve kuru çalıştırma karar analizi
 intentguard policy check --profile strict
@@ -181,7 +181,7 @@ Ayrıntılı teknik referans belgeleri (İngilizce):
 
 ## Güvenlik Kapsamı
 
-IntentGuard bir **uygulama katmanı MCP güvenlik vekilidir**; işletim sistemi, çekirdek veya konteyner sandbox'ı değildir. MCP sunucu süreçlerinin işletim sistemi yetkilerini kaldırmaz ve MCP protokolü dışındaki yan kanalları engelleyemez. MCP sunucularını en az ayrıcalıkla çalıştırın ve politikaları araç şemalarınıza göre gözden geçirin.
+IntentGuard birincil olarak bir **uygulama katmanı MCP güvenlik vekilidir** ve isteğe bağlı `--sandbox auto|strict` ile işletim sistemi düzeyinde alt süreç izolasyonu ekler (Linux `bubblewrap` ve macOS `sandbox-exec`; bkz. [docs/architecture.md](docs/architecture.md)). `--sandbox off` (varsayılan) modunda veya Windows gibi desteklenmeyen platformlarda MCP sunucu süreçlerinin işletim sistemi yetkilerini kaldırmaz ve MCP protokolü dışındaki yan kanalları engelleyemez. MCP sunucularını en az ayrıcalıkla çalıştırın ve politikaları araç şemalarınıza göre gözden geçirin.
 
 Desteklenen sürümler ve sorumlu zafiyet bildirimi için [`SECURITY.md`](SECURITY.md) dosyasına bakın.
 

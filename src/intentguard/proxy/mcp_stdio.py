@@ -9,6 +9,7 @@ import shutil
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import BinaryIO, TextIO
 
 from intentguard.engine.policy_engine import PolicyEngine
@@ -25,6 +26,7 @@ from intentguard.proxy.jsonrpc import (
     is_jsonrpc_message,
     reject_json_constant,
 )
+from intentguard.sandbox import SandboxConfig, prepare_sandbox_command
 from intentguard.storage.audit_db import (
     AuditDB,
     server_id_for_command,
@@ -58,20 +60,12 @@ async def run_stdio_proxy(
     stdout_stream: BinaryIO | TextIO | None = None,
     stderr_stream: BinaryIO | TextIO | None = None,
     server_name: str | None = None,
+    sandbox_config: SandboxConfig | None = None,
 ) -> int:
     if not command:
         raise ValueError("A target MCP server command is required.")
 
-    if event_publisher is not None:
-        await event_publisher(
-            {
-                "type": "session",
-                "session_id": scope,
-                "state": engine.state.get_state(scope).name,
-                "transport": "stdio",
-            }
-        )
-
+    active_sandbox = sandbox_config or SandboxConfig()
     client_input = stdin_stream or sys.stdin
     client_output = stdout_stream or sys.stdout
     diagnostics = stderr_stream or sys.stderr
@@ -86,21 +80,75 @@ async def run_stdio_proxy(
                 {"type": "session_closed", "session_id": scope, "transport": "stdio"}
             )
         return 1
+
+    resolved_db_path = (
+        Path(audit_db.database_path)
+        if audit_db.database_path != ":memory:"
+        else None
+    )
+    prepared = prepare_sandbox_command(
+        [executable, *command[1:]],
+        workspace,
+        active_sandbox,
+        engine=engine,
+        policy_path=engine._active_policy_path,
+        audit_db_path=resolved_db_path,
+        audit_jsonl_path=audit_db.jsonl_sink_path,
+    )
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable,
-            *command[1:],
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=None,
-        )
-    except OSError as error:
-        _write_text(diagnostics, f"IntentGuard could not start target: {error}\n".encode("utf-8"))
+        if prepared.warning:
+            _write_text(
+                diagnostics,
+                f"IntentGuard sandbox warning: {prepared.warning}\n".encode("utf-8"),
+            )
+
+        effective_server_name = server_name or server_name_for_command(command)
+        if active_sandbox.mode != "off":
+            current_state = engine.state.get_state(scope).name
+            audit_db.record_decision(
+                scope,
+                "sandbox",
+                "SANDBOX_ACTIVE" if prepared.backend != "off" else "SANDBOX_FALLBACK",
+                (
+                    f"OS sandbox backend={prepared.backend} mode={active_sandbox.mode} "
+                    f"no_network={active_sandbox.no_network}"
+                ),
+                current_state,
+                server_name=effective_server_name,
+                transport="stdio",
+            )
+
         if event_publisher is not None:
             await event_publisher(
-                {"type": "session_closed", "session_id": scope, "transport": "stdio"}
+                {
+                    "type": "session",
+                    "session_id": scope,
+                    "state": engine.state.get_state(scope).name,
+                    "transport": "stdio",
+                    "sandbox": prepared.backend,
+                }
             )
-        return 1
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                prepared.argv[0],
+                *prepared.argv[1:],
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=None,
+                env=prepared.env,
+            )
+        except OSError as error:
+            prepared.cleanup()
+            _write_text(diagnostics, f"IntentGuard could not start target: {error}\n".encode("utf-8"))
+            if event_publisher is not None:
+                await event_publisher(
+                    {"type": "session_closed", "session_id": scope, "transport": "stdio"}
+                )
+            return 1
+    except BaseException:
+        prepared.cleanup()
+        raise
 
     assert process.stdin is not None
     assert process.stdout is not None
@@ -254,6 +302,7 @@ async def run_stdio_proxy(
         if process.returncode is None:
             process.terminate()
             await process.wait()
+        prepared.cleanup()
         if event_publisher is not None:
                 await event_publisher(
                     {"type": "session_closed", "session_id": scope, "transport": "stdio"}

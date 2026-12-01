@@ -89,9 +89,9 @@ python examples/redteam_demo.py --dashboard 8765
 intentguard proxy --target https://mcp.example.com/mcp --listen 127.0.0.1:8766 --allowed-upstream mcp.example.com --dashboard 8765
 intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 --allowed-upstream "*.example.com" --dashboard-connect 8765
 
-# Attach multiple wrapped stdio servers to one shared dashboard
+# Attach multiple wrapped stdio servers to one shared dashboard (optionally inside an OS sandbox)
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
-intentguard wrap --server-name github --dashboard-connect 8765 -- npx -y @modelcontextprotocol/server-github
+intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
 
 # Validate policies (or built-in strict profile) and dry-run decisions without starting any server
 intentguard policy check --profile strict
@@ -156,7 +156,7 @@ See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/
 
 ## Security Scope
 
-IntentGuard is an **application-layer MCP security proxy**, not an operating-system, kernel, or container sandbox. It does not remove OS privileges from MCP server processes or intercept out-of-band side channels outside MCP. Run MCP servers with least privilege and review policies against your tool schemas.
+IntentGuard is primarily an **application-layer MCP security proxy**, complemented by optional OS-level child sandboxing via `--sandbox auto|strict` (Linux `bubblewrap` and macOS `sandbox-exec`; see [docs/architecture.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md)). When `--sandbox off` (default) is used—or on unsupported hosts such as Windows—IntentGuard does not remove OS privileges from MCP server processes or intercept out-of-band side channels outside MCP. Run MCP servers with least privilege and review policies against your tool schemas.
 
 For supported versions and responsible vulnerability disclosure, see [SECURITY.md](https://github.com/BRKCoruk/intentguard/blob/main/SECURITY.md).
 

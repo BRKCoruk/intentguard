@@ -34,7 +34,7 @@ python benchmarks/run_benchmarks.py --suite security --assert-strict
 
 ## Reference Run Environment
 
-- **IntentGuard:** `0.6.1`
+- **IntentGuard:** `0.7.0`
 - **Python:** `3.14.4` (`x86_64`)
 - **Platform:** `Linux-7.0.0-44-generic-x86_64-with-glibc2.43`
 - **CPU:** `Intel(R) Core(TM) Ultra 7 255H` (16 logical cores)

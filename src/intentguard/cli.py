@@ -21,6 +21,7 @@ from intentguard.proxy.http_streamable import (
     serve_http_proxy,
 )
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
+from intentguard.sandbox import SANDBOX_MODES, SandboxConfig
 from intentguard.storage.audit_db import AuditDB
 from intentguard.storage.audit_export import export_audit, write_export_file
 
@@ -153,6 +154,7 @@ async def _run_wrap(
     dashboard_connect_port: int | None = None,
     jsonl_sink_path: Path | None = None,
     profile: str | None = None,
+    sandbox_config: SandboxConfig | None = None,
 ) -> int:
     if policy_path is not None and profile is not None:
         raise ValueError("--policy and --profile cannot be used together.")
@@ -183,24 +185,29 @@ async def _run_wrap(
                 audit_jsonl_path=jsonl_sink_path,
             )
             provenance = ProvenanceTracker(workspace, database)
+            wrap_kwargs: dict[str, object] = {
+                "scope": str(uuid.uuid4()),
+                "event_publisher": (
+                    dashboard_conn.event_publisher
+                    if dashboard_conn is not None
+                    else None
+                ),
+                "dashboard_approval": (
+                    dashboard_conn.approval_client
+                    if dashboard_conn is not None
+                    else None
+                ),
+                "server_name": server_name,
+            }
+            if sandbox_config is not None:
+                wrap_kwargs["sandbox_config"] = sandbox_config
             return await run_stdio_proxy(
                 target,
                 engine,
                 str(workspace),
                 database,
                 provenance,
-                scope=str(uuid.uuid4()),
-                event_publisher=(
-                    dashboard_conn.event_publisher
-                    if dashboard_conn is not None
-                    else None
-                ),
-                dashboard_approval=(
-                    dashboard_conn.approval_client
-                    if dashboard_conn is not None
-                    else None
-                ),
-                server_name=server_name,
+                **wrap_kwargs,  # type: ignore[arg-type]
             )
     finally:
         if dashboard_conn is not None:
@@ -330,6 +337,35 @@ def main(argv: list[str] | None = None) -> int:
             type=Path,
             help="Optional JSONL file sink for structured audit decisions.",
         )
+        wrap_parser.add_argument(
+            "--sandbox",
+            choices=list(SANDBOX_MODES),
+            default="off",
+            help=(
+                "Launch target MCP server inside an OS sandbox "
+                "(off=disabled, auto=use bwrap/seatbelt if usable, strict=fail closed)."
+            ),
+        )
+        wrap_parser.add_argument(
+            "--sandbox-no-network",
+            action="store_true",
+            default=False,
+            help="Disable outbound network access inside the OS sandbox (requires --sandbox auto|strict).",
+        )
+        wrap_parser.add_argument(
+            "--sandbox-ro",
+            action="append",
+            default=[],
+            metavar="PATH",
+            help="Additional read-only host path inside the OS sandbox; repeatable.",
+        )
+        wrap_parser.add_argument(
+            "--sandbox-rw",
+            action="append",
+            default=[],
+            metavar="PATH",
+            help="Additional read-write host path inside the OS sandbox; repeatable.",
+        )
         try:
             separator = arguments.index("--")
         except ValueError:
@@ -338,7 +374,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(
                 "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
-                "[--server-name NAME] [--policy PATH | --profile PROFILE] [--db PATH] [--audit-jsonl PATH] "
+                "[--server-name NAME] [--policy PATH | --profile PROFILE] [--db PATH] "
+                "[--audit-jsonl PATH] [--sandbox {off,auto,strict}] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
             )
@@ -361,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
             else workspace / ".intentguard" / "audit.sqlite3"
         )
         try:
+            sandbox_cfg = SandboxConfig(
+                mode=wrap_options.sandbox,
+                no_network=wrap_options.sandbox_no_network,
+                ro_paths=tuple(wrap_options.sandbox_ro),
+                rw_paths=tuple(wrap_options.sandbox_rw),
+            )
             run_args = (
                 target,
                 workspace,
@@ -377,6 +420,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["dashboard_connect_port"] = wrap_options.dashboard_connect
             if wrap_options.audit_jsonl is not None:
                 run_kwargs["jsonl_sink_path"] = wrap_options.audit_jsonl
+            if sandbox_cfg.mode != "off":
+                run_kwargs["sandbox_config"] = sandbox_cfg
             return asyncio.run(_run_wrap(*run_args, **run_kwargs))
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard wrap failed: {error}", file=sys.stderr)
@@ -478,6 +523,32 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         metavar="PORT",
         help="Add --dashboard [PORT] to wrapped stdio and remote proxy commands.",
+    )
+    install_parser.add_argument(
+        "--sandbox",
+        choices=list(SANDBOX_MODES),
+        default="off",
+        help="Add OS sandbox mode (off, auto, strict) to wrapped stdio commands.",
+    )
+    install_parser.add_argument(
+        "--sandbox-no-network",
+        action="store_true",
+        default=False,
+        help="Disable outbound network access in wrapped sandboxed stdio servers.",
+    )
+    install_parser.add_argument(
+        "--sandbox-ro",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Add --sandbox-ro PATH to wrapped stdio commands; repeatable.",
+    )
+    install_parser.add_argument(
+        "--sandbox-rw",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Add --sandbox-rw PATH to wrapped stdio commands; repeatable.",
     )
     uninstall_parser = subparsers.add_parser(
         "uninstall",
@@ -723,15 +794,30 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.subcommand == "install":
         proxy_commands: list[str] = []
         try:
+            install_kwargs: dict[str, object] = {
+                "policy_path": parsed.policy,
+                "profile": parsed.profile,
+                "database_path": parsed.db,
+                "intentguard_bin": parsed.intentguard_bin,
+                "proxy_port": parsed.proxy_port,
+                "proxy_commands": proxy_commands,
+                "dashboard_port": parsed.dashboard,
+            }
+            if parsed.sandbox != "off":
+                install_kwargs["sandbox_mode"] = parsed.sandbox
+                install_kwargs["sandbox_no_network"] = parsed.sandbox_no_network
+                install_kwargs["sandbox_ro"] = parsed.sandbox_ro
+                install_kwargs["sandbox_rw"] = parsed.sandbox_rw
+            else:
+                SandboxConfig(
+                    mode=parsed.sandbox,
+                    no_network=parsed.sandbox_no_network,
+                    ro_paths=tuple(parsed.sandbox_ro),
+                    rw_paths=tuple(parsed.sandbox_rw),
+                )
             changed = install_config(
                 parsed.config,
-                policy_path=parsed.policy,
-                profile=parsed.profile,
-                database_path=parsed.db,
-                intentguard_bin=parsed.intentguard_bin,
-                proxy_port=parsed.proxy_port,
-                proxy_commands=proxy_commands,
-                dashboard_port=parsed.dashboard,
+                **install_kwargs,  # type: ignore[arg-type]
             )
         except (OSError, ValueError) as error:
             print(f"IntentGuard install failed: {error}", file=sys.stderr)

@@ -2,6 +2,22 @@
 
 Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izler.
 
+## [0.7.0] - 2026-12-01
+
+### Added
+- **Optional OS-level process sandboxing (`--sandbox`) for `wrap` and `install`:**
+  - Added `src/intentguard/sandbox.py` keeping IntentGuard outside the sandbox while launching the wrapped child `stdio` MCP server inside Linux `bubblewrap` (`bwrap`) namespaces (`--unshare-pid`, `--unshare-ipc`, `--die-with-parent`, `--new-session`, optional `--unshare-net` blocking IPv4/IPv6 and abstract Unix sockets) or a tightly escaped macOS `sandbox-exec` Seatbelt `.sb` profile (`0600` temp file with automatic cleanup).
+  - Isolates child MCP servers from host `$HOME`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.intentguard`, `$XDG_RUNTIME_DIR/intentguard`, `<workspace>/.intentguard/` (`--tmpfs`), and active policy/audit/token files at the OS level.
+  - Added `--sandbox {off,auto,strict}` (default `off`), `--sandbox-no-network`, and repeatable `--sandbox-ro` / `--sandbox-rw` (validated against `no_access_paths`, sensitive credential dirs, and control characters / SBPL injection) across `intentguard wrap` and `intentguard install`.
+  - Recorded hash-chained `SANDBOX_ACTIVE` / `SANDBOX_FALLBACK` audit events and advertised `"sandbox"` (`bwrap` / `seatbelt` / `off`) in startup `"session"` events.
+  - Added cross-platform unit tests and gated live `bwrap`/`sandbox-exec` integration coverage in `tests/test_sandbox.py`.
+
+### Security
+- **Pre-release OS sandbox security & cross-platform hardening:**
+  - Failed closed (`SandboxError`) on symlinked or non-directory `<workspace>/.intentguard`, tracked both `abspath` and `realpath` for active policy/DB/JSONL paths, and masked in-workspace `policies/*.yaml` matching `no_access_paths` (`default_policy.yaml` / `strict_policy.yaml`) at the OS level even when `--policy` is omitted.
+  - Sanitized child environment variables (`HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, stripped `XDG_RUNTIME_DIR` and `INTENTGUARD_*`) inside both `bwrap` and `seatbelt`.
+  - Replaced wholesale `/private/tmp` and `/private/var/folders` Seatbelt writes with a dedicated `0700` per-child `sandbox_tmp_dir` (`TMPDIR`/`HOME`), added `/private` ↔ non-`/private` alias denies on trailing Seatbelt rules, guaranteed `.cleanup()` on early `OSError`/`BaseException`, and handled resolved Windows drive separators cleanly without weakening POSIX SBPL escaping.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added

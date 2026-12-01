@@ -137,6 +137,7 @@ async def run_stdio_proxy(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=None,
                 env=prepared.env,
+                cwd=prepared.cwd,
             )
         except OSError as error:
             prepared.cleanup()

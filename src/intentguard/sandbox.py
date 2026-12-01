@@ -116,6 +116,7 @@ class PreparedSandboxCommand:
     warning: str | None = None
     cleanup_paths: tuple[Path, ...] = ()
     env: dict[str, str] | None = None
+    cwd: str | None = None
 
     def cleanup(self) -> None:
         for path in self.cleanup_paths:
@@ -873,6 +874,7 @@ def prepare_sandbox_command(
                 home_override=sandbox_tmp_str,
                 tmpdir_override=sandbox_tmp_str,
             ),
+            cwd=os.path.realpath(os.fspath(workspace)),
         )
 
     return _handle_unavailable(

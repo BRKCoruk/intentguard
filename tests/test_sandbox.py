@@ -416,6 +416,7 @@ def test_prepare_sandbox_command_strict_vs_auto_and_cleanup(tmp_path: Path) -> N
         assert darwin_ok.env is not None
         assert darwin_ok.env["HOME"] == os.fspath(sb_tmp_dir)
         assert darwin_ok.env["TMPDIR"] == os.fspath(sb_tmp_dir)
+        assert darwin_ok.cwd == os.path.realpath(os.fspath(workspace))
         assert "XDG_RUNTIME_DIR" not in darwin_ok.env
         assert not any(k.upper().startswith("INTENTGUARD_") for k in darwin_ok.env)
         assert "(deny network*)" in sb_file.read_text(encoding="utf-8")

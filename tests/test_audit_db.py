@@ -23,11 +23,15 @@ def test_file_database_uses_wal_and_five_second_busy_timeout(tmp_path: Path) -> 
     journal_mode = database._connection.execute(
         "PRAGMA journal_mode"
     ).fetchone()[0]
+    synchronous = database._connection.execute(
+        "PRAGMA synchronous"
+    ).fetchone()[0]
     busy_timeout = database._connection.execute(
         "PRAGMA busy_timeout"
     ).fetchone()[0]
 
     assert journal_mode.lower() == "wal"
+    assert synchronous == 1  # NORMAL
     assert busy_timeout == 5000
     database.close()
 
@@ -662,3 +666,75 @@ def test_jsonl_sink_appends_redacted_records_sets_0600_and_rejects_symlinks(
                     "s", "tool", "ALLOW", "ok", "CLEAN"
                 )
         assert target.read_text(encoding="utf-8") == "do-not-overwrite"
+
+
+def test_multi_connection_wal_concurrency_preserves_hash_chain(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "concurrent.sqlite3"
+    AuditDB(db_path).close()
+
+    def writer(worker_id: int) -> None:
+        with AuditDB(db_path) as db:
+            for idx in range(25):
+                db.record_decision(
+                    f"session-{worker_id}",
+                    f"tool_{idx}",
+                    "ALLOW" if idx % 2 == 0 else "DENY",
+                    f"Worker {worker_id} step {idx}",
+                    "CLEAN",
+                    server_name=f"srv-{worker_id}",
+                )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(writer, 1), pool.submit(writer, 2)]
+        for fut in futures:
+            fut.result()
+
+    with AuditDB(db_path) as db:
+        verification = db.verify_audit_chain()
+        assert verification["valid"] is True
+        assert verification["verified_rows"] == 50
+        assert len(db.recent(100)) == 50
+
+
+def test_reset_taint_session_clears_secret_and_canaries_with_valid_chain(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "reset-chain.sqlite3"
+    sink_path = tmp_path / "reset-chain.jsonl"
+    with AuditDB(db_path, jsonl_sink_path=sink_path) as db:
+        db.upsert_shared_taint(
+            "SECRET_TAINT",
+            "filesystem",
+            "read_file",
+            ".env",
+            "Sensitive file read.",
+        )
+        db.upsert_shared_canaries(["c" * 64, "d" * 64], origin_server="filesystem")
+
+        # Tool-level declassify must ALWAYS refuse SECRET_TAINT
+        assert db.clear_shared_taint() is False
+        assert db.get_active_shared_taint().taint_level == "SECRET_TAINT"
+
+        result = db.reset_taint_session(
+            reset_all=True,
+            reason="Verified operator recovery.",
+            actor="cli",
+        )
+        assert result["previous_taint"] == "SECRET_TAINT"
+        assert result["new_taint"] == "CLEAN"
+        assert result["cleared_canaries"] == 2
+        assert db.get_active_shared_taint().taint_level == "CLEAN"
+        assert db.get_active_shared_canary_hashes() == frozenset()
+        assert db.latest_session_reset_id("any-session") == result["reset_id"]
+
+        verification = db.verify_audit_chain()
+        assert verification["valid"] is True
+        assert verification["verified_rows"] == 1
+        assert db.recent(1)[0].decision == "SESSION_RESET"
+        assert db.get_recent_activity(1)[0].decision == "SESSION_RESET"
+
+    lines = sink_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["decision"] == "SESSION_RESET"

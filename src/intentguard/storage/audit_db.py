@@ -276,6 +276,7 @@ class AuditDB:
         self._connection.row_factory = sqlite3.Row
         if database_path != ":memory:":
             self._connection.execute("PRAGMA journal_mode = WAL")
+            self._connection.execute("PRAGMA synchronous = NORMAL")
             self._connection.execute("PRAGMA busy_timeout = 5000")
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.executescript(
@@ -373,6 +374,16 @@ class AuditDB:
                 last_event_id INTEGER NOT NULL,
                 last_event_hash TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS session_resets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                reset_at TEXT NOT NULL,
+                audit_log_id INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_resets_session
+                ON session_resets(session_id, id DESC);
             """
         )
         audit_columns = {
@@ -559,6 +570,191 @@ class AuditDB:
         except Exception:
             self._connection.rollback()
             raise
+
+    def latest_session_reset_id(self, session_id: str) -> int:
+        """Return the highest reset ID affecting the given session (including workspace-wide resets)."""
+        row = self._connection.execute(
+            """
+            SELECT COALESCE(MAX(id), 0)
+            FROM session_resets
+            WHERE session_id = ? OR session_id = '*'
+            """,
+            (session_id,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def reset_taint_session(
+        self,
+        *,
+        session_id: str | None = None,
+        reset_all: bool = False,
+        reason: str = "Human-initiated taint session reset.",
+        actor: str = "cli",
+        scope_key: str = "default",
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Clear persisted taint and canaries for a human-only reset with hash-chained audit."""
+        if session_id is not None and reset_all:
+            raise ValueError("Provide either session_id or reset_all=True, not both.")
+        if session_id is None and not reset_all:
+            reset_all = True
+        if session_id is not None:
+            normalized_session = session_id.strip()
+            if not normalized_session or normalized_session == "*":
+                raise ValueError("session_id must be a non-empty identifier other than '*'.")
+            target_session = normalized_session
+        else:
+            target_session = "*"
+
+        levels = {"CLEAN": 0, "UNTRUSTED_INPUT": 1, "SECRET_TAINT": 2}
+        current_time = self._utc_timestamp(now)
+        updated_at = current_time.isoformat()
+        expires_at = (current_time + timedelta(seconds=1800)).isoformat()
+        safe_reason = str(redact_sensitive_data(reason.strip() or "Human-initiated taint session reset."))
+        server_label = f"intentguard-{actor}"
+
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            if reset_all:
+                rows = self._connection.execute(
+                    """
+                    SELECT taint_level
+                    FROM shared_taint
+                    WHERE expires_at > ?
+                    """,
+                    (updated_at,),
+                ).fetchall()
+                previous_taint = max(
+                    (str(row["taint_level"]) for row in rows if str(row["taint_level"]) in levels),
+                    key=levels.__getitem__,
+                    default="CLEAN",
+                )
+                self._connection.execute(
+                    "DELETE FROM shared_taint WHERE scope_key != ?",
+                    (scope_key,),
+                )
+            else:
+                active = self.get_active_shared_taint(current_time, scope_key)
+                target_active = (
+                    self.get_active_shared_taint(current_time, target_session)
+                    if target_session != scope_key
+                    else None
+                )
+                candidates = [
+                    item.taint_level
+                    for item in (active, target_active)
+                    if item is not None and item.taint_level in levels
+                ]
+                previous_taint = max(candidates, key=levels.__getitem__, default="CLEAN")
+                if target_session != scope_key:
+                    self._connection.execute(
+                        "DELETE FROM shared_taint WHERE scope_key = ?",
+                        (target_session,),
+                    )
+
+            self._connection.execute(
+                """
+                INSERT INTO shared_taint
+                    (scope_key, taint_level, origin_server, origin_tool,
+                     origin_resource, reason, updated_at, expires_at)
+                VALUES (?, 'CLEAN', NULL, NULL, NULL, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    taint_level = 'CLEAN',
+                    origin_server = NULL,
+                    origin_tool = NULL,
+                    origin_resource = NULL,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at,
+                    expires_at = excluded.expires_at
+                """,
+                (scope_key, safe_reason, updated_at, expires_at),
+            )
+
+            if reset_all:
+                canary_cursor = self._connection.execute("DELETE FROM shared_canaries")
+            else:
+                canary_cursor = self._connection.execute(
+                    "DELETE FROM shared_canaries WHERE scope_key IN (?, ?)",
+                    (scope_key, target_session),
+                )
+            cleared_canaries = int(canary_cursor.rowcount or 0)
+
+            full_reason = (
+                f"Session taint reset by {actor} "
+                f"(scope={'ALL' if reset_all else target_session}, "
+                f"previous={previous_taint}, cleared_canaries={cleared_canaries}): {safe_reason}"
+            )
+            row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+                target_session,
+                "session_reset",
+                "SESSION_RESET",
+                full_reason,
+                "CLEAN",
+                previous_taint,
+                "CLEAN",
+                server_name=server_label,
+                timestamp=updated_at,
+                transport="stdio",
+            )
+            reset_cursor = self._connection.execute(
+                """
+                INSERT INTO session_resets
+                    (session_id, actor, reason, reset_at, audit_log_id)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (target_session, actor, safe_reason, committed_ts, row_id),
+            )
+            reset_id = int(reset_cursor.lastrowid)
+            self._connection.execute(
+                """
+                INSERT INTO tool_activity
+                    (server_name, tool_name, decision, taint_after, reason, timestamp, transport)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    server_label,
+                    "session_reset",
+                    "SESSION_RESET",
+                    "CLEAN",
+                    str(redact_sensitive_data(full_reason)),
+                    committed_ts,
+                    "stdio",
+                ),
+            )
+            self._connection.commit()
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.rollback()
+            raise
+
+        self._append_jsonl_sink(
+            AuditRecord(
+                id=row_id,
+                timestamp=committed_ts,
+                session_id=target_session,
+                tool_name="session_reset",
+                decision="SESSION_RESET",
+                reason=str(redact_sensitive_data(full_reason)),
+                session_state="CLEAN",
+                session_state_before=previous_taint,
+                session_state_after="CLEAN",
+                server_name=server_label,
+                prev_hash=prev_hash,
+                event_hash=event_hash,
+                transport="stdio",
+            )
+        )
+        return {
+            "audit_id": row_id,
+            "reset_id": reset_id,
+            "session_id": target_session,
+            "reset_all": reset_all,
+            "previous_taint": previous_taint,
+            "new_taint": "CLEAN",
+            "cleared_canaries": cleared_canaries,
+            "timestamp": committed_ts,
+            "event_hash": event_hash,
+        }
 
     @staticmethod
     def _read_salt_file(salt_file: Path) -> bytes:
@@ -1115,6 +1311,7 @@ class AuditDB:
             "TOOL_SCHEMA_DRIFT",
             "TOOL_SCHEMA_DRIFT_DENIED",
             "TOOL_SCHEMA_REPINNED",
+            "SESSION_RESET",
         ),
     ) -> list[AuditRecord]:
         if limit < 1:

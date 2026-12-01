@@ -2,11 +2,20 @@
 
 [Back to README](../README.md) · [Architecture](architecture.md) · [Threat Model & Guards](threat-model-and-guards.md) · [Operations & SIEM](operations-and-siem.md)
 
-## Default Policy Loading & Parity
+## Default Policy Loading & Built-In Profiles
 
 By default, IntentGuard loads the packaged policy from [`src/intentguard/policies/default_policy.yaml`](../src/intentguard/policies/default_policy.yaml). A file in the working directory is **not** auto-selected; to use a custom policy, pass `--policy PATH` explicitly.
 
-The repository root copy ([`policies/default_policy.yaml`](../policies/default_policy.yaml)) and the packaged copy are kept byte-identical and verified by automated tests and CI.
+IntentGuard also ships two built-in policy profiles selectable via `--profile {default,strict}` on `wrap`, `proxy`, `install`, `policy check`, and `policy explain` (mutually exclusive with `--policy`):
+
+| Setting | `default` (`default_policy.yaml`) | `strict` (`strict_policy.yaml`) | Effect |
+|---|---|---|---|
+| `tool_guard.secret_taint_mode` | `denylist` | `allowlist` | In `strict`, only allowlisted read-only tools (or tools annotated with `readOnlyHint: true`, `openWorldHint: false`, and not `destructiveHint: true`) are allowed during `SECRET_TAINT`; all unlisted third-party tools fail closed with `DENY`. |
+| `tool_pinning.on_drift` | `ASK_USER` | `DENY` | In `strict`, any `tools/list` schema/description drift is rejected immediately with `TOOL_SCHEMA_DRIFT_DENIED` instead of prompting for HITL re-pinning. |
+| `shell_guard.secret_taint_mode` | `allowlist` | `allowlist` | Enforces read-only shell command allowlisting under `SECRET_TAINT` in both profiles. |
+| `no_access_paths` & `protected_paths` | Protected | Protected | Identical self-protection rules across both profiles. |
+
+Both repository root copies ([`policies/default_policy.yaml`](../policies/default_policy.yaml) and [`policies/strict_policy.yaml`](../policies/strict_policy.yaml)) and their packaged equivalents under `src/intentguard/policies/` are kept byte-identical and verified by automated tests and CI.
 
 ## Strict Schema Validation (`extra="forbid"`)
 
@@ -146,6 +155,7 @@ Validate YAML syntax, strict `extra="forbid"` schema compliance, and policy hygi
 
 ```console
 intentguard policy check
+intentguard policy check --profile strict
 intentguard policy check --policy path/to/custom-policy.yaml
 ```
 
@@ -164,7 +174,7 @@ intentguard policy explain --tool bash --action shell --command "cat .env" --sta
 ```
 
 Supported `intentguard policy explain` flags:
-- `--policy PATH` (defaults to packaged policy)
+- `--policy PATH` or `--profile {default,strict}` (mutually exclusive; defaults to packaged `default` policy)
 - `--tool NAME` (required)
 - `--action {tool_call,read_file,write_file,shell}` (default: `tool_call`)
 - `--args JSON` (JSON object of tool arguments)

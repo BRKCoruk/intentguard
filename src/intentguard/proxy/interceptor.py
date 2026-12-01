@@ -126,6 +126,7 @@ class Interceptor:
         self._tool_annotations: dict[str, dict[str, object]] = {}
         self._local_taint_floor = self.engine.state.get_state(scope)
         self._last_shared_taint_level = TaintState.CLEAN
+        self._seen_reset_id = self.audit_db.latest_session_reset_id(scope)
 
     def _effective_config(self):
         return self.engine.effective_config(self.server_name)
@@ -183,6 +184,15 @@ class Interceptor:
             )
 
     def _sync_shared_taint(self) -> None:
+        latest_reset_id = self.audit_db.latest_session_reset_id(self.scope)
+        if latest_reset_id > self._seen_reset_id:
+            self._seen_reset_id = latest_reset_id
+            self.engine.state.reset_session(
+                self.scope, "Taint session reset by human operator."
+            )
+            self.engine.canaries.clear()
+            self._local_taint_floor = TaintState.CLEAN
+            self._last_shared_taint_level = TaintState.CLEAN
         self._sync_shared_canaries()
         if not self._cross_server_taint_enabled():
             return
@@ -466,7 +476,9 @@ class Interceptor:
                     drop=True,
                 )
             return message, None
-        if method in {"prompts/get", "resources/subscribe", "resources/unsubscribe"}:
+        if method == "resources/subscribe":
+            return await self._handle_resource_subscribe(message)
+        if method in {"prompts/get", "resources/unsubscribe"}:
             request_id = message.get("id")
             self._sync_shared_taint()
             if self.engine.canaries.contains(
@@ -480,27 +492,8 @@ class Interceptor:
                     f"{method} parameters contain a sensitive canary.",
                     drop=False,
                 )
-            if method == "resources/subscribe":
-                params = message.get("params")
-                params = params if isinstance(params, dict) else {}
-                uri = params.get("uri")
-                if isinstance(uri, str) and uri.lower().startswith("file://"):
-                    sub_path = self._file_uri_path(uri)
-                    if sub_path is None:
-                        return None, await self._record_rejection(
-                            request_id, "resources/subscribe", "Invalid file resource URI."
-                        )
-                    resolution = canonicalize_path(
-                        os.path.expanduser(sub_path), self.workspace
-                    )
-                    if self.engine._is_no_access_path(resolution.canonical_path):
-                        return None, await self._record_rejection(
-                            request_id,
-                            "resources/subscribe",
-                            "Target path is restricted by no-access policy.",
-                        )
             if (
-                method in {"prompts/get", "resources/subscribe"}
+                method == "prompts/get"
                 and isinstance(request_id, (str, int))
                 and not isinstance(request_id, bool)
             ):
@@ -511,7 +504,7 @@ class Interceptor:
                     )
                     return None, rejection
                 self.pending[request_id] = PendingToolCall(
-                    kind="prompt" if method == "prompts/get" else "subscription",
+                    kind="prompt",
                     tool_name=method,
                     arguments={},
                     operation=method,
@@ -555,10 +548,18 @@ class Interceptor:
         path = paths[0] if paths else None
         read_only_tool = self._is_read_only_tool(tool_name)
         file_read_tool = self._is_file_read_tool(tool_name)
+        resolved_cache: dict[str, object] = {}
+
+        def resolve_once(raw_path: str):
+            cached = resolved_cache.get(raw_path)
+            if cached is None:
+                cached = canonicalize_path(raw_path, self.workspace)
+                resolved_cache[raw_path] = cached
+            return cached
 
         for candidate in paths:
-            resolution = canonicalize_path(os.path.expanduser(candidate), self.workspace)
-            if self.engine._is_no_access_path(resolution.canonical_path):
+            resolution = resolve_once(os.path.expanduser(candidate))
+            if self.engine._is_no_access_path(resolution.canonical_path, is_canonical=True):
                 rejection = await self._record_rejection(
                     request_id,
                     tool_name,
@@ -566,16 +567,14 @@ class Interceptor:
                 )
                 return None, rejection
 
-        for candidate in paths:
-            resolution = canonicalize_path(os.path.expanduser(candidate), self.workspace)
-            if (
-                self.engine._is_protected_path(resolution.canonical_path)
-                and not read_only_tool
-            ):
-                rejection = await self._record_rejection(
-                    request_id, tool_name, "Target path is protected by policy."
-                )
-                return None, rejection
+        if not read_only_tool:
+            for candidate in paths:
+                resolution = resolve_once(os.path.expanduser(candidate))
+                if self.engine._is_protected_path(resolution.canonical_path, is_canonical=True):
+                    rejection = await self._record_rejection(
+                        request_id, tool_name, "Target path is protected by policy."
+                    )
+                    return None, rejection
 
         if operation == "read_file" or file_read_tool:
             for read_path in paths:
@@ -595,7 +594,7 @@ class Interceptor:
                         tool_name,
                         self._origin_resource_summary(read_path),
                     )
-                resolution = canonicalize_path(read_path, self.workspace)
+                resolution = resolve_once(read_path)
                 if self._matches_untrusted_path(resolution.canonical_path):
                     self.engine.state.mark_untrusted(
                         self.scope,
@@ -608,7 +607,7 @@ class Interceptor:
                     )
         elif operation == "write_file":
             for write_path in paths:
-                resolution = canonicalize_path(write_path, self.workspace)
+                resolution = resolve_once(write_path)
                 if not resolution.allowed:
                     rejection = await self._record_rejection(
                         request_id, tool_name, resolution.reason
@@ -678,8 +677,9 @@ class Interceptor:
                 for candidate in paths
                 if file_read_tool
                 and is_sensitive_path(
-                    canonicalize_path(candidate, self.workspace).canonical_path,
+                    resolve_once(candidate).canonical_path,
                     effective_config.sensitive_file_patterns,
+                    is_canonical=True,
                 )
             ),
             None,
@@ -691,19 +691,26 @@ class Interceptor:
             if operation == "write_file"
             else "tool_call"
         )
-        policy_path = path
-        if operation == "read_file" or sensitive_read_path is not None:
-            policy_path = next(
-                (
-                    candidate
-                    for candidate in paths
-                    if is_sensitive_path(
-                        canonicalize_path(candidate, self.workspace).canonical_path,
-                        effective_config.sensitive_file_patterns,
-                    )
-                ),
-                path,
+        policy_path = (
+            sensitive_read_path
+            if sensitive_read_path is not None
+            else (
+                next(
+                    (
+                        candidate
+                        for candidate in paths
+                        if is_sensitive_path(
+                            resolve_once(candidate).canonical_path,
+                            effective_config.sensitive_file_patterns,
+                            is_canonical=True,
+                        )
+                    ),
+                    path,
+                )
+                if operation == "read_file"
+                else path
             )
+        )
         command = next(
             (
                 arguments[key]
@@ -1020,13 +1027,47 @@ class Interceptor:
                 request_id, "resources/read", reason
             )
 
+        decision, reason, audit_decision, rejection = await self._resolve_resource_decision(
+            request_id, "resources/read", uri, decision, reason
+        )
+        if rejection is not None:
+            return None, rejection
+        if decision == Decision.DENY:
+            return None, None
+
+        if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+            self.pending[request_id] = PendingToolCall(
+                kind="resource",
+                tool_name="resources/read",
+                arguments={},
+                operation="resource_read",
+                path=path,
+                state_at_request=state_at_request,
+                resource_uri=uri,
+                decision=audit_decision,
+                reason=reason,
+            )
+        else:
+            self._record_tool_activity(
+                "resources/read", audit_decision, reason
+            )
+        return message, None
+
+    async def _resolve_resource_decision(
+        self,
+        request_id: object,
+        method_name: str,
+        uri: str,
+        decision: Decision,
+        reason: str,
+    ) -> tuple[Decision, str, str, dict[str, object] | None]:
+        """Resolve HITL approval (if ASK_USER), record audit, and return rejection payload on DENY."""
         state_before_decision = self.engine.state.get_state(self.scope)
         approval_choice: str | None = None
         approval_audited = False
         if decision == Decision.ASK_USER:
-            state_before_decision = self.engine.state.get_state(self.scope)
             approval_choice, approval_audited = await self._request_user_approval(
-                reason, "resources/read", {"uri": uri}
+                reason, method_name, {"uri": uri}
             )
             if approval_choice == "ALLOW_ONCE":
                 decision = Decision.ALLOW
@@ -1063,7 +1104,7 @@ class Interceptor:
         if not approval_audited:
             self._record_decision(
                 self.scope,
-                "resources/read",
+                method_name,
                 audit_decision,
                 reason,
                 state_after_decision.name,
@@ -1075,7 +1116,7 @@ class Interceptor:
             {
                 "type": "decision",
                 "session_id": self.scope,
-                "tool_name": "resources/read",
+                "tool_name": method_name,
                 "resource_uri": uri,
                 "decision": audit_decision,
                 "reason": reason,
@@ -1085,28 +1126,151 @@ class Interceptor:
             }
         )
         if decision == Decision.DENY:
-            self._record_tool_activity(
-                "resources/read", audit_decision, reason
-            )
+            self._record_tool_activity(method_name, audit_decision, reason)
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
-                return None, self._error_response(request_id, -32001, reason)
-            return None, None
+                return decision, reason, audit_decision, self._error_response(request_id, -32001, reason)
+            return decision, reason, audit_decision, None
+        return decision, reason, audit_decision, None
+
+    async def _handle_resource_subscribe(
+        self, message: dict[str, object]
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        """Enforce path, workspace-escape, sensitive-file, and external URI checks on resources/subscribe."""
+        self._sync_shared_taint()
+        request_id = message.get("id")
+        params = message.get("params")
+        params = params if isinstance(params, dict) else {}
+        if self.engine.canaries.contains(
+            params,
+            secret_tainted=self._is_secret_tainted(),
+            scope=self.scope,
+        ):
+            return await self._reject_outbound_canary(
+                request_id,
+                "resources/subscribe",
+                "resources/subscribe parameters contain a sensitive canary.",
+                drop=False,
+            )
+        if (
+            isinstance(request_id, (str, int))
+            and not isinstance(request_id, bool)
+            and request_id in self.pending
+        ):
+            duplicate_reason = "A request with this JSON-RPC id is already pending."
+            return None, await self._record_rejection(
+                request_id, "resources/subscribe", duplicate_reason
+            )
+
+        uri = params.get("uri")
+        state_at_request = self.engine.state.get_state(self.scope)
+        sub_path: str | None = None
+        decision = Decision.ALLOW
+        reason = "No policy rule blocked this request."
+        audit_decision = Decision.ALLOW.value
+
+        if isinstance(uri, str) and uri:
+            try:
+                parsed_uri = urlparse(uri)
+            except ValueError as error:
+                return None, await self._record_rejection(
+                    request_id, "resources/subscribe", f"Invalid resource URI: {error}"
+                )
+            scheme = parsed_uri.scheme.lower()
+            if scheme == "file":
+                sub_path = self._file_uri_path(uri)
+                if sub_path is None:
+                    return None, await self._record_rejection(
+                        request_id, "resources/subscribe", "Invalid file resource URI."
+                    )
+                resolution = canonicalize_path(
+                    os.path.expanduser(sub_path), self.workspace
+                )
+                if self.engine._is_no_access_path(
+                    resolution.canonical_path, is_canonical=True
+                ):
+                    return None, await self._record_rejection(
+                        request_id,
+                        "resources/subscribe",
+                        "Target path is restricted by no-access policy.",
+                    )
+                if self.engine.config.deny_workspace_escape and not resolution.allowed:
+                    return None, await self._record_rejection(
+                        request_id, "resources/subscribe", resolution.reason
+                    )
+                effective_config = self._effective_config()
+                if is_sensitive_path(
+                    resolution.canonical_path,
+                    effective_config.sensitive_file_patterns,
+                    is_canonical=True,
+                ):
+                    decision, reason = self.engine.evaluate(
+                        PolicyRequest(
+                            scope=self.scope,
+                            action="read_file",
+                            path=sub_path,
+                            outbound={"uri": uri},
+                            server_name=self.server_name,
+                        )
+                    )
+                    self._persist_shared_taint(
+                        TaintState.SECRET_TAINT,
+                        "resources/subscribe",
+                        resolution.canonical_path,
+                    )
+                    decision, reason, audit_decision, rejection = await self._resolve_resource_decision(
+                        request_id, "resources/subscribe", uri, decision, reason
+                    )
+                    if rejection is not None:
+                        return None, rejection
+                    if decision == Decision.DENY:
+                        return None, None
+            elif scheme in {"http", "https"} and parsed_uri.hostname:
+                try:
+                    parsed_uri.port
+                except ValueError as error:
+                    return None, await self._record_rejection(
+                        request_id, "resources/subscribe", f"Invalid resource port: {error}"
+                    )
+                if parsed_uri.username is not None or parsed_uri.password is not None:
+                    return None, await self._record_rejection(
+                        request_id,
+                        "resources/subscribe",
+                        "Credentials in external resource URIs are not permitted.",
+                    )
+                decision, reason = self.engine.evaluate(
+                    PolicyRequest(
+                        scope=self.scope,
+                        action="resource_read",
+                        tool_name="resources/subscribe",
+                        outbound={"uri": uri},
+                        server_name=self.server_name,
+                    )
+                )
+                decision, reason, audit_decision, rejection = await self._resolve_resource_decision(
+                    request_id, "resources/subscribe", uri, decision, reason
+                )
+                if rejection is not None:
+                    return None, rejection
+                if decision == Decision.DENY:
+                    return None, None
+            else:
+                return None, await self._record_rejection(
+                    request_id,
+                    "resources/subscribe",
+                    f"Unsupported resource URI scheme '{scheme or 'empty'}'.",
+                )
 
         if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
             self.pending[request_id] = PendingToolCall(
-                kind="resource",
-                tool_name="resources/read",
+                kind="subscription",
+                tool_name="resources/subscribe",
                 arguments={},
-                operation="resource_read",
-                path=path,
+                operation="resources/subscribe",
+                path=sub_path,
                 state_at_request=state_at_request,
-                resource_uri=uri,
+                resource_uri=uri if isinstance(uri, str) else None,
                 decision=audit_decision,
                 reason=reason,
-            )
-        else:
-            self._record_tool_activity(
-                "resources/read", audit_decision, reason
             )
         return message, None
 
@@ -1168,6 +1332,10 @@ class Interceptor:
             return message
 
         pending = self.pending.get(response_id)
+        if pending is not None:
+            # Apply any human-initiated reset that occurred while this call was in-flight
+            # BEFORE registering new canaries or escalating taint from the response.
+            self._sync_shared_taint()
         if self.engine.canaries.contains(message):
             self.pending.pop(response_id, None)
             self.pending_tool_lists.discard(response_id)
@@ -1181,6 +1349,15 @@ class Interceptor:
                 response_id, tool_name, origin_resource
             )
 
+        response_resolutions: dict[str, object] = {}
+
+        def resolve_response_path(raw_path: str):
+            cached = response_resolutions.get(raw_path)
+            if cached is None:
+                cached = canonicalize_path(raw_path, self.workspace)
+                response_resolutions[raw_path] = cached
+            return cached
+
         response_payload = message.get("result", message.get("error"))
         response_result = message.get("result")
         if "error" not in message and not (
@@ -1188,12 +1365,18 @@ class Interceptor:
         ):
             strings = self._collect_strings(response_payload)
             sensitive_file = (
-                self._sensitive_source_file(pending) if pending is not None else None
+                self._sensitive_source_file(pending, resolver=resolve_response_path)
+                if pending is not None
+                else None
             )
             is_git_config = (
-                self._is_git_config_source(pending) if pending is not None else False
+                self._is_git_config_source(pending, resolver=resolve_response_path)
+                if pending is not None
+                else False
             )
-            if pending is not None and self._is_secret_response_source(pending):
+            if pending is not None and self._is_secret_response_source(
+                pending, resolver=resolve_response_path
+            ):
                 for text in strings:
                     self.engine.canaries.extract(text)
                     if sensitive_file is not None:
@@ -1201,6 +1384,10 @@ class Interceptor:
                             text, filename=sensitive_file
                         )
                 self._persist_shared_canaries()
+                self._seen_reset_id = max(
+                    self._seen_reset_id,
+                    self.audit_db.latest_session_reset_id(self.scope),
+                )
             if self.engine.config.secret_scanner.enabled or is_git_config:
                 only_url_creds = not self.engine.config.secret_scanner.enabled
                 tool_name = (
@@ -1220,6 +1407,10 @@ class Interceptor:
                     only_url_credentials=only_url_creds,
                 )
                 self._persist_shared_canaries()
+                self._seen_reset_id = max(
+                    self._seen_reset_id,
+                    self.audit_db.latest_session_reset_id(self.scope),
+                )
 
         if response_id in self.pending_tool_lists:
             self.pending_tool_lists.discard(response_id)
@@ -1245,7 +1436,27 @@ class Interceptor:
             return message
 
         if pending.kind in {"prompt", "subscription"}:
-            if self._collect_strings(result):
+            effective_config = self._effective_config()
+            if (
+                pending.kind == "subscription"
+                and pending.path is not None
+                and is_sensitive_path(
+                    canonicalize_path(pending.path, self.workspace).canonical_path,
+                    effective_config.sensitive_file_patterns,
+                    is_canonical=True,
+                )
+            ):
+                self.engine.state.mark_secret(self.scope)
+                self._persist_shared_taint(
+                    TaintState.SECRET_TAINT,
+                    pending.tool_name,
+                    pending.path,
+                )
+                self._seen_reset_id = max(
+                    self._seen_reset_id,
+                    self.audit_db.latest_session_reset_id(self.scope),
+                )
+            elif self._collect_strings(result):
                 self.engine.state.mark_untrusted(
                     self.scope,
                     f"Content was received from {pending.tool_name}.",
@@ -1253,7 +1464,11 @@ class Interceptor:
                 self._persist_shared_taint(
                     TaintState.UNTRUSTED_INPUT,
                     pending.tool_name,
-                    None,
+                    pending.resource_uri,
+                )
+                self._seen_reset_id = max(
+                    self._seen_reset_id,
+                    self.audit_db.latest_session_reset_id(self.scope),
                 )
             return message
 
@@ -1271,6 +1486,10 @@ class Interceptor:
                     TaintState.UNTRUSTED_INPUT,
                     pending.tool_name,
                     self._origin_resource_summary(pending.resource_uri),
+                )
+                self._seen_reset_id = max(
+                    self._seen_reset_id,
+                    self.audit_db.latest_session_reset_id(self.scope),
                 )
             elif pending.path is not None:
                 resolution = canonicalize_path(pending.path, self.workspace)
@@ -1291,12 +1510,17 @@ class Interceptor:
                 if is_sensitive_path(
                     resolution.canonical_path,
                     effective_config.sensitive_file_patterns,
+                    is_canonical=True,
                 ):
                     self.engine.state.mark_secret(self.scope)
                     self._persist_shared_taint(
                         TaintState.SECRET_TAINT,
                         pending.tool_name,
                         resolution.canonical_path,
+                    )
+                    self._seen_reset_id = max(
+                        self._seen_reset_id,
+                        self.audit_db.latest_session_reset_id(self.scope),
                     )
             await self._publish_event(
                 {
@@ -1316,7 +1540,7 @@ class Interceptor:
 
         if pending.operation == "read_file":
             resolutions = [
-                canonicalize_path(path, self.workspace) for path in pending.paths
+                resolve_response_path(path) for path in pending.paths
             ]
             if any(not resolution.allowed for resolution in resolutions):
                 reason = "File path resolved outside the workspace while processing a read result."
@@ -1332,26 +1556,28 @@ class Interceptor:
                     pending.tool_name, Decision.DENY.value, reason
                 )
                 return self._error_response(response_id, -32001, reason)
-            if any(
-                is_sensitive_path(
-                    resolution.canonical_path,
-                    effective_config.sensitive_file_patterns,
-                )
-                for resolution in resolutions
-            ):
-                self.engine.state.mark_secret(self.scope)
-                secret_path = next(
+            secret_path = next(
+                (
                     resolution.canonical_path
                     for resolution in resolutions
                     if is_sensitive_path(
                         resolution.canonical_path,
                         effective_config.sensitive_file_patterns,
+                        is_canonical=True,
                     )
-                )
+                ),
+                None,
+            )
+            if secret_path is not None:
+                self.engine.state.mark_secret(self.scope)
                 self._persist_shared_taint(
                     TaintState.SECRET_TAINT,
                     pending.tool_name,
                     secret_path,
+                )
+                self._seen_reset_id = max(
+                    self._seen_reset_id,
+                    self.audit_db.latest_session_reset_id(self.scope),
                 )
 
         if pending.open_world or any(
@@ -1366,6 +1592,10 @@ class Interceptor:
                 TaintState.UNTRUSTED_INPUT,
                 pending.tool_name,
                 self._tool_origin_resource(pending.arguments, pending.paths),
+            )
+            self._seen_reset_id = max(
+                self._seen_reset_id,
+                self.audit_db.latest_session_reset_id(self.scope),
             )
 
         if pending.operation == "write_file" and pending.path is not None:
@@ -1773,17 +2003,31 @@ class Interceptor:
                 candidates.extend(analysis.extracted_paths)
         return candidates
 
-    def _sensitive_source_file(self, pending: PendingToolCall) -> str | None:
+    def _sensitive_source_file(
+        self,
+        pending: PendingToolCall,
+        *,
+        resolver: Callable[[str], object] | None = None,
+    ) -> str | None:
         effective_config = self._effective_config()
+        resolve = resolver or (lambda candidate: canonicalize_path(candidate, self.workspace))
         for candidate in self._pending_candidate_paths(pending):
-            canon = canonicalize_path(candidate, self.workspace).canonical_path
-            if is_sensitive_path(canon, effective_config.sensitive_file_patterns):
+            canon = resolve(candidate).canonical_path
+            if is_sensitive_path(
+                canon, effective_config.sensitive_file_patterns, is_canonical=True
+            ):
                 return canon
         return None
 
-    def _is_git_config_source(self, pending: PendingToolCall) -> bool:
+    def _is_git_config_source(
+        self,
+        pending: PendingToolCall,
+        *,
+        resolver: Callable[[str], object] | None = None,
+    ) -> bool:
+        resolve = resolver or (lambda candidate: canonicalize_path(candidate, self.workspace))
         for candidate in self._pending_candidate_paths(pending):
-            canon = canonicalize_path(candidate, self.workspace).canonical_path
+            canon = resolve(candidate).canonical_path
             normalized = canon.replace("\\", "/")
             if normalized.endswith("/.git/config") or normalized == ".git/config":
                 return True
@@ -1849,16 +2093,25 @@ class Interceptor:
                 }
             )
 
-    def _is_secret_response_source(self, pending: PendingToolCall) -> bool:
+    def _is_secret_response_source(
+        self,
+        pending: PendingToolCall,
+        *,
+        resolver: Callable[[str], object] | None = None,
+    ) -> bool:
         effective_config = self._effective_config()
+        resolve = resolver or (lambda candidate: canonicalize_path(candidate, self.workspace))
         if pending.kind == "resource" and pending.path is not None:
-            path = canonicalize_path(pending.path, self.workspace).canonical_path
-            if is_sensitive_path(path, effective_config.sensitive_file_patterns):
+            path = resolve(pending.path).canonical_path
+            if is_sensitive_path(
+                path, effective_config.sensitive_file_patterns, is_canonical=True
+            ):
                 return True
         if pending.operation == "read_file" and any(
             is_sensitive_path(
-                canonicalize_path(path, self.workspace).canonical_path,
+                resolve(path).canonical_path,
                 effective_config.sensitive_file_patterns,
+                is_canonical=True,
             )
             for path in pending.paths
         ):
@@ -1878,18 +2131,20 @@ class Interceptor:
                     TaintState.SECRET_TAINT, pending.tool_name, None
                 )
                 return True
-            analysis = analyze_command(
-                command,
-                {name.lower() for name in effective_config.shell_guard.high_risk_binaries},
-            )
-            if any(
-                is_sensitive_path(
-                    canonicalize_path(path, self.workspace).canonical_path,
-                    effective_config.sensitive_file_patterns,
+            if command:
+                analysis = analyze_command(
+                    command,
+                    {name.lower() for name in effective_config.shell_guard.high_risk_binaries},
                 )
-                for path in analysis.extracted_paths
-            ):
-                return True
+                if any(
+                    is_sensitive_path(
+                        resolve(path).canonical_path,
+                        effective_config.sensitive_file_patterns,
+                        is_canonical=True,
+                    )
+                    for path in analysis.extracted_paths
+                ):
+                    return True
         return False
 
     def _matches_untrusted_path(self, canonical_path: str) -> bool:

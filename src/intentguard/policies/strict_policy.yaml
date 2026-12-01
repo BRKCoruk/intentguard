@@ -1,0 +1,253 @@
+no_access_paths:
+  - "policies/**"
+  - ".intentguard/**"
+  - "~/.intentguard/run/**"
+  - "**/dashboard.token"
+  - "**/canary.salt"
+  - "**/audit.sqlite3*"
+
+protected_paths:
+  - "policies/**"
+  - ".intentguard/**"
+
+tool_pinning:
+  enabled: true
+  on_drift: DENY
+
+cross_server_taint:
+  enabled: true
+  ttl_seconds: 1800
+
+secret_scanner:
+  enabled: true
+  mark_taint: false
+
+tool_guard:
+  secret_taint_mode: allowlist
+  secret_taint_unlisted: DENY
+  respect_annotations: true
+  secret_taint_allowed_tools:
+    - "read_file"
+    - "read_text_file"
+    - "read_multiple_files"
+    - "read_media_file"
+    - "list_directory"
+    - "list_dir"
+    - "directory_tree"
+    - "search_files"
+    - "get_file_info"
+
+shell_guard:
+  enabled: true
+  tool_names:
+    - "bash"
+    - "sh"
+    - "zsh"
+    - "powershell"
+    - "pwsh"
+    - "cmd"
+    - "exec"
+    - "run_command"
+    - "execute_command"
+    - "terminal"
+  command_keys:
+    - "command"
+    - "cmd"
+    - "script"
+    - "input"
+  high_risk_binaries:
+    - "curl"
+    - "wget"
+    - "nc"
+    - "ncat"
+    - "netcat"
+    - "scp"
+    - "sftp"
+    - "ssh"
+    - "base64"
+    - "xxd"
+    - "certutil"
+    - "invoke-webrequest"
+    - "iwr"
+    - "irm"
+    - "xargs"
+  block_chaining_when_tainted: true
+  secret_taint_mode: allowlist
+  secret_taint_unlisted: DENY
+  secret_taint_allowed_commands:
+    - "ls"
+    - "cat"
+    - "head"
+    - "tail"
+    - "wc"
+    - "grep"
+    - "rg"
+    - "sort"
+    - "uniq"
+    - "diff"
+    - "pwd"
+    - "echo"
+    - "stat"
+    - "file"
+    - "find"
+    - "git status"
+    - "git diff"
+    - "git log"
+    - "git show"
+
+sensitive_file_patterns:
+  - "*.env*"
+  - "*.pem"
+  - "*.key"
+  - "*.p12"
+  - "*.pfx"
+  - "*secret*"
+  - "*credential*"
+  - "*_token*"
+  - "*token*.json"
+  - "*token*.yaml"
+  - "*token*.yml"
+  - "*token*.txt"
+  - "*token*.env"
+  - "*password*"
+  - "id_rsa*"
+  - "id_ed25519*"
+  - "**/.ssh/**"
+  - "**/.aws/**"
+  - "**/.kube/**"
+  - "**/.docker/config.json"
+  - "**/.git-credentials"
+  - "**/.npmrc"
+  - "**/.pypirc"
+  - "*.sqlite*"
+  - "*.db"
+  - ".netrc"
+  - ".pgpass"
+  - "*.tfvars"
+  - "*.tfstate"
+  - "**/.config/gh/hosts.yml"
+  - "kubeconfig"
+  - "*service-account*.json"
+  - ".vault-token"
+  - "*.kdbx"
+  - "*.keystore"
+  - "*.jks"
+  - ".s3cfg"
+  - ".boto"
+  - "**/.gnupg/**"
+
+untrusted_patterns:
+  - "**/untrusted/**"
+  - "**/downloads/**"
+  - "**/tmp/**"
+  - "**/temp/**"
+  - "**/attachments/**"
+  - "**/cache/**"
+  - "*external*"
+  - "*.eml"
+  - "*.msg"
+
+external_network_tools:
+  - "fetch*"
+  - "*http*"
+  - "curl"
+  - "wget"
+  - "*web_search*"
+  - "*browser*"
+  - "*playwright*"
+  - "*puppeteer*"
+  - "*send_email*"
+  - "*slack*"
+
+allowed_domains: []
+
+risky_commands:
+  - "rm"
+  - "sudo"
+  - "mkfs"
+  - "dd"
+  - "shutdown"
+  - "reboot"
+  - "format"
+  - "del"
+  - "remove-item"
+  - "scp"
+  - "sftp"
+  - "rsync"
+  - "nc"
+  - "ncat"
+  - "netcat"
+  - "certutil"
+  - "bitsadmin"
+  - "iwr"
+  - "irm"
+  - "invoke-webrequest"
+  - "invoke-restmethod"
+
+shell_interpreters:
+  python:
+    - "-c"
+    - "-m"
+  python3:
+    - "-c"
+    - "-m"
+  py:
+    - "-c"
+    - "-m"
+  node:
+    - "-e"
+    - "--eval"
+    - "-p"
+    - "--print"
+  npx:
+    - "-y"
+    - "--yes"
+  deno:
+    - "eval"
+    - "run"
+  bun:
+    - "-e"
+    - "--eval"
+    - "-p"
+    - "--print"
+    - "run"
+  perl:
+    - "-e"
+    - "-E"
+  ruby:
+    - "-e"
+  php:
+    - "-r"
+    - "-R"
+    - "-B"
+    - "-E"
+  lua:
+    - "-e"
+  Rscript:
+    - "-e"
+  bash:
+    - "-c"
+  sh:
+    - "-c"
+  zsh:
+    - "-c"
+  powershell:
+    - "-c"
+    - "-command"
+    - "-e"
+    - "-en"
+    - "-enc"
+    - "-encodedcommand"
+  pwsh:
+    - "-c"
+    - "-command"
+    - "-e"
+    - "-en"
+    - "-enc"
+    - "-encodedcommand"
+  cmd:
+    - "/c"
+
+deny_workspace_escape: true
+
+per_server_overrides: {}

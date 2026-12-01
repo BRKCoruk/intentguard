@@ -16,14 +16,14 @@ from intentguard.hitl.dashboard import dashboard_token_path
 from intentguard.storage.audit_db import AuditDB
 
 
-def test_package_version_matches_release_051() -> None:
+def test_package_version_matches_release_060() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert __version__ == "0.5.1"
+    assert __version__ == "0.6.0"
     assert pyproject["project"]["version"] == __version__
-    assert "## [0.5.1]" in changelog
+    assert "## [0.6.0]" in changelog
 
 
 @pytest.mark.parametrize("help_flag", ["-h", "--help"])
@@ -821,3 +821,145 @@ def test_audit_jsonl_flag_exposed_and_wired_for_wrap_proxy_dashboard(
 
     asyncio.run(verify_proxy())
     assert len(sink_path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_profile_strict_cli_commands_and_mutual_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    custom_policy = tmp_path / "custom.yaml"
+    custom_policy.write_text("{}\n", encoding="utf-8")
+
+    # policy check --profile strict
+    assert main(["policy", "check", "--profile", "strict"]) == 0
+    check_out = capsys.readouterr().out
+    assert "strict_policy.yaml" in check_out
+
+    # policy explain --profile strict (allowlist blocks unlisted tools on SECRET_TAINT)
+    rc_explain = main(
+        [
+            "policy",
+            "explain",
+            "--profile",
+            "strict",
+            "--tool",
+            "custom_tool",
+            "--state",
+            "SECRET_TAINT",
+            "--json",
+        ]
+    )
+    assert rc_explain == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["decision"] == "DENY"
+
+    # Mutual exclusion across wrap, proxy, install, policy check, policy explain
+    with pytest.raises(SystemExit) as exc_wrap:
+        main(["wrap", "--policy", str(custom_policy), "--profile", "strict", "--", "echo"])
+    assert exc_wrap.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_proxy:
+        main(
+            [
+                "proxy",
+                "--target",
+                "https://mcp.example.test/mcp",
+                "--policy",
+                str(custom_policy),
+                "--profile",
+                "strict",
+            ]
+        )
+    assert exc_proxy.value.code == 2
+
+    cfg_path = tmp_path / "mcp.json"
+    cfg_path.write_text('{"mcpServers":{"fs":{"command":"node","args":[]}}}\n', encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_install:
+        main(["install", "--config", str(cfg_path), "--policy", str(custom_policy), "--profile", "strict"])
+    assert exc_install.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_check:
+        main(["policy", "check", "--policy", str(custom_policy), "--profile", "strict"])
+    assert exc_check.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_explain:
+        main(["policy", "explain", "--policy", str(custom_policy), "--profile", "strict", "--tool", "echo"])
+    assert exc_explain.value.code == 2
+    capsys.readouterr()
+
+    # wrap and proxy pass profile='strict' through to PolicyEngine
+    captured_profile: dict[str, object] = {}
+
+    async def fake_run_wrap(*args, **kwargs):
+        captured_profile["wrap_kwargs"] = kwargs
+        return 0
+
+    monkeypatch.setattr(cli, "_run_wrap", fake_run_wrap)
+    assert main(["wrap", "--profile", "strict", "--", "echo", "ok"]) == 0
+    assert captured_profile["wrap_kwargs"]["profile"] == "strict"
+
+
+def test_session_reset_cli_requires_confirm_and_writes_hash_chained_audit(
+    tmp_path: Path, capsys
+) -> None:
+    db_path = tmp_path / "audit.sqlite3"
+    sink_path = tmp_path / "siem.jsonl"
+    with AuditDB(db_path) as database:
+        database.upsert_shared_taint(
+            "SECRET_TAINT",
+            "filesystem",
+            "read_file",
+            ".env",
+            "Sensitive file read.",
+        )
+        database.upsert_shared_canaries(
+            ["a" * 64, "b" * 64],
+            origin_server="filesystem",
+        )
+
+    # Without --confirm, refuses with exit code 2 and leaves taint/canaries intact
+    rc_no_confirm = main(["session", "reset", "--db", str(db_path), "--all"])
+    assert rc_no_confirm == 2
+    assert "--confirm" in capsys.readouterr().err
+    with AuditDB(db_path) as database:
+        active = database.get_active_shared_taint()
+        assert active is not None and active.taint_level == "SECRET_TAINT"
+        assert len(database.get_active_shared_canary_hashes()) == 2
+
+    # With --confirm, clears shared taint & canaries and records SESSION_RESET in chain + JSONL
+    rc_confirmed = main(
+        [
+            "session",
+            "reset",
+            "--db",
+            str(db_path),
+            "--audit-jsonl",
+            str(sink_path),
+            "--session-id",
+            "sess-123",
+            "--confirm",
+            "--reason",
+            "Operator verified clean restart.",
+        ]
+    )
+    assert rc_confirmed == 0
+    out = capsys.readouterr().out
+    assert "reset to CLEAN" in out
+    assert "cleared_canaries=2" in out
+
+    assert main(["audit", "verify", "--db", str(db_path)]) == 0
+    verify_out = capsys.readouterr().out
+    assert "Audit chain valid" in verify_out
+
+    with AuditDB(db_path) as database:
+        active_after = database.get_active_shared_taint()
+        assert active_after is not None and active_after.taint_level == "CLEAN"
+        assert database.get_active_shared_canary_hashes() == frozenset()
+        recent = database.recent(1)[0]
+        assert recent.decision == "SESSION_RESET"
+        assert recent.session_id == "sess-123"
+        assert recent.session_state_before == "SECRET_TAINT"
+        assert recent.session_state_after == "CLEAN"
+
+    jsonl_lines = sink_path.read_text(encoding="utf-8").splitlines()
+    assert len(jsonl_lines) == 1
+    assert json.loads(jsonl_lines[0])["decision"] == "SESSION_RESET"

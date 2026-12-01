@@ -17,6 +17,7 @@ from intentguard.engine.policy_engine import (
     PolicyRequest,
     host_matches_domain_pattern,
     normalize_domain_pattern,
+    resolve_policy_path,
 )
 from intentguard.engine.state import TaintState
 
@@ -39,12 +40,13 @@ def default_policy_path() -> Path:
     return Path(__file__).resolve().parent / "policies" / "default_policy.yaml"
 
 
-def load_policy_config(policy_path: Path | None) -> tuple[PolicyConfig, Path]:
+def load_policy_config(
+    policy_path: Path | None,
+    *,
+    profile: str | None = None,
+) -> tuple[PolicyConfig, Path]:
     """Load and validate a YAML policy file against PolicyConfig."""
-    if policy_path is None:
-        selected = default_policy_path()
-    else:
-        selected = policy_path if policy_path.is_absolute() else Path.cwd() / policy_path
+    selected = resolve_policy_path(policy_path, profile)
     with selected.open("r", encoding="utf-8") as handle:
         loaded = yaml.safe_load(handle)
     if loaded is None:
@@ -191,10 +193,14 @@ def _format_validation_error(error: ValidationError) -> str:
     return "\n".join(lines)
 
 
-def run_policy_check(policy_path: Path | None) -> int:
+def run_policy_check(
+    policy_path: Path | None,
+    *,
+    profile: str | None = None,
+) -> int:
     """Execute `intentguard policy check`."""
     try:
-        config, resolved_path = load_policy_config(policy_path)
+        config, resolved_path = load_policy_config(policy_path, profile=profile)
     except ValidationError as error:
         print(_format_validation_error(error), file=sys.stderr)
         return 1
@@ -212,6 +218,7 @@ def explain_policy_decision(
     *,
     workspace: Path,
     policy_path: Path | None,
+    profile: str | None = None,
     tool_name: str,
     action: str = "tool_call",
     args: dict[str, Any] | None = None,
@@ -222,12 +229,10 @@ def explain_policy_decision(
     annotations: dict[str, Any] | None = None,
 ) -> dict[str, object]:
     """Evaluate a dry-run policy request without starting servers or writing to AuditDB."""
-    selected_policy = policy_path
-    if selected_policy is not None and not selected_policy.is_absolute():
-        selected_policy = Path.cwd() / selected_policy
-    if selected_policy is not None:
+    selected_policy = resolve_policy_path(policy_path, profile)
+    if policy_path is not None:
         # Enforce strict YAML mapping check consistent with policy check.
-        load_policy_config(selected_policy)
+        load_policy_config(policy_path)
 
     engine = PolicyEngine(workspace, policy_path=selected_policy)
     scope = "policy-explain"
@@ -299,6 +304,7 @@ def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None
 def run_policy_explain(
     *,
     policy_path: Path | None,
+    profile: str | None = None,
     tool_name: str,
     action: str = "tool_call",
     args_json: str | None = None,
@@ -316,6 +322,7 @@ def run_policy_explain(
         result = explain_policy_decision(
             workspace=Path.cwd(),
             policy_path=policy_path,
+            profile=profile,
             tool_name=tool_name,
             action=action,
             args=parsed_args,

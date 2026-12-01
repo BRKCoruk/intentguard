@@ -48,3 +48,14 @@ class TaintStateMachine:
             raise PermissionError("SECRET_TAINT sessions cannot be declassified.")
         self._states[scope] = TaintState.CLEAN
         self._reasons[scope] = ["Taint cleared with explicit user approval."]
+
+    def reset_session(
+        self,
+        scope: str,
+        reason: str = "Taint session reset by human operator.",
+    ) -> TaintState:
+        """Reset a scope back to CLEAN for an explicit human-only reset."""
+        previous = self.get_state(scope)
+        self._states[scope] = TaintState.CLEAN
+        self._reasons[scope] = [reason]
+        return previous

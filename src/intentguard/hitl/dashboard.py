@@ -381,8 +381,15 @@ class ApprovalDecision(BaseModel):
         return value
 
 
+class SessionResetRequest(BaseModel):
+    confirm: bool = False
+    session_id: str | None = Field(default=None, min_length=1, max_length=256)
+    reset_all: bool = False
+    reason: str | None = Field(default=None, max_length=1024)
+
+
 class DashboardEvent(BaseModel):
-    type: Literal["session", "session_closed", "state", "decision"]
+    type: Literal["session", "session_closed", "session_reset", "state", "decision"]
     session_id: str = Field(min_length=1, max_length=256)
     server_name: str | None = Field(default=None, max_length=256)
     transport: Literal["stdio", "http", "sse"] = "stdio"
@@ -400,6 +407,7 @@ class DashboardEvent(BaseModel):
         "TOOL_SCHEMA_DRIFT",
         "TOOL_SCHEMA_DRIFT_DENIED",
         "TOOL_SCHEMA_REPINNED",
+        "SESSION_RESET",
     ] | None = None
     reason: str | None = Field(default=None, max_length=4096)
     resource_uri: str | None = Field(default=None, max_length=4096)
@@ -901,6 +909,7 @@ class DashboardHub:
         "TOOL_SCHEMA_DRIFT",
         "TOOL_SCHEMA_DRIFT_DENIED",
         "TOOL_SCHEMA_REPINNED",
+        "SESSION_RESET",
     )
 
     def recent_events(self, limit: int = 50) -> list[dict[str, object]]:
@@ -932,7 +941,11 @@ class DashboardHub:
         state = payload.get("state")
         if payload.get("type") == "session_closed" and isinstance(session_id, str):
             self._sessions.pop(session_id, None)
-        elif isinstance(session_id, str) and isinstance(state, str):
+        elif (
+            isinstance(session_id, str)
+            and session_id != "*"
+            and isinstance(state, str)
+        ):
             self._sessions[session_id] = state
         disconnected: list[WebSocket] = []
         for client in tuple(self._clients):
@@ -1208,6 +1221,44 @@ class DashboardHub:
             "approvals": self.pending_approvals(),
         }
 
+    async def reset_taint_session(
+        self,
+        *,
+        session_id: str | None = None,
+        reset_all: bool = False,
+        reason: str | None = None,
+    ) -> dict[str, object]:
+        effective_reason = (
+            reason.strip()
+            if isinstance(reason, str) and reason.strip()
+            else "Human-initiated dashboard session reset."
+        )
+        with AuditDB(
+            self.database_path, jsonl_sink_path=self.jsonl_sink_path
+        ) as database:
+            result = database.reset_taint_session(
+                session_id=session_id,
+                reset_all=reset_all,
+                reason=effective_reason,
+                actor="dashboard",
+            )
+        if result["reset_all"]:
+            for tracked_id in list(self._sessions):
+                self._sessions[tracked_id] = "CLEAN"
+        elif isinstance(session_id, str) and session_id in self._sessions:
+            self._sessions[session_id] = "CLEAN"
+        await self.publish_event(
+            {
+                "type": "session_reset",
+                "session_id": result["session_id"],
+                "reset_all": result["reset_all"],
+                "state": "CLEAN",
+                "decision": "SESSION_RESET",
+                "reason": effective_reason,
+            }
+        )
+        return result
+
 
 def _extract_api_token(headers: Mapping[str, str]) -> str:
     header_token = headers.get("X-IntentGuard-Token", "")
@@ -1417,6 +1468,28 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         if not resolved:
             raise HTTPException(status_code=409, detail="Approval request already resolved.")
         return {"approval_id": approval_id, "decision": decision.decision}
+
+    @app.post("/api/session/reset")
+    async def reset_session(payload: SessionResetRequest) -> dict[str, object]:
+        if not payload.confirm:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirmation (confirm=true) is required to reset taint session.",
+            )
+        if payload.session_id is not None and payload.reset_all:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either session_id or reset_all, not both.",
+            )
+        try:
+            result = await hub.reset_taint_session(
+                session_id=payload.session_id,
+                reset_all=(payload.reset_all or payload.session_id is None),
+                reason=payload.reason,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return {"status": "reset", **result}
 
     @app.websocket("/ws")
     async def event_stream(websocket: WebSocket) -> None:

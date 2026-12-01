@@ -548,6 +548,15 @@ class CanaryStore:
             self._shared_hashes = frozenset()
             self._shared_salt = None
 
+    def clear(self) -> None:
+        """Clear all tracked local canaries, outbound buffers, and shared hashes."""
+        self._entries.clear()
+        self._variants.clear()
+        self._outbound_buffers.clear()
+        self._outbound_field_buffers.clear()
+        self._shared_hashes = frozenset()
+        self._shared_salt = None
+
     def _register_canary(
         self, secret: str, *, exact_only: bool, from_pattern_scanner: bool = False
     ) -> int:

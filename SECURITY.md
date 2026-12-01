@@ -6,8 +6,8 @@ Yalnızca aşağıdaki sürüm serileri aktif güvenlik güncellemeleri alır:
 
 | Sürüm | Destek Durumu |
 |---|---|
-| `0.5.x` | ✅ Destekleniyor |
-| `< 0.5.0` | ❌ Desteklenmiyor |
+| `0.6.x` | ✅ Destekleniyor |
+| `< 0.6.0` | ❌ Desteklenmiyor |
 
 ## Sorumlu Zafiyet Bildirimi
 

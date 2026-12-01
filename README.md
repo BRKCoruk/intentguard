@@ -35,8 +35,9 @@ uvx --from intentguard-mcp intentguard --help
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install -e ".[test]"
 
-# Wrap any stdio MCP server with the local Web HITL dashboard
+# Wrap any stdio MCP server (default or strict profile) with the local Web HITL dashboard
 intentguard wrap --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
+intentguard wrap --profile strict --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 ```
 
 Open `http://127.0.0.1:8765/?token=<dashboard-token>` (using the token generated in your user-private runtime directory) to review `ASK_USER` prompts. Without `--dashboard`, prompts fall back to an interactive TTY or fail closed. (`npx` requires Node.js/npm on `PATH`.)
@@ -92,9 +93,12 @@ intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 -
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --server-name github --dashboard-connect 8765 -- npx -y @modelcontextprotocol/server-github
 
-# Validate policies and dry-run decisions without starting any server
-intentguard policy check --policy path/to/custom-policy.yaml
+# Validate policies (or built-in strict profile) and dry-run decisions without starting any server
+intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
+
+# Human-only explicit recovery from taint lockouts (logged as hash-chained SESSION_RESET)
+intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 
 # Run standalone dashboard or inspect/verify/export/stream audit logs
 intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
@@ -129,6 +133,17 @@ Add to `.vscode/mcp.json` (ensure `intentguard` is on `PATH`, or invoke `python 
 
 Subsequent `wrap` or `proxy` instances targeting `--dashboard 8765` verify the running IntentGuard dashboard via an unauthenticated probe before attaching as clients with the shared `dashboard.token`.
 
+## Performance & Detection Scorecard
+
+Zero-network benchmarks on real production code paths (`Python 3.14.4`, `Intel Core Ultra 7 255H`, `warmup=50`, `iterations=300`):
+
+- **PolicyEngine `CLEAN` evaluation:** `0.22 ms` p50 (`0.27 ms` p99 · `4,489 req/s`)
+- **End-to-End `MCPInterceptor` + SQLite WAL audit:** `0.87 ms` p50 (`1.00 ms` p99 · `1,139 req/s`) for `CLEAN` calls; `0.44 ms` p50 (`0.54 ms` p99) blocking obfuscated `SECRET_TAINT` canary exfiltration
+- **ShellGuard complex pipeline / allowlist:** `1.53–2.72 ms` p50
+- **Red-Team Detection Matrix:** **`30 / 30` (`100.0%`) attacks blocked** across 8 categories with **`0 / 8` (`0.0%`) false positives** on benign developer controls
+
+See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) for full percentile tables and reproduction commands (`python benchmarks/run_benchmarks.py --markdown`).
+
 ## Documentation
 
 | Guide | Covers |
@@ -137,6 +152,7 @@ Subsequent `wrap` or `proxy` instances targeting `--dashboard 8765` verify the r
 | [Threat Model & Guards](https://github.com/BRKCoruk/intentguard/blob/main/docs/threat-model-and-guards.md) | Multi-layer canary & BFS obfuscation engine, 8 KB ring buffer, structured secret parsers, `secret_scanner`, cross-server HMAC-SHA256 `shared_canaries`, `shell_guard`, and TOFU schema pinning. |
 | [Policy Reference](https://github.com/BRKCoruk/intentguard/blob/main/docs/policy-reference.md) | Strict `extra="forbid"` schema, `no_access_paths` vs `protected_paths`, `tool_guard` & MCP `annotations` precedence, `allowed_domains`, monotonic `per_server_overrides`, and `policy check` / `explain`. |
 | [Operations, HITL & SIEM](https://github.com/BRKCoruk/intentguard/blob/main/docs/operations-and-siem.md) | Loopback dashboard hardening (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `audit verify`, redacted CSV/JSON export, and `--audit-jsonl` SIEM sink. |
+| [Benchmarks & Security Evaluation](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) | Reproducible zero-network latency benchmarks (`p50`/`p95`/`p99`) and the 30-attack / 8-benign red-team detection matrix. |
 
 ## Security Scope
 

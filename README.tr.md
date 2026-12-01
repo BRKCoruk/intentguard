@@ -35,8 +35,9 @@ uvx --from intentguard-mcp intentguard --help
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 python -m pip install -e ".[test]"
 
-# Herhangi bir stdio MCP sunucusunu yerel Web HITL dashboard ile sarma
+# Herhangi bir stdio MCP sunucusunu yerel Web HITL dashboard ile sarma (varsayılan veya strict profil)
 intentguard wrap --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
+intentguard wrap --profile strict --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 ```
 
 `ASK_USER` isteklerini incelemek için kullanıcıya özel çalışma dizinindeki token ile `http://127.0.0.1:8765/?token=<dashboard-token>` adresini açın. `--dashboard` verilmezse onaylar etkileşimli TTY'ye gider veya fail-closed reddedilir. (`npx` örneği için `PATH` üzerinde Node.js/npm bulunmalıdır.)
@@ -115,9 +116,12 @@ intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 -
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --server-name github --dashboard-connect 8765 -- npx -y @modelcontextprotocol/server-github
 
-# Sunucu başlatmadan politika doğrulama ve kuru çalıştırma karar analizi
-intentguard policy check --policy path/to/custom-policy.yaml
+# Sunucu başlatmadan politika veya strict profil doğrulama ve kuru çalıştırma karar analizi
+intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
+
+# Taint kilidinden yalnızca insan onayıyla denetimli sıfırlama (hash zincirli SESSION_RESET)
+intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 
 # Tek başına dashboard çalıştırma ve denetim kayıtlarını listeleme, doğrulama, dışa aktarma, SIEM JSONL akışı
 intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
@@ -152,6 +156,17 @@ pytest -v
 
 Aynı `--dashboard 8765` portuyla başlatılan sonraki `wrap` veya `proxy` süreçleri, ortak `dashboard.token` ile bağlanmadan önce tokensiz yoklama ile çalışan IntentGuard dashboard'unu doğrular.
 
+## Performans ve Tespit Karnesi
+
+Gerçek üretim kod yolları üzerinde ağsız benchmark sonuçları (`Python 3.14.4`, `Intel Core Ultra 7 255H`, `warmup=50`, `iterations=300`):
+
+- **PolicyEngine `CLEAN` değerlendirmesi:** `0.22 ms` p50 (`0.27 ms` p99 · `4,489 req/s`)
+- **Uçtan uca `MCPInterceptor` + SQLite WAL denetim kaydı:** `CLEAN` çağrılarda `0.87 ms` p50 (`1.00 ms` p99 · `1,139 req/s`); gizlenmiş `SECRET_TAINT` canary sızdırmasını engellemede `0.44 ms` p50 (`0.54 ms` p99)
+- **ShellGuard karmaşık boru hattı / allowlist:** `1.53–2.72 ms` p50
+- **Red-Team Tespit Matrisi:** 8 kategoride **`30 / 30` (`100.0%`) saldırı engellendi**, zararsız kontrol kümesinde **`0 / 8` (`0.0%`) yanlış pozitif**
+
+Tüm yüzdelik tablolar ve yerel çalıştırma komutları (`python benchmarks/run_benchmarks.py --markdown`) için [docs/benchmarks.md](docs/benchmarks.md) sayfasına bakın.
+
 ## Dokümantasyon
 
 Ayrıntılı teknik referans belgeleri (İngilizce):
@@ -162,6 +177,7 @@ Ayrıntılı teknik referans belgeleri (İngilizce):
 | [Threat Model & Guards](docs/threat-model-and-guards.md) | Çok katmanlı canary ve BFS gizleme motoru, 8 KB halka tampon, yapısal sır ayrıştırıcılar, `secret_scanner`, çapraz sunucu HMAC-SHA256 `shared_canaries`, `shell_guard` ve TOFU şema sabitleme. |
 | [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve MCP `annotations` önceliği, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain`. |
 | [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma ve `--audit-jsonl` SIEM sink'i. |
+| [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 30 saldırı / 8 zararsız kontrol içeren red-team tespit matrisi. |
 
 ## Güvenlik Kapsamı
 

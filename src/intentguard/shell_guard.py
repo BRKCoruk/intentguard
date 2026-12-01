@@ -992,6 +992,17 @@ def evaluate_secret_taint_allowlist(
             if not sort_result.allowed:
                 return sort_result
             continue
+        if stage.binary == "uniq":
+            if "uniq" not in allowed_simple:
+                return AllowlistResult(
+                    False,
+                    False,
+                    "Command 'uniq' is not allowlisted under SECRET_TAINT.",
+                )
+            uniq_result = _check_uniq_allowlist(stage.args)
+            if not uniq_result.allowed:
+                return uniq_result
+            continue
         if stage.binary not in allowed_simple:
             return AllowlistResult(
                 False,
@@ -1154,6 +1165,41 @@ def _check_sort_allowlist(args: tuple[str, ...]) -> AllowlistResult:
     return AllowlistResult(True, False, "sort invocation is allowlisted.")
 
 
+def _check_uniq_allowlist(args: tuple[str, ...]) -> AllowlistResult:
+    value_flags = {
+        "-f",
+        "--skip-fields",
+        "-s",
+        "--skip-chars",
+        "-w",
+        "--check-chars",
+    }
+    positional_count = 0
+    skip_next = False
+    after_double_dash = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and arg.startswith("-") and arg != "-":
+            if arg in value_flags:
+                skip_next = True
+                continue
+            # Also handle short combined forms like -f1, -s4, -w8 safely as options.
+            continue
+        positional_count += 1
+        if positional_count >= 2:
+            return AllowlistResult(
+                False,
+                True,
+                "uniq output file argument is blocked under SECRET_TAINT.",
+            )
+    return AllowlistResult(True, False, "uniq invocation is allowlisted.")
+
+
 def _check_find_allowlist(args: tuple[str, ...]) -> AllowlistResult:
     for arg in args:
         lower = arg.lower()
@@ -1188,6 +1234,9 @@ def is_secret_taint_risky(command: str, analysis: ShellCommandAnalysis) -> bool:
                 return True
         if stage.binary == "find":
             if not _check_find_allowlist(stage.args).allowed:
+                return True
+        if stage.binary == "uniq":
+            if _check_uniq_allowlist(stage.args).hard_deny:
                 return True
 
     tokens = list(analyze_shell(command).tokens)

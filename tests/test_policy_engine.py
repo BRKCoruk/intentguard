@@ -1506,3 +1506,141 @@ def test_audit_jsonl_sink_inside_workspace_is_blocked_by_no_access_paths(
         )
     )
     assert auto_decision == Decision.DENY
+
+
+def test_packaged_strict_policy_matches_repository_policy() -> None:
+    repository_policy = (
+        Path(__file__).resolve().parents[1] / "policies" / "strict_policy.yaml"
+    )
+    packaged_policy = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "intentguard"
+        / "policies"
+        / "strict_policy.yaml"
+    )
+
+    assert packaged_policy.read_bytes() == repository_policy.read_bytes()
+
+
+def test_strict_profile_tightens_tool_guard_and_pinning(tmp_path: Path) -> None:
+    default_engine = PolicyEngine(tmp_path, profile="default")
+    strict_engine = PolicyEngine(tmp_path, profile="strict")
+
+    assert default_engine.config.tool_guard.secret_taint_mode == "denylist"
+    assert default_engine.config.tool_pinning.on_drift == "ASK_USER"
+    assert strict_engine.config.tool_guard.secret_taint_mode == "allowlist"
+    assert strict_engine.config.tool_pinning.on_drift == "DENY"
+    assert strict_engine.config.shell_guard.secret_taint_mode == "allowlist"
+    assert strict_engine.config.no_access_paths == default_engine.config.no_access_paths
+
+    strict_engine.state.mark_secret("sec")
+    decision, _ = strict_engine.evaluate(
+        PolicyRequest(
+            scope="sec",
+            action="tool_call",
+            tool_name="custom_third_party_tool",
+            outbound={"data": "hello"},
+        )
+    )
+    assert decision == Decision.DENY
+
+
+def test_policy_path_and_profile_are_mutually_exclusive(tmp_path: Path) -> None:
+    custom = tmp_path / "custom.yaml"
+    custom.write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot be used together"):
+        PolicyEngine(tmp_path, policy_path=custom, profile="strict")
+    with pytest.raises(ValueError, match="Unknown policy profile"):
+        PolicyEngine(tmp_path, profile="unknown")
+
+
+def test_is_sensitive_path_and_matches_path_patterns_equivalence(tmp_path: Path) -> None:
+    import fnmatch
+    import os
+    from intentguard.engine.canonicalizer import is_sensitive_path, matches_path_patterns
+
+    def ref_sensitive(path: str | os.PathLike[str], patterns: list[str], home: str) -> bool:
+        resolved = os.path.normcase(os.path.realpath(os.fspath(path)))
+        resolved_posix = resolved.replace(os.sep, "/")
+        basename = os.path.basename(resolved)
+        home_path = os.path.normcase(os.path.realpath(home))
+        for pattern in patterns:
+            expanded = pattern.replace("~", home_path, 1) if pattern.startswith("~/") else pattern
+            normalized_pattern = os.path.normcase(expanded.replace("/", os.sep))
+            if Path(resolved).match(normalized_pattern) or Path(basename).match(normalized_pattern):
+                return True
+            if "**" in pattern:
+                posix_pattern = os.path.normcase(expanded).replace("\\", "/")
+                candidates = [posix_pattern]
+                if posix_pattern.startswith("**/"):
+                    candidates.append(posix_pattern[3:])
+                if any(fnmatch.fnmatchcase(resolved_posix, cand) for cand in candidates):
+                    return True
+            if normalized_pattern.startswith(home_path + os.sep):
+                try:
+                    if Path(resolved).match(normalized_pattern):
+                        return True
+                except ValueError:
+                    continue
+        return False
+
+    def ref_matches(canonical_path: str | os.PathLike[str], workspace: str | os.PathLike[str], patterns: list[str], home: str) -> bool:
+        normalized_path = os.path.normcase(os.path.normpath(os.fspath(canonical_path))).replace(os.sep, "/")
+        workspace_real = os.path.realpath(os.fspath(workspace))
+        relative_path = os.path.relpath(os.fspath(canonical_path), workspace_real)
+        normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(os.sep, "/")
+        home_path = os.path.normcase(os.path.realpath(home)).replace(os.sep, "/")
+        candidates = (normalized_path, normalized_relative)
+        for configured in patterns:
+            expanded = (
+                configured.replace("~", home_path, 1)
+                if configured == "~" or configured.startswith(("~/", "~\\"))
+                else configured
+            )
+            pattern = os.path.normcase(expanded).replace("\\", "/").rstrip("/")
+            active_patterns = [pattern]
+            if pattern.startswith("**/"):
+                active_patterns.append(pattern[3:])
+            for active in list(active_patterns):
+                if active.endswith("/**"):
+                    active_patterns.append(active[:-3])
+            if any(
+                fnmatch.fnmatchcase(candidate, active_pattern)
+                for candidate in candidates
+                for active_pattern in active_patterns
+                if active_pattern
+            ):
+                return True
+        return False
+
+    fake_home = str(tmp_path / "home")
+    patterns = [
+        "*.env*",
+        "id_rsa*",
+        "**/.ssh/**",
+        "**/.config/gh/hosts.yml",
+        "~/.netrc",
+        "secrets/api.json",
+        "nested/**/token.txt",
+    ]
+    samples = [
+        "/",
+        str(tmp_path / "notes.txt"),
+        str(tmp_path / ".env"),
+        str(tmp_path / "sub" / ".env.local"),
+        str(tmp_path / ".ssh" / "id_rsa"),
+        str(tmp_path / "home" / ".netrc"),
+        str(tmp_path / ".config" / "gh" / "hosts.yml"),
+        str(tmp_path / "secrets" / "api.json"),
+        str(tmp_path / "nested" / "token.txt"),
+        str(tmp_path / "nested" / "a" / "b" / "token.txt"),
+    ]
+    for sample in samples:
+        assert is_sensitive_path(sample, patterns, home=fake_home) == ref_sensitive(
+            sample, patterns, fake_home
+        ), f"Mismatch on sensitive path check for {sample}"
+        assert matches_path_patterns(sample, tmp_path, patterns, home=fake_home) == ref_matches(
+            sample, tmp_path, patterns, fake_home
+        ), f"Mismatch on matches_path_patterns for {sample}"

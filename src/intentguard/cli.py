@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from intentguard.config_installer import install_config, uninstall_config
-from intentguard.engine.policy_engine import PolicyEngine
+from intentguard.engine.policy_engine import BUILTIN_PROFILES, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardServer, acquire_dashboard
 from intentguard.policy_cli import run_policy_check, run_policy_explain
@@ -102,6 +102,47 @@ def _audit_export_command(
     return 0
 
 
+def _session_reset_command(
+    database_path: Path,
+    *,
+    session_id: str | None = None,
+    reset_all: bool = False,
+    confirm: bool = False,
+    reason: str | None = None,
+    jsonl_sink_path: Path | None = None,
+) -> int:
+    if not confirm:
+        print(
+            "Refusing to reset session taint without --confirm. "
+            "Pass --confirm to explicitly acknowledge resetting taint and clearing shared canaries.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        if not database_path.is_file():
+            raise FileNotFoundError(
+                f"Audit database does not exist: {database_path}"
+            )
+        with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
+            result = database.reset_taint_session(
+                session_id=session_id,
+                reset_all=(reset_all or session_id is None),
+                reason=reason or "Human-initiated CLI session reset.",
+                actor="cli",
+            )
+    except (OSError, sqlite3.Error, ValueError) as error:
+        print(f"IntentGuard session reset failed: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"Session taint reset to {result['new_taint']} "
+        f"(scope={'ALL' if result['reset_all'] else result['session_id']}, "
+        f"previous={result['previous_taint']}, "
+        f"cleared_canaries={result['cleared_canaries']}, "
+        f"audit_id={result['audit_id']})."
+    )
+    return 0
+
+
 async def _run_wrap(
     target: list[str],
     workspace: Path,
@@ -111,7 +152,10 @@ async def _run_wrap(
     policy_path: Path | None = None,
     dashboard_connect_port: int | None = None,
     jsonl_sink_path: Path | None = None,
+    profile: str | None = None,
 ) -> int:
+    if policy_path is not None and profile is not None:
+        raise ValueError("--policy and --profile cannot be used together.")
     if dashboard_port is not None and dashboard_connect_port is not None:
         raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
     target_dashboard_port = (
@@ -134,6 +178,7 @@ async def _run_wrap(
             engine = PolicyEngine(
                 workspace,
                 policy_path=policy_path,
+                profile=profile,
                 audit_db_path=database_path,
                 audit_jsonl_path=jsonl_sink_path,
             )
@@ -174,7 +219,10 @@ async def _run_http_proxy(
     allowed_upstream: list[str] | None,
     dashboard_connect_port: int | None = None,
     jsonl_sink_path: Path | None = None,
+    profile: str | None = None,
 ) -> None:
+    if policy_path is not None and profile is not None:
+        raise ValueError("--policy and --profile cannot be used together.")
     if dashboard_port is not None and dashboard_connect_port is not None:
         raise ValueError("--dashboard and --dashboard-connect cannot be used together.")
     target_dashboard_port = (
@@ -197,6 +245,7 @@ async def _run_http_proxy(
             engine = PolicyEngine(
                 workspace,
                 policy_path=policy_path,
+                profile=profile,
                 audit_db_path=database_path,
                 audit_jsonl_path=jsonl_sink_path,
             )
@@ -259,10 +308,17 @@ def main(argv: list[str] | None = None) -> int:
             "--server-name",
             help="Readable name for this wrapped MCP server.",
         )
-        wrap_parser.add_argument(
+        wrap_policy = wrap_parser.add_mutually_exclusive_group()
+        wrap_policy.add_argument(
             "--policy",
             type=Path,
             help="Policy YAML file to load instead of the default policy.",
+        )
+        wrap_policy.add_argument(
+            "--profile",
+            choices=list(BUILTIN_PROFILES),
+            default=None,
+            help="Built-in policy profile to load (default or strict).",
         )
         wrap_parser.add_argument(
             "--db",
@@ -282,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(
                 "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
-                "[--server-name NAME] [--policy PATH] [--db PATH] [--audit-jsonl PATH] "
+                "[--server-name NAME] [--policy PATH | --profile PROFILE] [--db PATH] [--audit-jsonl PATH] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
             )
@@ -315,6 +371,8 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs: dict[str, object] = {}
             if wrap_options.policy is not None:
                 run_kwargs["policy_path"] = wrap_options.policy
+            if wrap_options.profile is not None:
+                run_kwargs["profile"] = wrap_options.profile
             if wrap_options.dashboard_connect is not None:
                 run_kwargs["dashboard_connect_port"] = wrap_options.dashboard_connect
             if wrap_options.audit_jsonl is not None:
@@ -396,7 +454,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Wrap stdio servers and configure remote MCP proxies.",
     )
     install_parser.add_argument("--config", type=Path, required=True)
-    install_parser.add_argument("--policy", type=Path)
+    install_policy = install_parser.add_mutually_exclusive_group()
+    install_policy.add_argument("--policy", type=Path)
+    install_policy.add_argument(
+        "--profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Built-in policy profile to load (default or strict).",
+    )
     install_parser.add_argument("--db", type=Path)
     install_parser.add_argument("--intentguard-bin", default="intentguard")
     install_parser.add_argument(
@@ -429,7 +494,14 @@ def main(argv: list[str] | None = None) -> int:
         metavar="HOST:PORT",
         help="Local listening address (default: 127.0.0.1:8766).",
     )
-    proxy_parser.add_argument("--policy", type=Path)
+    proxy_policy = proxy_parser.add_mutually_exclusive_group()
+    proxy_policy.add_argument("--policy", type=Path)
+    proxy_policy.add_argument(
+        "--profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Built-in policy profile to load (default or strict).",
+    )
     proxy_parser.add_argument(
         "--db",
         type=Path,
@@ -489,18 +561,32 @@ def main(argv: list[str] | None = None) -> int:
     policy_check_parser = policy_actions.add_parser(
         "check", help="Validate policy YAML syntax, schema, and hygiene warnings."
     )
-    policy_check_parser.add_argument(
+    policy_check_source = policy_check_parser.add_mutually_exclusive_group()
+    policy_check_source.add_argument(
         "--policy",
         type=Path,
         help="Policy YAML file to validate (defaults to packaged policy).",
     )
+    policy_check_source.add_argument(
+        "--profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Built-in policy profile to validate (default or strict).",
+    )
     policy_explain_parser = policy_actions.add_parser(
         "explain", help="Simulate a policy decision without starting any MCP server."
     )
-    policy_explain_parser.add_argument(
+    policy_explain_source = policy_explain_parser.add_mutually_exclusive_group()
+    policy_explain_source.add_argument(
         "--policy",
         type=Path,
         help="Policy YAML file to evaluate (defaults to packaged policy).",
+    )
+    policy_explain_source.add_argument(
+        "--profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Built-in policy profile to evaluate (default or strict).",
     )
     policy_explain_parser.add_argument(
         "--tool",
@@ -547,12 +633,64 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    session_parser = subparsers.add_parser(
+        "session", help="Manage local IntentGuard taint sessions (human-only)."
+    )
+    session_actions = session_parser.add_subparsers(dest="session_action", required=True)
+    session_reset_parser = session_actions.add_parser(
+        "reset",
+        help="Explicitly clear active session taint and shared canaries (human-only).",
+    )
+    session_reset_parser.add_argument(
+        "--db",
+        type=Path,
+        default=Path(".intentguard") / "audit.sqlite3",
+        help="SQLite audit database path.",
+    )
+    session_reset_parser.add_argument(
+        "--audit-jsonl",
+        type=Path,
+        default=None,
+        help="Optional JSONL file sink for recording the SESSION_RESET audit event.",
+    )
+    session_reset_scope = session_reset_parser.add_mutually_exclusive_group()
+    session_reset_scope.add_argument(
+        "--session-id",
+        default=None,
+        help="Specific session ID to mark as reset (shared taint/canaries also cleared).",
+    )
+    session_reset_scope.add_argument(
+        "--all",
+        action="store_true",
+        dest="reset_all",
+        help="Reset taint and clear shared canaries across the workspace (default).",
+    )
+    session_reset_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Required explicit human confirmation flag to perform the reset.",
+    )
+    session_reset_parser.add_argument(
+        "--reason",
+        default=None,
+        help="Optional operator reason recorded in the hash-chained audit log.",
+    )
     parsed = parser.parse_args(arguments)
+    if parsed.subcommand == "session":
+        return _session_reset_command(
+            parsed.db,
+            session_id=parsed.session_id,
+            reset_all=parsed.reset_all,
+            confirm=parsed.confirm,
+            reason=parsed.reason,
+            jsonl_sink_path=parsed.audit_jsonl,
+        )
     if parsed.subcommand == "policy":
         if parsed.policy_action == "check":
-            return run_policy_check(parsed.policy)
+            return run_policy_check(parsed.policy, profile=parsed.profile)
         return run_policy_explain(
             policy_path=parsed.policy,
+            profile=parsed.profile,
             tool_name=parsed.tool,
             action=parsed.action,
             args_json=parsed.args_json,
@@ -588,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
             changed = install_config(
                 parsed.config,
                 policy_path=parsed.policy,
+                profile=parsed.profile,
                 database_path=parsed.db,
                 intentguard_bin=parsed.intentguard_bin,
                 proxy_port=parsed.proxy_port,
@@ -627,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                     parsed.allowed_upstream,
                     dashboard_connect_port=parsed.dashboard_connect,
                     jsonl_sink_path=parsed.audit_jsonl,
+                    profile=parsed.profile,
                 )
             )
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:

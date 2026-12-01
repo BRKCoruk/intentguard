@@ -61,7 +61,32 @@ intentguard install --config path/to/mcp.json --policy policies/default_policy.y
 intentguard uninstall --config path/to/mcp.json
 ```
 
-All `install` flags: `--config PATH` (required), `--policy PATH`, `--db PATH`, `--intentguard-bin BIN` (default `intentguard`), `--proxy-port PORT` (default `8766`), `--dashboard [PORT]`.
+All `install` flags: `--config PATH` (required), `--policy PATH` or `--profile {default,strict}` (mutually exclusive), `--db PATH`, `--intentguard-bin BIN` (default `intentguard`), `--proxy-port PORT` (default `8766`), `--dashboard [PORT]`.
+
+## Human-Only Session Taint Reset (`session reset` & Dashboard)
+
+While `SECRET_TAINT` can **never** be declassified via `Approve & Declassify` during tool execution, long-running multi-server developer workspaces sometimes need an explicit human recovery step once secrets have been rotated or cleared from context without waiting 30 minutes (`cross_server_taint.ttl_seconds`) or deleting the audit database.
+
+- **Strict non-bypass guarantee:**
+  - `Approve & Declassify` remains strictly disabled and rejected (`403` / `PermissionError`) for any `SECRET_TAINT` approval.
+  - No MCP `tools/call` or JSON-RPC message can ever invoke or trigger a session reset.
+- **CLI recovery (`intentguard session reset`):**
+  ```console
+  intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
+  intentguard session reset --db .intentguard/audit.sqlite3 --session-id <SESSION_ID> --confirm --audit-jsonl .intentguard/siem.jsonl --reason "Workspace secrets cleared"
+  ```
+  Requires `--confirm` (exits with status `2` otherwise), clears `shared_taint` back to `CLEAN` and purges `shared_canaries`, records an immutable `SESSION_RESET` row in `audit_logs`, `session_resets`, `tool_activity`, and `--audit-jsonl` (keeping the SHA-256 hash chain valid under `intentguard audit verify`), and signals running `wrap`/`proxy` interceptors to reset their local session state and canary stores on their next request.
+- **Web HITL Dashboard recovery (`POST /api/session/reset`):**
+  The **Active Sessions** panel exposes a two-step confirmed **Reset Taint Session** button backed by `POST /api/session/reset` (`confirm: true`), enforced by `Host`, `Origin`, and `X-IntentGuard-Token` / `Authorization: Bearer` authentication (`hmac.compare_digest`). Resets are audited identically as `SESSION_RESET` events.
+
+## SQLite WAL Concurrency
+
+File-backed `AuditDB` connections automatically configure:
+- `PRAGMA journal_mode = WAL`
+- `PRAGMA synchronous = NORMAL`
+- `PRAGMA busy_timeout = 5000`
+
+This allows concurrent `intentguard wrap`, `intentguard proxy`, `intentguard dashboard`, and `intentguard session reset` processes sharing `.intentguard/audit.sqlite3` to append hash-chained audit rows and sync cross-server taint safely without `database is locked` errors or excessive per-commit `fsync` overhead.
 
 ## Hash-Chained Audit Verification (`audit` & `audit verify`)
 

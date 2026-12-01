@@ -2,7 +2,23 @@
 
 Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izler.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-01
+
+### Added
+- **Built-in `strict` policy profile (`--profile default|strict`):** Added byte-identical `policies/strict_policy.yaml` and `src/intentguard/policies/strict_policy.yaml` (`tool_guard.secret_taint_mode: allowlist`, `tool_pinning.on_drift: DENY`) selectable across `wrap`, `proxy`, `install`, `policy check`, and `policy explain` (mutually exclusive with `--policy`), with parity verification in tests, CI, and wheel packaging.
+- **Audited human-only session taint reset:** Added `intentguard session reset [--db PATH] [--session-id ID | --all] --confirm` and a two-step confirmed Web HITL Dashboard **Reset Taint Session** control backed by authenticated `POST /api/session/reset`. Clears persisted `shared_taint` and `shared_canaries`, propagates cleanly to active interceptors, and records a hash-chained `SESSION_RESET` entry (plus JSONL SIEM sink output) while keeping `Approve & Declassify` strictly blocked on `SECRET_TAINT` and unreachable by MCP tools.
+- **Zero-network benchmark & red-team security evaluation suite (`benchmarks/`):** Added `benchmarks/run_benchmarks.py` (deterministic `min`/`p50`/`p95`/`p99`/`req/sec` latency runner across `PolicyEngine`, `CanaryStore`, `ShellGuard`, and end-to-end `MCPInterceptor` + SQLite `AuditDB`), `benchmarks/security_matrix.py` (**`30/30` attacks blocked**, **`0.00%` false positives** across 8 benign controls), `tests/test_benchmarks.py`, and `docs/benchmarks.md`.
+
+### Security
+- **Pre-release adversarial red-team audit fixes:**
+  - Guarded embedded `\x00` / `%00` paths and `file://` URIs in `canonicalizer.py` and `PolicyEngine._is_no_access_path()` to return fail-closed `DENY` / `-32001` instead of raising `ValueError`.
+  - Enforced full workspace-escape, `sensitive_file_patterns`, `SECRET_TAINT`, `external_network_tools`, and `allowed_domains` rules on `resources/subscribe` (`file://` and `http(s)://` URIs).
+  - Hardened in-flight session reset concurrency by syncing human resets in `MCPInterceptor.handle_server_message()` and advancing `_seen_reset_id` after response taint/canary registration.
+  - Normalized mixed backslash `\` separators across `matches_path_patterns()` and `is_sensitive_path()` and hardened `PolicyEngine._no_access_cache_key` with `workspace` and `USERPROFILE`.
+  - Blocked two-positional `uniq INPUT OUTPUT` file writes in `shell_guard` under `SECRET_TAINT` allowlist mode.
+
+### Performance & Concurrency
+- **Sub-millisecond end-to-end interception (`~5.2×` speedup) & SQLite WAL tuning:** Pre-compiled LRU regex matchers in `canonicalizer.py`, eliminated redundant per-request path canonicalizations in `PolicyEngine` and `MCPInterceptor`, and enabled `PRAGMA synchronous = NORMAL` alongside `journal_mode = WAL` and `busy_timeout = 5000` in `AuditDB`—reducing `clean_allow_e2e` latency from `4.55 ms` to `0.87 ms` p50 (`1.00 ms` p99, `1,139 req/s`) while preserving full hash-chain durability under multi-process concurrency.
 
 ## [0.5.1] - 2026-12-01
 

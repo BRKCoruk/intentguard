@@ -1568,7 +1568,7 @@ def test_dashboard_html_loads_from_installed_wheel_layout(tmp_path: Path) -> Non
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     package_data_globs = pyproject["tool"]["setuptools"]["package-data"]["intentguard"]
 
-    wheel_path = tmp_path / "intentguard_mcp-0.5.1-py3-none-any.whl"
+    wheel_path = tmp_path / "intentguard_mcp-0.6.0-py3-none-any.whl"
     added: set[str] = set()
     with zipfile.ZipFile(wheel_path, "w") as wheel_zip:
         for py_file in sorted(pkg_root.rglob("*.py")):
@@ -1590,6 +1590,7 @@ def test_dashboard_html_loads_from_installed_wheel_layout(tmp_path: Path) -> Non
         names = set(wheel_zip.namelist())
         assert "intentguard/hitl/static/dashboard.html" in names
         assert "intentguard/policies/default_policy.yaml" in names
+        assert "intentguard/policies/strict_policy.yaml" in names
         site_packages = tmp_path / "site-packages"
         wheel_zip.extractall(site_packages)
 
@@ -1906,3 +1907,173 @@ def test_dashboard_i18n_en_and_tr_dictionaries_have_complete_key_parity() -> Non
     assert referenced_keys <= en_keys
     assert "Declassify locked (SECRET_TAINT)" in en_block
     assert "Declassify kilitli (SECRET_TAINT)" in tr_block
+
+
+def test_dashboard_session_reset_endpoint_auth_and_live_propagation(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "dashboard-reset.sqlite3"
+    sink_path = tmp_path / "dashboard-reset.jsonl"
+    secret = "B7xK9mQ2vP4zR8nT1wY6cD3fG5hJ0lS"
+    (tmp_path / ".env").write_text(f"API_SECRET={secret}\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("clean note\n", encoding="utf-8")
+
+    with AuditDB(db_path, jsonl_sink_path=sink_path) as database:
+        engine = PolicyEngine(tmp_path, audit_db_path=db_path)
+        provenance = ProvenanceTracker(tmp_path, database)
+        interceptor = MCPInterceptor(
+            engine,
+            tmp_path,
+            database,
+            provenance,
+            scope="live-sess",
+            server_name="filesystem",
+        )
+        # Put session into SECRET_TAINT with a strong canary
+        engine.state.mark_secret("live-sess", "Sensitive .env read.")
+        engine.canaries.extract_structured(f"API_SECRET={secret}\n", filename=".env")
+        database.upsert_shared_taint(
+            "SECRET_TAINT",
+            "filesystem",
+            "read_file",
+            ".env",
+            "Sensitive file read.",
+        )
+        database.upsert_shared_canaries(
+            engine.canaries.export_strong_hashes(database.get_canary_salt()),
+            origin_server="filesystem",
+        )
+
+        # Outbound call carrying canary is denied before reset
+        fwd, rej = asyncio.run(
+            interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "write_file", "arguments": {"path": "out.txt", "content": secret}},
+                }
+            )
+        )
+        assert fwd is None and rej is not None
+
+        # Any MCP tool or JSON-RPC method mentioning reset must NOT reset taint or canaries
+        asyncio.run(
+            interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "session_reset", "arguments": {"confirm": True}},
+                }
+            )
+        )
+        asyncio.run(
+            interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "session/reset",
+                    "params": {"confirm": True},
+                }
+            )
+        )
+        assert engine.state.get_state("live-sess") == TaintState.SECRET_TAINT
+        assert database.get_active_shared_taint().taint_level == "SECRET_TAINT"
+        assert len(database.get_active_shared_canary_hashes()) > 0
+
+        hub = DashboardHub(db_path, port=8765, jsonl_sink_path=sink_path)
+        hub._sessions["live-sess"] = "SECRET_TAINT"
+        app = dashboard_module.create_dashboard_app(hub)
+
+        async def scenario() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8765"
+            ) as client:
+                headers = {"X-IntentGuard-Token": hub.csrf_token}
+
+                # DECLASSIFY approval still strictly rejected under SECRET_TAINT
+                created = await client.post(
+                    "/api/approvals",
+                    headers=headers,
+                    json={
+                        "approval_id": "approval-sec-reset-check",
+                        "session_id": "live-sess",
+                        "tool_name": "fetch",
+                        "arguments": {"url": "https://example.invalid"},
+                        "taint_state": "SECRET_TAINT",
+                        "reason": "Blocked under SECRET_TAINT.",
+                        "timeout_sec": 5,
+                    },
+                )
+                assert created.status_code == 202
+                pending = (await client.get("/api/approvals", headers=headers)).json()["approvals"][0]
+                declass_resp = await client.post(
+                    "/api/approvals/approval-sec-reset-check/decision",
+                    headers=headers,
+                    json={"decision": "DECLASSIFY", "request_hash": pending["request_hash"]},
+                )
+                assert declass_resp.status_code == 403
+
+                # Auth, Host, Origin, and confirm enforcement on /api/session/reset
+                unauth = await client.post("/api/session/reset", json={"confirm": True})
+                assert unauth.status_code == 403
+
+                bad_host = await client.post(
+                    "/api/session/reset",
+                    headers={**headers, "Host": "evil.example"},
+                    json={"confirm": True},
+                )
+                assert bad_host.status_code == 403
+
+                bad_origin = await client.post(
+                    "/api/session/reset",
+                    headers={**headers, "Origin": "https://evil.example"},
+                    json={"confirm": True},
+                )
+                assert bad_origin.status_code == 403
+
+                unconfirmed = await client.post(
+                    "/api/session/reset",
+                    headers=headers,
+                    json={"confirm": False, "reset_all": True},
+                )
+                assert unconfirmed.status_code == 400
+
+                # Valid authenticated + confirmed human reset succeeds
+                ok = await client.post(
+                    "/api/session/reset",
+                    headers={
+                        "Authorization": f"Bearer {hub.csrf_token}",
+                        "Origin": "http://127.0.0.1:8765",
+                    },
+                    json={"confirm": True, "reset_all": True, "reason": "Dashboard reset"},
+                )
+                assert ok.status_code == 200
+                body = ok.json()
+                assert body["status"] == "reset"
+                assert body["previous_taint"] == "SECRET_TAINT"
+                assert body["new_taint"] == "CLEAN"
+                assert hub._sessions["live-sess"] == "CLEAN"
+
+        asyncio.run(scenario())
+
+        # Live Interceptor automatically syncs the human reset on its next message
+        # (Use write_file in CLEAN state — would trigger ASK_USER if still UNTRUSTED_INPUT, or DENY if canary existed)
+        fwd_after, rej_after = asyncio.run(
+            interceptor.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "write_file",
+                        "arguments": {"path": "out.txt", "content": secret},
+                    },
+                }
+            )
+        )
+        assert fwd_after is not None and rej_after is None
+        assert engine.state.get_state("live-sess") == TaintState.CLEAN
+        assert database.verify_audit_chain()["valid"] is True

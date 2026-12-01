@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import os
 import re
 from collections.abc import Mapping
@@ -38,9 +39,20 @@ def canonicalize_path(path: str | os.PathLike[str], workspace: str | os.PathLike
     """Resolve a path and reject targets outside the canonical workspace."""
     original = os.fspath(path)
     workspace_real = os.path.realpath(os.fspath(workspace))
+    if "\x00" in original:
+        return PathResolution(
+            original_path=original,
+            canonical_path=original,
+            workspace_path=workspace_real,
+            is_symlink=False,
+            escapes_workspace=True,
+            allowed=False,
+            reason="Path contains an embedded null byte.",
+        )
     candidate = original if os.path.isabs(original) else os.path.join(workspace_real, original)
     candidate_real = os.path.realpath(candidate)
-    has_symlink = _contains_symlink(os.path.abspath(candidate))
+    abs_candidate = os.path.abspath(candidate)
+    has_symlink = False if candidate_real == abs_candidate else _contains_symlink(abs_candidate)
 
     try:
         inside_workspace = os.path.commonpath(
@@ -69,56 +81,111 @@ def canonicalize_path(path: str | os.PathLike[str], workspace: str | os.PathLike
     )
 
 
-def is_sensitive_path(path: str | os.PathLike[str], patterns: list[str], home: str | None = None) -> bool:
-    """Match configured sensitive patterns against a canonical path and its basename."""
-    resolved = os.path.normcase(os.path.realpath(os.fspath(path)))
-    resolved_posix = resolved.replace(os.sep, "/")
-    basename = os.path.basename(resolved)
-    home_path = os.path.normcase(os.path.realpath(home or str(Path.home())))
+@functools.lru_cache(maxsize=64)
+def _compile_sensitive_patterns(
+    patterns: tuple[str, ...], home_path: str
+) -> tuple[
+    re.Pattern[str] | None,
+    re.Pattern[str] | None,
+    tuple[tuple[str, tuple[str, ...] | None], ...],
+]:
+    """Pre-compile basename and **/ glob patterns for fast path matching."""
+    basename_regexes: list[str] = []
+    doublestar_regexes: list[str] = []
+    fallback: list[tuple[str, tuple[str, ...] | None]] = []
 
     for pattern in patterns:
+        if not pattern:
+            continue
         expanded = pattern.replace("~", home_path, 1) if pattern.startswith("~/") else pattern
         normalized_pattern = os.path.normcase(expanded.replace("/", os.sep))
-        if Path(resolved).match(normalized_pattern) or Path(basename).match(normalized_pattern):
-            return True
+        if (
+            "**" not in pattern
+            and "/" not in normalized_pattern
+            and "\\" not in normalized_pattern
+            and not normalized_pattern.startswith(home_path + os.sep)
+        ):
+            basename_regexes.append(f"(?:{fnmatch.translate(normalized_pattern)})")
+            continue
+
         if "**" in pattern:
             posix_pattern = os.path.normcase(expanded).replace("\\", "/")
             candidates = [posix_pattern]
             if posix_pattern.startswith("**/"):
                 candidates.append(posix_pattern[3:])
-            if any(fnmatch.fnmatchcase(resolved_posix, cand) for cand in candidates):
-                return True
-        if normalized_pattern.startswith(home_path + os.sep):
+            inner = posix_pattern[3:] if posix_pattern.startswith("**/") else posix_pattern
+            inner = inner[:-3] if inner.endswith("/**") else inner
+            if (
+                posix_pattern.startswith("**/")
+                and "**" not in inner
+                and not normalized_pattern.startswith(home_path + os.sep)
+            ):
+                for cand in candidates:
+                    doublestar_regexes.append(f"(?:{fnmatch.translate(cand)})")
+                continue
+            fallback.append((normalized_pattern, tuple(candidates)))
+            continue
+
+        fallback.append((normalized_pattern, None))
+
+    basename_re = re.compile("|".join(basename_regexes)) if basename_regexes else None
+    doublestar_re = re.compile("|".join(doublestar_regexes)) if doublestar_regexes else None
+    return basename_re, doublestar_re, tuple(fallback)
+
+
+def is_sensitive_path(
+    path: str | os.PathLike[str],
+    patterns: list[str],
+    home: str | None = None,
+    *,
+    is_canonical: bool = False,
+) -> bool:
+    """Match configured sensitive patterns against a canonical path and its basename."""
+    raw_path = os.fspath(path)
+    if "\x00" in raw_path:
+        sanitized = raw_path.replace("\x00", "")
+        resolved = os.path.normcase(sanitized)
+    else:
+        resolved = os.path.normcase(raw_path if is_canonical else os.path.realpath(raw_path))
+    resolved_posix = resolved.replace(os.sep, "/").replace("\\", "/")
+    basename = resolved_posix.rsplit("/", 1)[-1]
+    home_path = os.path.normcase(os.path.realpath(home or str(Path.home())))
+
+    basename_re, doublestar_re, fallback = _compile_sensitive_patterns(
+        tuple(patterns), home_path
+    )
+    if basename and basename_re is not None and basename_re.match(basename) is not None:
+        return True
+    if doublestar_re is not None and doublestar_re.match(resolved_posix) is not None:
+        return True
+    if not fallback:
+        return False
+
+    resolved_path = Path(resolved)
+    basename_path = Path(basename)
+    home_prefix = home_path + os.sep
+    for normalized_pattern, posix_candidates in fallback:
+        if resolved_path.match(normalized_pattern) or basename_path.match(normalized_pattern):
+            return True
+        if posix_candidates is not None and any(
+            fnmatch.fnmatchcase(resolved_posix, cand) for cand in posix_candidates
+        ):
+            return True
+        if normalized_pattern.startswith(home_prefix):
             try:
-                if Path(resolved).match(normalized_pattern):
+                if resolved_path.match(normalized_pattern):
                     return True
             except ValueError:
                 continue
     return False
 
 
-def matches_path_patterns(
-    canonical_path: str | os.PathLike[str],
-    workspace: str | os.PathLike[str],
-    patterns: list[str],
-    home: str | None = None,
-) -> bool:
-    """Match configured globs against a canonical path or its workspace-relative path."""
-    normalized_path = os.path.normcase(os.path.normpath(os.fspath(canonical_path))).replace(
-        os.sep, "/"
-    )
-    workspace_real = os.path.realpath(os.fspath(workspace))
-    try:
-        relative_path = os.path.relpath(os.fspath(canonical_path), workspace_real)
-    except ValueError:
-        relative_path = os.fspath(canonical_path)
-    normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(
-        os.sep, "/"
-    )
-    home_path = os.path.normcase(
-        os.path.realpath(home or str(Path.home()))
-    ).replace(os.sep, "/")
-    candidates = (normalized_path, normalized_relative)
+@functools.lru_cache(maxsize=64)
+def _compile_path_patterns(
+    patterns: tuple[str, ...], home_path: str
+) -> re.Pattern[str] | None:
+    """Pre-compile normalized path/workspace glob patterns into one regex."""
+    regexes: list[str] = []
     for configured in patterns:
         expanded = (
             configured.replace("~", home_path, 1)
@@ -132,14 +199,45 @@ def matches_path_patterns(
         for active in list(active_patterns):
             if active.endswith("/**"):
                 active_patterns.append(active[:-3])
-        if any(
-            fnmatch.fnmatchcase(candidate, active_pattern)
-            for candidate in candidates
-            for active_pattern in active_patterns
-            if active_pattern
-        ):
-            return True
-    return False
+        for active_pattern in active_patterns:
+            if active_pattern:
+                regexes.append(f"(?:{fnmatch.translate(active_pattern)})")
+    if not regexes:
+        return None
+    return re.compile("|".join(regexes))
+
+
+def matches_path_patterns(
+    canonical_path: str | os.PathLike[str],
+    workspace: str | os.PathLike[str],
+    patterns: list[str],
+    home: str | None = None,
+) -> bool:
+    """Match configured globs against a canonical path or its workspace-relative path."""
+    home_path = os.path.normcase(
+        os.path.realpath(home or str(Path.home()))
+    ).replace(os.sep, "/")
+    compiled = _compile_path_patterns(tuple(patterns), home_path)
+    if compiled is None:
+        return False
+    normalized_path = (
+        os.path.normcase(os.path.normpath(os.fspath(canonical_path)))
+        .replace(os.sep, "/")
+        .replace("\\", "/")
+    )
+    if compiled.match(normalized_path) is not None:
+        return True
+    workspace_real = os.path.realpath(os.fspath(workspace))
+    try:
+        relative_path = os.path.relpath(os.fspath(canonical_path), workspace_real)
+    except ValueError:
+        relative_path = os.fspath(canonical_path)
+    normalized_relative = (
+        os.path.normcase(os.path.normpath(relative_path))
+        .replace(os.sep, "/")
+        .replace("\\", "/")
+    )
+    return compiled.match(normalized_relative) is not None
 
 
 def file_uri_to_path(uri: str) -> str | None:
@@ -148,6 +246,8 @@ def file_uri_to_path(uri: str) -> str | None:
     if parsed.scheme.lower() != "file":
         return None
     result_path = unquote(parsed.path)
+    if "\x00" in result_path:
+        return None
     if (
         os.name == "nt"
         and len(result_path) > 2

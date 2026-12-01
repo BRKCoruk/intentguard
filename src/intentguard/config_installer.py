@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from intentguard.engine.policy_engine import BUILTIN_PROFILES
+
 
 _SERVER_COLLECTIONS = ("mcpServers", "servers")
 
@@ -16,6 +18,7 @@ def install_config(
     config_path: str | Path,
     *,
     policy_path: str | Path | None = None,
+    profile: str | None = None,
     database_path: str | Path | None = None,
     intentguard_bin: str = "intentguard",
     proxy_port: int = 8766,
@@ -24,6 +27,12 @@ def install_config(
 ) -> int:
     """Wrap stdio servers and route remote HTTP servers through local proxies."""
     path = Path(config_path)
+    if policy_path is not None and profile is not None:
+        raise ValueError("--policy and --profile cannot be used together.")
+    if profile is not None and profile not in BUILTIN_PROFILES:
+        raise ValueError(
+            f"Unknown policy profile {profile!r}. Choose from: {', '.join(BUILTIN_PROFILES)}."
+        )
     if not intentguard_bin:
         raise ValueError("The IntentGuard executable command cannot be empty.")
     if not 0 < proxy_port < 65536:
@@ -78,6 +87,8 @@ def install_config(
                     wrapper_args.extend(["--dashboard", str(dashboard_port)])
                 if policy_path is not None:
                     wrapper_args.extend(["--policy", str(policy_path)])
+                elif profile is not None:
+                    wrapper_args.extend(["--profile", profile])
                 if database_path is not None:
                     wrapper_args.extend(["--db", str(database_path)])
                 wrapper_args.extend(["--", command, *old_args])
@@ -113,6 +124,7 @@ def install_config(
                                 database_path,
                                 original_endpoint[1],
                                 dashboard_port=dashboard_port,
+                                profile=profile,
                             )
                         )
                 continue
@@ -138,6 +150,7 @@ def install_config(
                         database_path,
                         hostname,
                         dashboard_port=dashboard_port,
+                        profile=profile,
                     )
                 )
             changed += 1
@@ -329,6 +342,7 @@ def _proxy_command(
     allowed_host: str | None = None,
     *,
     dashboard_port: int | None = None,
+    profile: str | None = None,
 ) -> str:
     quoted_target = '"' + target_url.replace('"', '\\"') + '"'
     command = (
@@ -341,6 +355,8 @@ def _proxy_command(
         command += f" --dashboard {dashboard_port}"
     if policy_path is not None:
         command += f' --policy "{policy_path}"'
+    elif profile is not None:
+        command += f" --profile {profile}"
     if database_path is not None:
         command += f' --db "{database_path}"'
     return command

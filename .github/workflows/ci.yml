@@ -18,9 +18,9 @@ jobs:
       - name: Verify policy file parity
         run: >-
           python -c "from pathlib import Path;
-          assert Path('policies/default_policy.yaml').read_bytes()
-          == Path('src/intentguard/policies/default_policy.yaml').read_bytes(),
-          'default_policy.yaml copies differ'"
+          [assert_msg := f'{name} copies differ' for name in ('default_policy.yaml', 'strict_policy.yaml')
+          if Path('policies', name).read_bytes() != Path('src/intentguard/policies', name).read_bytes()] and
+          (_ for _ in ()).throw(AssertionError('Policy copies differ'))"
       - name: Bytecode syntax check
         run: python -m compileall -q src tests
       - name: Install dev static analysis tools
@@ -58,9 +58,9 @@ jobs:
       - name: Verify policy file parity
         run: >-
           python -c "from pathlib import Path;
-          assert Path('policies/default_policy.yaml').read_bytes()
-          == Path('src/intentguard/policies/default_policy.yaml').read_bytes(),
-          'default_policy.yaml copies differ'"
+          [assert_msg := f'{name} copies differ' for name in ('default_policy.yaml', 'strict_policy.yaml')
+          if Path('policies', name).read_bytes() != Path('src/intentguard/policies', name).read_bytes()] and
+          (_ for _ in ()).throw(AssertionError('Policy copies differ'))"
       - name: Install test dependencies
         run: python -m pip install -e ".[test]"
       - name: Run tests

@@ -242,3 +242,49 @@ def test_install_rejects_dashboard_port_conflicting_with_existing_proxy(
     assert install_config(config_path, proxy_port=8765) == 1
     with pytest.raises(ValueError, match="conflicts with --dashboard 8765"):
         install_config(config_path, dashboard_port=8765, proxy_commands=[])
+
+
+def test_install_config_supports_strict_profile_and_rejects_policy_combo(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "mcp-config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "filesystem": {"command": "node", "args": ["server.js"]},
+                    "remote": {"type": "http", "url": "https://mcp.example.test/mcp"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="cannot be used together"):
+        install_config(
+            config_path,
+            policy_path="policies/default_policy.yaml",
+            profile="strict",
+        )
+
+    proxy_commands: list[str] = []
+    changed = install_config(
+        config_path,
+        profile="strict",
+        proxy_commands=proxy_commands,
+        intentguard_bin="ig",
+    )
+    assert changed == 2
+    installed = json.loads(config_path.read_text(encoding="utf-8"))
+    assert installed["mcpServers"]["filesystem"]["args"] == [
+        "wrap",
+        "--server-name",
+        "filesystem",
+        "--profile",
+        "strict",
+        "--",
+        "node",
+        "server.js",
+    ]
+    assert len(proxy_commands) == 1
+    assert "--profile strict" in proxy_commands[0]

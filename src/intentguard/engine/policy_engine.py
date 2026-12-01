@@ -507,6 +507,28 @@ class PolicyRequest(BaseModel):
     server_name: str | None = None
 
 
+BUILTIN_PROFILES: tuple[str, ...] = ("default", "strict")
+
+
+def resolve_policy_path(
+    policy_path: str | Path | None = None,
+    profile: str | None = None,
+) -> Path:
+    """Resolve the active policy YAML file from --policy or --profile."""
+    if policy_path is not None and profile is not None:
+        raise ValueError("--policy and --profile cannot be used together.")
+    if profile is not None:
+        if profile not in BUILTIN_PROFILES:
+            raise ValueError(
+                f"Unknown policy profile {profile!r}. Choose from: {', '.join(BUILTIN_PROFILES)}."
+            )
+        return Path(__file__).resolve().parents[1] / "policies" / f"{profile}_policy.yaml"
+    if policy_path is not None:
+        selected = Path(policy_path)
+        return selected if selected.is_absolute() else Path.cwd() / selected
+    return Path(__file__).resolve().parents[1] / "policies" / "default_policy.yaml"
+
+
 class PolicyEngine:
     def __init__(
         self,
@@ -516,6 +538,8 @@ class PolicyEngine:
         audit_db_path: str | Path | None = None,
         provenance: ProvenanceTracker | None = None,
         audit_jsonl_path: str | Path | None = None,
+        *,
+        profile: str | None = None,
     ) -> None:
         self.workspace = Path(workspace)
         self.provenance = provenance
@@ -533,19 +557,10 @@ class PolicyEngine:
             )
         else:
             self._audit_jsonl_path = None
-        if config is not None and policy_path is not None:
-            raise ValueError("Provide either config or policy_path, not both.")
+        if config is not None and (policy_path is not None or profile is not None):
+            raise ValueError("Provide either config or policy_path/profile, not both.")
         if config is None:
-            if policy_path is not None:
-                selected_policy = Path(policy_path)
-                if not selected_policy.is_absolute():
-                    selected_policy = Path.cwd() / selected_policy
-            else:
-                selected_policy = (
-                    Path(__file__).resolve().parents[1]
-                    / "policies"
-                    / "default_policy.yaml"
-                )
+            selected_policy = resolve_policy_path(policy_path, profile)
             with selected_policy.open("r", encoding="utf-8") as policy_file:
                 loaded = yaml.safe_load(policy_file) or {}
             config = PolicyConfig.model_validate(loaded)
@@ -567,6 +582,8 @@ class PolicyEngine:
         self.canaries = CanaryStore()
         self.last_decision_metadata: dict[str, object] | None = None
         self.last_matched_rule: str | None = None
+        self._no_access_cache_key: tuple[object, ...] | None = None
+        self._no_access_patterns_cache: list[str] | None = None
 
     def _get_server_override(
         self, server_name: str | None
@@ -1033,43 +1050,50 @@ class PolicyEngine:
         destructive_hint = self._annotation_bool(annotations, "destructiveHint") is True
         read_only_hint = self._annotation_bool(annotations, "readOnlyHint") is True
 
+        path_result = None
         if request.path is not None:
             path_result = canonicalize_path(
                 os.path.expanduser(request.path), self.workspace
             )
-            if self._is_no_access_path(path_result.canonical_path):
+            if self._is_no_access_path(path_result.canonical_path, is_canonical=True):
                 self.last_matched_rule = "no_access_paths"
                 return Decision.DENY, "Target path is restricted by no-access policy."
             if self.config.deny_workspace_escape and not path_result.allowed:
                 self.last_matched_rule = "deny_workspace_escape"
                 return Decision.DENY, path_result.reason
             if request.action in {"write_file", "edit_file", "move_file", "delete_file"} and (
-                self._is_protected_path(path_result.canonical_path)
+                self._is_protected_path(path_result.canonical_path, is_canonical=True)
             ):
                 self.last_matched_rule = "protected_paths"
                 return Decision.DENY, "Target path is protected by policy."
 
         if isinstance(request.outbound, Mapping):
             for candidate in extract_paths_from_arguments(request.outbound):
-                candidate_result = canonicalize_path(
-                    os.path.expanduser(candidate), self.workspace
-                )
-                if self._is_no_access_path(candidate_result.canonical_path):
+                if request.path is not None and candidate == request.path and path_result is not None:
+                    candidate_canon = path_result.canonical_path
+                else:
+                    candidate_canon = canonicalize_path(
+                        os.path.expanduser(candidate), self.workspace
+                    ).canonical_path
+                if self._is_no_access_path(candidate_canon, is_canonical=True):
                     self.last_matched_rule = "no_access_paths"
                     return Decision.DENY, "Target path is restricted by no-access policy."
 
-        if request.path is not None and request.action == "read_file" and is_sensitive_path(
-            canonicalize_path(os.path.expanduser(request.path), self.workspace).canonical_path,
-            active_config.sensitive_file_patterns,
+        if (
+            path_result is not None
+            and request.action == "read_file"
+            and is_sensitive_path(
+                path_result.canonical_path,
+                active_config.sensitive_file_patterns,
+                is_canonical=True,
+            )
         ):
             self.last_matched_rule = "sensitive_file_patterns"
             if request.content is not None:
                 self.canaries.extract(request.content)
                 self.canaries.extract_structured(
                     request.content,
-                    filename=canonicalize_path(
-                        os.path.expanduser(request.path), self.workspace
-                    ).canonical_path,
+                    filename=path_result.canonical_path,
                 )
             self.state.mark_secret(request.scope)
             if open_world_hint and state != TaintState.CLEAN:
@@ -1281,19 +1305,21 @@ class PolicyEngine:
         self.last_matched_rule = "default_allow"
         return Decision.ALLOW, "No policy rule blocked this request."
 
-    def _is_no_access_path(self, path: str) -> bool:
-        if (
-            self._active_policy_path is not None
-            and os.path.normcase(os.path.realpath(path))
-            == os.path.normcase(os.fspath(self._active_policy_path))
-        ):
-            return True
-        if (
-            self._audit_jsonl_path is not None
-            and os.path.normcase(os.path.realpath(path))
-            == os.path.normcase(os.fspath(self._audit_jsonl_path))
-        ):
-            return True
+    def _no_access_patterns(self) -> list[str]:
+        home_str = str(Path.home())
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        userprofile = os.environ.get("USERPROFILE", "")
+        key = (
+            os.fspath(self.workspace),
+            home_str,
+            xdg_runtime,
+            userprofile,
+            self._audit_db_path,
+            self._audit_jsonl_path,
+            tuple(self.config.no_access_paths),
+        )
+        if self._no_access_patterns_cache is not None and self._no_access_cache_key == key:
+            return self._no_access_patterns_cache
         runtime_root = os.fspath(dashboard_runtime_root())
         token_dir = os.fspath(dashboard_token_dir(self.workspace, self._audit_db_path))
         home_run = os.path.realpath(os.fspath(Path.home() / ".intentguard" / "run"))
@@ -1309,25 +1335,49 @@ class PolicyEngine:
             )
         if self._audit_jsonl_path is not None:
             dynamic_patterns.append(os.fspath(self._audit_jsonl_path))
+        combined = [*self.config.no_access_paths, *dynamic_patterns]
+        self._no_access_cache_key = key
+        self._no_access_patterns_cache = combined
+        return combined
+
+    def _is_no_access_path(self, path: str, *, is_canonical: bool = False) -> bool:
+        if "\x00" in path:
+            return True
+        resolved_norm: str | None = None
+        if self._active_policy_path is not None or self._audit_jsonl_path is not None:
+            resolved_norm = os.path.normcase(path if is_canonical else os.path.realpath(path))
+        if (
+            self._active_policy_path is not None
+            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path))
+        ):
+            return True
+        if (
+            self._audit_jsonl_path is not None
+            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path))
+        ):
+            return True
         return matches_path_patterns(
             path,
             self.workspace,
-            [*self.config.no_access_paths, *dynamic_patterns],
+            self._no_access_patterns(),
         )
 
-    def _is_protected_path(self, path: str) -> bool:
+    def _is_protected_path(self, path: str, *, is_canonical: bool = False) -> bool:
+        if "\x00" in path:
+            return True
         if matches_path_patterns(path, self.workspace, self.config.protected_paths):
             return True
+        resolved_norm: str | None = None
+        if self._active_policy_path is not None or self._audit_jsonl_path is not None:
+            resolved_norm = os.path.normcase(path if is_canonical else os.path.realpath(path))
         if (
             self._active_policy_path is not None
-            and os.path.normcase(os.path.realpath(path))
-            == os.path.normcase(os.fspath(self._active_policy_path))
+            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path))
         ):
             return True
         return (
             self._audit_jsonl_path is not None
-            and os.path.normcase(os.path.realpath(path))
-            == os.path.normcase(os.fspath(self._audit_jsonl_path))
+            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path))
         )
 
     def _shell_command_context(
@@ -1501,6 +1551,7 @@ class PolicyEngine:
         targets = [
             workspace_real / "policies",
             workspace_real / "policies" / "default_policy.yaml",
+            workspace_real / "policies" / "strict_policy.yaml",
             workspace_real / ".intentguard",
             workspace_real / ".intentguard" / "audit.sqlite3",
             workspace_real / ".intentguard" / "audit.sqlite3-wal",
@@ -1535,6 +1586,7 @@ class PolicyEngine:
         targets = [
             workspace_real / "policies",
             workspace_real / "policies" / "default_policy.yaml",
+            workspace_real / "policies" / "strict_policy.yaml",
             workspace_real / ".intentguard",
             workspace_real / ".intentguard" / "audit.sqlite3",
         ]

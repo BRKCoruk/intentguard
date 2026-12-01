@@ -609,7 +609,7 @@ def test_jsonl_sink_appends_redacted_records_sets_0600_and_rejects_symlinks(
             "SECRET_TAINT",
             session_state_before="UNTRUSTED_INPUT",
             session_state_after="SECRET_TAINT",
-            server_name="https://fetch.example.test/mcp?secret=abc",
+            server_name="https://fetch.example.test/mcp?secret=qsecret_xyz",
             transport="http",
         )
         database.record_decision(
@@ -652,7 +652,7 @@ def test_jsonl_sink_appends_redacted_records_sets_0600_and_rejects_symlinks(
     assert first["event_hash"] == record.event_hash
     assert "leak123" not in lines[0]
     assert "tok-999" not in lines[0]
-    assert "abc" not in lines[0]
+    assert "qsecret_xyz" not in lines[0]
     assert "Bearer [REDACTED]" in first["reason"]
 
     if hasattr(os, "symlink"):

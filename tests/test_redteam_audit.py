@@ -44,7 +44,7 @@ def test_null_byte_paths_and_file_uris_fail_closed_without_crashing(tmp_path: Pa
     assert not res.allowed
     assert res.escapes_workspace
     assert "null byte" in res.reason.lower()
-    assert file_uri_to_path(f"file://{workspace}/notes.txt%00.txt") is None
+    assert file_uri_to_path(f"{workspace.as_uri()}/notes.txt%00.txt") is None
 
     db = AuditDB(":memory:")
     engine = PolicyEngine(workspace, audit_db_path=workspace / ".intentguard" / "audit.sqlite3")
@@ -63,8 +63,8 @@ def test_null_byte_paths_and_file_uris_fail_closed_without_crashing(tmp_path: Pa
 
     for req in (
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "notes.txt\x00.env"}}},
-        {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": f"file://{workspace}/notes.txt%00.txt"}},
-        {"jsonrpc": "2.0", "id": 3, "method": "resources/subscribe", "params": {"uri": f"file://{workspace}/notes.txt%00.txt"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": f"{workspace.as_uri()}/notes.txt%00.txt"}},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/subscribe", "params": {"uri": f"{workspace.as_uri()}/notes.txt%00.txt"}},
     ):
         fwd, rej = asyncio.run(ic.handle_client_message(req))
         assert fwd is None
@@ -144,7 +144,7 @@ def test_resources_subscribe_enforces_workspace_sensitive_and_http_policy(tmp_pa
     # 1. File outside workspace is denied
     fwd, rej = asyncio.run(
         ic.handle_client_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe", "params": {"uri": f"file://{outside}/secret.txt"}}
+            {"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe", "params": {"uri": (outside / "secret.txt").as_uri()}}
         )
     )
     assert fwd is None and rej is not None and rej["error"]["code"] == -32001
@@ -152,7 +152,7 @@ def test_resources_subscribe_enforces_workspace_sensitive_and_http_policy(tmp_pa
     # 2. Mixed backslash to policy via file:// URI is denied
     fwd, rej = asyncio.run(
         ic.handle_client_message(
-            {"jsonrpc": "2.0", "id": 2, "method": "resources/subscribe", "params": {"uri": f"file://{ws}/policies%5cdefault_policy.yaml"}}
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/subscribe", "params": {"uri": f"{ws.as_uri()}/policies%5cdefault_policy.yaml"}}
         )
     )
     assert fwd is None and rej is not None and rej["error"]["code"] == -32001
@@ -160,7 +160,7 @@ def test_resources_subscribe_enforces_workspace_sensitive_and_http_policy(tmp_pa
     # 3. Subscribing to .env requires approval (denied here) and marks SECRET_TAINT
     fwd, rej = asyncio.run(
         ic.handle_client_message(
-            {"jsonrpc": "2.0", "id": 3, "method": "resources/subscribe", "params": {"uri": f"file://{ws}/.env"}}
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/subscribe", "params": {"uri": (ws / ".env").as_uri()}}
         )
     )
     assert fwd is None and rej is not None and rej["error"]["code"] == -32001
@@ -181,7 +181,7 @@ def test_resources_subscribe_enforces_workspace_sensitive_and_http_policy(tmp_pa
     )
     fwd, rej = asyncio.run(
         ic_clean.handle_client_message(
-            {"jsonrpc": "2.0", "id": 5, "method": "resources/subscribe", "params": {"uri": f"file://{ws}/notes.txt"}}
+            {"jsonrpc": "2.0", "id": 5, "method": "resources/subscribe", "params": {"uri": (ws / "notes.txt").as_uri()}}
         )
     )
     assert fwd is not None and rej is None

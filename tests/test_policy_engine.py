@@ -1587,10 +1587,13 @@ def test_is_sensitive_path_and_matches_path_patterns_equivalence(tmp_path: Path)
         return False
 
     def ref_matches(canonical_path: str | os.PathLike[str], workspace: str | os.PathLike[str], patterns: list[str], home: str) -> bool:
-        normalized_path = os.path.normcase(os.path.normpath(os.fspath(canonical_path))).replace(os.sep, "/")
+        normalized_path = os.path.normcase(os.path.normpath(os.fspath(canonical_path))).replace(os.sep, "/").replace("\\", "/")
         workspace_real = os.path.realpath(os.fspath(workspace))
-        relative_path = os.path.relpath(os.fspath(canonical_path), workspace_real)
-        normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(os.sep, "/")
+        try:
+            relative_path = os.path.relpath(os.fspath(canonical_path), workspace_real)
+        except ValueError:
+            relative_path = os.fspath(canonical_path)
+        normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(os.sep, "/").replace("\\", "/")
         home_path = os.path.normcase(os.path.realpath(home)).replace(os.sep, "/")
         candidates = (normalized_path, normalized_relative)
         for configured in patterns:

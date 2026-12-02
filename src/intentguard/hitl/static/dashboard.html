@@ -73,6 +73,7 @@ button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}
 </div>
 <div class="live"><span id="dot" class="dot"></span><span id="connection">Connecting</span></div>
 </div></header>
+<div id="auth-banner" class="panel pending" hidden style="border-color:rgba(255,107,129,.45);color:#ffd5dc;margin-bottom:14px"></div>
 <nav class="tabs" aria-label="Dashboard sections" data-i18n-aria="tabsAria">
 <button type="button" class="tab active" data-tab="pending-panel" data-i18n="pendingTitle">Pending Approvals</button>
 <button type="button" class="tab" data-tab="audit-panel" data-i18n="auditTitle">Audit History</button></nav>
@@ -124,6 +125,11 @@ const I18N={
   autoDenyPrefix:'Auto-deny in',autoDenyUnit:'s',
   declassifyLocked:'Declassify locked (SECRET_TAINT)',
   confirmAllow:'Confirm Allow',decisionRejected:'Decision rejected',
+  approveOnce:'Approve Once',denyAction:'Deny',
+  approveDeclassify:'Approve & Declassify',approveRepin:'Approve & Re-pin',
+  provenanceLabels:{origin_server:'Origin server',origin_tool:'Origin tool',origin_resource:'Origin resource',reason:'Provenance reason'},
+  unauthorized:'Unauthorized',
+  authExpiredMsg:'Dashboard token expired or unauthorized. Reopen the URL with the active token.',
   resetSessionBtn:'Reset Taint Session',confirmResetSession:'Confirm Session Reset',
   sessionResetDone:'Session taint reset to CLEAN',sessionResetFailed:'Session reset failed'
  },
@@ -152,6 +158,11 @@ const I18N={
   autoDenyPrefix:'Otomatik ret:',autoDenyUnit:'sn',
   declassifyLocked:'Declassify kilitli (SECRET_TAINT)',
   confirmAllow:'Eminim, İzin Ver',decisionRejected:'Karar reddedildi',
+  approveOnce:'Bir Kez Onayla',denyAction:'Reddet',
+  approveDeclassify:'Onayla ve Tainti Kaldır',approveRepin:'Onayla ve Yeni Şemayı Sabitle',
+  provenanceLabels:{origin_server:'Kaynak sunucu',origin_tool:'Kaynak araç',origin_resource:'Kaynak URI/dosya',reason:'Kaynak nedeni'},
+  unauthorized:'Yetkisiz',
+  authExpiredMsg:'Panel tokeni geçersiz veya süresi dolmuş. Güncel erişim bağlantısıyla yeniden açın.',
   resetSessionBtn:'Oturum Taintini Sıfırla',confirmResetSession:'Sıfırlamayı Onayla',
   sessionResetDone:'Oturum tainti CLEAN olarak sıfırlandı',sessionResetFailed:'Oturum sıfırlama başarısız'
  }
@@ -162,7 +173,16 @@ function loadStoredLang(){
 }
 let currentLang=loadStoredLang();
 let connectionKey='connecting';
+let authFailed=false,refreshTimer=null;
 let lastSessions=null,lastEvents=null,lastApprovals=null,lastAudit=null;
+const authBanner=document.querySelector('#auth-banner');
+function markAuthFailed(){
+ authFailed=true;connectionKey='unauthorized';
+ document.querySelector('#dot').classList.remove('on');
+ document.querySelector('#connection').textContent=t('unauthorized');
+ authBanner.textContent=t('authExpiredMsg');authBanner.hidden=false;
+ if(typeof ws!=='undefined'&&ws&&ws.readyState<2){try{ws.close()}catch{}}
+}
 function t(key){return (I18N[currentLang]||I18N.en)[key]||I18N.en[key]||key}
 function applyStaticTranslations(){
  document.documentElement.lang=currentLang;
@@ -190,14 +210,18 @@ function setLanguage(nextLang){
  currentLang=nextLang==='tr'?'tr':'en';
  try{localStorage.setItem(LANG_STORAGE_KEY,currentLang)}catch{}
  applyStaticTranslations();
+ if(authFailed)authBanner.textContent=t('authExpiredMsg');
  if(lastSessions!==null)showSessions(lastSessions);
  if(lastEvents!==null)showEvents(lastEvents);
- if(lastApprovals!==null)showApprovals(lastApprovals);
+ if(lastApprovals!==null)showApprovals(lastApprovals,true);
  if(lastAudit!==null)showAudit(lastAudit);
 }
 const sessions=document.querySelector('#sessions'),events=document.querySelector('#events'),
 approvals=document.querySelector('#approvals'),auditTable=document.querySelector('#audit-table'),
 csrf=document.querySelector('meta[name="intentguard-token"]').content;
+if(location.search&&new URLSearchParams(location.search).has('token')){
+ try{history.replaceState(null,'',location.pathname+location.hash)}catch{}
+}
 const timers=new Map();
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n}
 function transportBadge(value){const transport=String(value||'stdio').toLowerCase();
@@ -228,7 +252,9 @@ function showAudit(items){lastAudit=items;auditTable.replaceChildren();if(!items
 async function refreshAudit(){const decision=document.querySelector('#audit-decision').value,
  server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({limit:'100'});
  if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
- const response=await fetch(`/api/audit?${query}`,{headers:{'X-IntentGuard-Token':csrf}});if(response.ok)showAudit((await response.json()).events)}
+ const response=await fetch(`/api/audit?${query}`,{headers:{'X-IntentGuard-Token':csrf}});
+ if(response.status===401||response.status===403){markAuthFailed();return}
+ if(response.ok)showAudit((await response.json()).events)}
 async function exportAudit(format){const decision=document.querySelector('#audit-decision').value,
  server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({format,limit:'1000'});
  if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
@@ -260,9 +286,9 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
   for(const item of paramsList){const chip=el('span','param');
    chip.append(el('strong','',`${item.label}: `),document.createTextNode(item.value));params.append(chip)}
   card.append(params)}
- if(a.taint_provenance){const provenance=el('div','approval-meta');
+ if(a.taint_provenance){const provenance=el('div','approval-meta'),provLabels=t('provenanceLabels')||{};
   for(const key of ['origin_server','origin_tool','origin_resource','reason'])
-   if(a.taint_provenance[key])provenance.append(el('div','',`${key.replace(/_/g,' ')}: ${a.taint_provenance[key]}`));
+   if(a.taint_provenance[key])provenance.append(el('div','',`${provLabels[key]||key.replace(/_/g,' ')}: ${a.taint_provenance[key]}`));
   card.append(provenance)}
  if(a.command_metadata&&a.command_metadata.plain_reason)
   card.append(el('div','approval-reason',a.command_metadata.plain_reason));
@@ -278,17 +304,17 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
     el('pre','',JSON.stringify(a.new_schema[key]??null,null,2)));
    diff.append(section)}
   card.append(diff)}
- const actions=el('div','approval-actions'),approve=el('button','approve','Approve Once'),
- deny=el('button','deny','Deny'),buttons=[approve,deny];
- approve.type='button';approve.dataset.label='Approve Once';deny.type='button';actions.append(approve);
+ const actions=el('div','approval-actions'),approve=el('button','approve',t('approveOnce')),
+ deny=el('button','deny',t('denyAction')),buttons=[approve,deny];
+ approve.type='button';approve.dataset.label=t('approveOnce');deny.type='button';actions.append(approve);
  if(a.available_decisions&&a.available_decisions.includes('DECLASSIFY')){
-  const declassify=el('button','approve','Approve & Declassify');declassify.type='button';
-  declassify.dataset.label='Approve & Declassify';
+  const declassify=el('button','approve',t('approveDeclassify'));declassify.type='button';
+  declassify.dataset.label=t('approveDeclassify');
   actions.append(declassify);buttons.push(declassify);
   declassify.addEventListener('click',()=>confirmDecision('DECLASSIFY',declassify))}
  if(a.available_decisions&&a.available_decisions.includes('APPROVE_REPIN')){
-  const repin=el('button','approve','Approve & Re-pin');repin.type='button';
-  repin.dataset.label='Approve & Re-pin';
+  const repin=el('button','approve',t('approveRepin'));repin.type='button';
+  repin.dataset.label=t('approveRepin');
   actions.append(repin);buttons.push(repin);
   repin.addEventListener('click',()=>confirmDecision('APPROVE_REPIN',repin))}
  actions.append(deny);
@@ -322,10 +348,40 @@ function addApproval(a){if(approvals.querySelector(`[data-approval-id="${CSS.esc
  }catch(error){timer.textContent=error.message;for(const button of buttons)button.disabled=false}};
  approve.addEventListener('click',()=>confirmDecision('ALLOW_ONCE',approve));
  deny.addEventListener('click',()=>sendDecision('DENY'))}
-function showApprovals(items){lastApprovals=items;for(const timer of timers.values())clearInterval(timer);timers.clear();
- approvals.replaceChildren();if(!items.length){approvals.append(el('div','empty',t('noPending')));return}
- for(const item of items)addApproval(item)}
-async function refresh(){const auth={headers:{'X-IntentGuard-Token':csrf}};const [s,e,a]=await Promise.all([fetch('/api/state',auth),fetch('/api/events',auth),fetch('/api/approvals',auth)]);
+function showApprovals(items,forceRebuild=false){
+ lastApprovals=items;
+ if(forceRebuild){
+  for(const timer of timers.values())clearInterval(timer);
+  timers.clear();approvals.replaceChildren();
+  if(!items.length){approvals.append(el('div','empty',t('noPending')));return}
+  for(const item of items)addApproval(item);
+  return;
+ }
+ const nextIds=new Set(items.map(item=>item.approval_id));
+ for(const card of [...approvals.querySelectorAll('.approval')]){
+  const cardId=card.dataset.approvalId;
+  if(!nextIds.has(cardId)){
+   const timer=timers.get(cardId);if(timer)clearInterval(timer);timers.delete(cardId);
+   card.remove();
+  }
+ }
+ if(!items.length){
+  approvals.replaceChildren(el('div','empty',t('noPending')));
+  return;
+ }
+ const empty=approvals.querySelector('.empty');if(empty)empty.remove();
+ for(const item of items)addApproval(item);
+}
+function scheduleRefresh(delayMs=150){
+ if(authFailed)return;
+ clearTimeout(refreshTimer);
+ refreshTimer=setTimeout(()=>{refresh()},delayMs);
+}
+async function refresh(){
+ if(authFailed)return;
+ const auth={headers:{'X-IntentGuard-Token':csrf}};
+ const [s,e,a]=await Promise.all([fetch('/api/state',auth),fetch('/api/events',auth),fetch('/api/approvals',auth)]);
+ if([s,e,a].some(res=>res.status===401||res.status===403)){markAuthFailed();return}
  showSessions((await s.json()).sessions);showEvents((await e.json()).events);showApprovals((await a.json()).approvals);
  await refreshAudit()}
 function activateTab(tabId){
@@ -363,11 +419,11 @@ resetSessionBtn.addEventListener('click',async()=>{
 });
 applyStaticTranslations();
 const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(csrf)}`);
-ws.onopen=()=>{connectionKey='live';document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent=t('live')};
-ws.onclose=()=>{connectionKey='reconnecting';document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent=t('reconnecting');setTimeout(()=>location.reload(),2500)};
-ws.onmessage=event=>{const data=JSON.parse(event.data);if(data.type==='snapshot'){showSessions(data.sessions);showEvents(data.events);showApprovals(data.approvals);return}
- if(data.type==='approval_requested'){if(lastApprovals&&!lastApprovals.some(item=>item.approval_id===data.approval_id))lastApprovals=[...lastApprovals,data];addApproval(data);refresh()}
- if(data.type==='approval_resolved'){removeApproval(data.approval_id);refresh()}
- if(data.type==='session'||data.type==='session_closed'||data.type==='session_reset'||data.type==='state'||data.type==='decision'){refresh()}};
+ws.onopen=()=>{if(authFailed)return;connectionKey='live';document.querySelector('#dot').classList.add('on');document.querySelector('#connection').textContent=t('live')};
+ws.onclose=()=>{if(authFailed)return;connectionKey='reconnecting';document.querySelector('#dot').classList.remove('on');document.querySelector('#connection').textContent=t('reconnecting');setTimeout(()=>{if(!authFailed)location.reload()},2500)};
+ws.onmessage=event=>{if(authFailed)return;const data=JSON.parse(event.data);if(data.type==='snapshot'){showSessions(data.sessions);showEvents(data.events);showApprovals(data.approvals);return}
+ if(data.type==='approval_requested'){if(lastApprovals&&!lastApprovals.some(item=>item.approval_id===data.approval_id))lastApprovals=[...lastApprovals,data];addApproval(data);scheduleRefresh()}
+ if(data.type==='approval_resolved'){removeApproval(data.approval_id);scheduleRefresh()}
+ if(data.type==='session'||data.type==='session_closed'||data.type==='session_reset'||data.type==='state'||data.type==='decision'){scheduleRefresh()}};
 refresh();
 </script></body></html>

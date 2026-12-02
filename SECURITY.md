@@ -1,50 +1,49 @@
-# Güvenlik Politikası
+# Security Policy
 
-## Desteklenen Sürümler
+## Supported Versions
 
-Yalnızca aşağıdaki sürüm serileri aktif güvenlik güncellemeleri alır:
+Only the following release series receive active security fixes:
 
-| Sürüm | Destek Durumu |
+| Version | Status |
 |---|---|
-| `0.8.x` | ✅ Destekleniyor |
-| `< 0.8.0` | ❌ Desteklenmiyor |
+| `0.8.x` | Supported |
+| `< 0.8.0` | Unsupported |
 
-## Sorumlu Zafiyet Bildirimi
+## Reporting a Vulnerability
 
-Lütfen güvenlik açıklarını herkese açık GitHub issue'ları, pull request'ler veya tartışmalar üzerinden **bildirmeyin**.
+Please **do not** report security vulnerabilities through public GitHub issues, pull requests, or discussions.
 
-Güvenlik bildirimlerini özel olarak GitHub Security Advisories üzerinden iletin:
+Report vulnerabilities privately via GitHub Security Advisories:
 - <https://github.com/BRKCoruk/intentguard/security/advisories/new>
 
-Mümkünse bildiriminize şu bilgileri ekleyin:
-- Etkilenen IntentGuard sürümü ve kullanılan transport/mod (`wrap` stdio, `proxy` Streamable HTTP / Legacy SSE, `dashboard`)
-- Zafiyeti yeniden üreten en küçük yapılandırma, politika veya kavram kanıtı (PoC)
-- Beklenen fail-closed karar ile gözlemlenen davranış arasındaki fark ve olası güvenlik etkisi
+When possible, include:
+- The affected IntentGuard version and transport/mode (`wrap` stdio, `proxy` Streamable HTTP / Legacy SSE, `dashboard`, or OS sandbox)
+- Minimal policy YAML, client config, or proof-of-concept reproducing the issue
+- Expected fail-closed decision vs. observed behavior and security impact
 
-İlk geri bildirim hedefimiz **72 saat (3 iş günü)** içindedir. Doğrulanan zafiyetler için düzeltme yayımlanana kadar koordineli gizlilik süreci izlenir.
+We aim to acknowledge reports within **72 hours (3 business days)** and coordinate disclosure until a fix is released.
 
-## Tehdit Modeli Özeti
+## Threat Model Summary
 
-IntentGuard (`intentguard-mcp`), AI ajanları ile MCP sunucuları arasında çalışan yerel ve deterministik bir güvenlik vekilidir.
+IntentGuard (`intentguard-mcp`) is a local, deterministic security proxy between AI agents and MCP servers.
 
-### Kapsam İçi Riskler
-- **Politika ve karar motoru atlatmaları:** Belirsiz, ayrıştırılamayan veya hatalı girdilerde fail-closed (`DENY` / `ASK_USER`) yerine sessiz `ALLOW` üretilmesi.
-- **`SECRET_TAINT` ve taint takibi ihlalleri:** `SECRET_TAINT` durumunun herhangi bir HITL onayıyla temizlenmesi (`DECLASSIFY`) veya oturumlar/sunucular arası taint düşürülmesi.
-- **Canary, sır tarama ve gizleme atlatmaları:** Hassas dosya okumaları, desen tabanlı sır tespiti (`secret_scanner`), kodlama/parçalama varyantları veya paylaşılan `shared_canaries` mekanizması üzerinden veri sızdırılması.
-- **Öz-koruma (`no_access_paths` / `protected_paths`) ihlalleri:** Ajanın politika dosyalarını, aktif audit SQLite veritabanını, `dashboard.token` veya `canary.salt` dosyalarını okuması ya da değiştirmesi.
-- **Kabuk ve komut enjeksiyonu (`shell_guard`):** AST/token tabanlı analiz, yorumlayıcı bayrakları, brace/glob genişletme veya `SECRET_TAINT` allowlist modunun aşılması.
-- **Web HITL Dashboard ve HTTP/SSE proxy güvenliği:** `127.0.0.1` dışı dinleme, kimlik doğrulama (`X-IntentGuard-Token` / `Bearer`), `Host` / `Origin` doğrulaması, `request_hash` içerik bağlama, `TOOL_SCHEMA_DRIFT` veya JSON-RPC batch/smuggling atlatmaları.
+### In-Scope Risks
+- **Policy & decision bypasses:** Any ambiguous, malformed, or failing input producing silent `ALLOW` instead of fail-closed `DENY` or `ASK_USER`.
+- **Taint & declassification bypasses:** Relaxing `SECRET_TAINT` via HITL approvals, cross-session resets, error/notification channels, or cross-server taint smuggling.
+- **Canary, secret-scanner & obfuscation bypasses:** Exfiltrating sensitive files, `.git/config` credentials, `secret_scanner` hits, encoded/split payloads, or shared cross-server `shared_canaries`.
+- **Self-protection violations (`no_access_paths` / `protected_paths`):** Agents reading or modifying policy YAML files, the active SQLite audit database, `dashboard.token`, `dashboard.proxy.token`, `canary.salt`, or `audit.hmac.key`.
+- **Shell injection (`shell_guard`):** AST/token parser bypasses, interpreter inline flags, brace/glob expansion, or escaping `SECRET_TAINT` allowlist constraints.
+- **Transport, Dashboard HITL & Audit integrity:** Non-loopback accidental exposure, `Host`/`Origin`/token/CSRF bypasses, `request_hash` tampering, `TOOL_SCHEMA_DRIFT`, JSON-RPC smuggling/batching, or audit-chain tampering.
 
-### Kapsam Dışı ve Bilinen Sınırlar
-- IntentGuard bir işletim sistemi, çekirdek veya konteyner sandbox'ı değildir; MCP sunucularının kendi süreç yetkilerini kaldırmaz.
-- Yerel makinede root/aynı kullanıcı yetkisine sahip kötü niyetli süreçlerin doğrudan dosya veya bellek erişimi kapsam dışıdır.
-- MCP protokolü dışında yan kanallar kullanan kötü niyetli bir MCP sunucusu işletim sistemi düzeyinde ayrıca kısıtlanmalıdır.
-- Açık politika tanımı olmayan bilinmeyen veya özel araçların semantiği yalnızca araç adı, şema ve `annotations` ipuçlarına göre değerlendirilebilir.
+### Out-of-Scope & Known Boundaries
+- IntentGuard is primarily an application-layer MCP security proxy (`--sandbox auto|strict` adds optional Linux `bwrap` / macOS `sandbox-exec` isolation for wrapped stdio servers; Windows and `--sandbox off` rely on host process isolation).
+- Malicious processes running with the same local user or `root` privileges outside the MCP transport can access host files and processes independently.
+- Tool semantics without explicit policy definitions can only be evaluated using tool names, pinned schemas, and MCP `annotations`.
 
-## Temel Güvenlik Değişmezleri
+## Security Invariants
 
-1. **Fail-closed:** Belirsiz, ayrıştırılamayan veya hata veren durumlar `DENY` ya da `ASK_USER` ile sonlanır; asla sessiz `ALLOW` verilmez.
-2. **Temizlenemeyen `SECRET_TAINT`:** Hiçbir HITL onayı `SECRET_TAINT` oturumunu declassify edemez.
-3. **Deterministik karar alma:** Karar yolunda LLM kullanılmaz; tüm kararlar deterministik politika ve AST/canary kurallarına dayanır.
-4. **Öz-koruma:** Politika dosyaları, denetim veritabanı, `canary.salt` ve `dashboard.token` ajan erişimine kapalıdır.
-5. **Loopback izolasyonu:** Web HITL dashboard yalnızca `127.0.0.1` üzerinde çalışır ve kimlik doğrulama ile `Host`/`Origin`/`request_hash` denetimi uygular.
+1. **Fail-closed:** Ambiguous, unparseable, or erroring security checks resolve to `DENY` or `ASK_USER`—never silent `ALLOW`.
+2. **Immutable `SECRET_TAINT`:** No HITL approval (`ALLOW_ONCE`, `DECLASSIFY`, `APPROVE_REPIN`) can declassify a `SECRET_TAINT` session.
+3. **Deterministic evaluation:** No LLM is ever placed in the security decision path; every decision follows deterministic policy, AST, and canary rules.
+4. **Self-protection:** Policy files, audit DBs, salts, HMAC keys, and dashboard/proxy tokens are unreachable by wrapped agents.
+5. **Loopback isolation by default:** Both the HITL dashboard and `intentguard proxy` bind strictly to `127.0.0.1` by default (non-loopback proxy binding requires explicit `--allow-non-loopback`), enforcing `Host`, `Origin`, token separation, and cryptographic `request_hash` binding.

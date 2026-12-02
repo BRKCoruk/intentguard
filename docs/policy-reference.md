@@ -50,7 +50,8 @@ In addition to static YAML patterns, `PolicyEngine` dynamically protects:
 Matches canonicalized paths and triggers `SECRET_TAINT` + structured/high-entropy canary extraction on reads:
 
 - **Env & keys:** `*.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`
-- **Keywords:** `*secret*`, `*credential*`, `*_token*`, `*token*.json`, `*token*.yaml`, `*token*.yml`, `*token*.txt`, `*token*.env`, `*password*`
+- **Extensionless secret files (`noext:<glob>`):** `noext:*secret*`, `noext:*credential*`, `noext:*_token*`, `.token`, `noext:*password*` (matches basenames without extensions like `my_secret_file` or `db_password` while avoiding false-positive tainting on source files such as `password_validator.py` or `test_secret_scanner.py`)
+- **Secret/token/credential data & config extensions:** `*secret*.{json,yaml,yml,toml,ini,cfg,conf,txt,env*,xml,properties}`, `*credential*.*`, `*token*.*`, `*password*.*` over config/data extensions
 - **SSH, cloud, & developer configs:** `id_rsa*`, `id_ed25519*`, `**/.ssh/**`, `**/.aws/**`, `**/.kube/**`, `**/.docker/config.json`, `**/.git-credentials`, `**/.npmrc`, `**/.pypirc`, `**/.config/gh/hosts.yml`, `kubeconfig`, `*service-account*.json`, `.vault-token`, `.s3cfg`, `.boto`, `**/.gnupg/**`
 - **Databases, vaults, & IaC:** `*.sqlite*`, `*.db`, `.netrc`, `.pgpass`, `*.tfvars`, `*.tfstate`, `*.kdbx`, `*.keystore`, `*.jks`
 
@@ -60,7 +61,7 @@ Reads of `.git/config` are also scanned by `secret_scanner` for embedded HTTP(S)
 
 Paths matching these patterns escalate the session to `UNTRUSTED_INPUT` on read:
 
-`**/untrusted/**`, `**/downloads/**`, `**/tmp/**`, `**/temp/**`, `**/attachments/**`, `**/cache/**`, `*external*`, `*.eml`, `*.msg`
+`**/untrusted/**`, `**/downloads/**`, `**/tmp/**`, `**/temp/**`, `**/attachments/**`, `**/.cache/**`, `**/external/**`, `*external*.{txt,json,xml,html,md,csv,eml,msg}`, `*.eml`, `*.msg` (scoped so source files like `src/cache/redis.py` or `src/external_api.py` remain `CLEAN`)
 
 ### `external_network_tools`
 
@@ -117,7 +118,7 @@ tool_guard:
 
 ### `secret_scanner`, `tool_pinning`, & `cross_server_taint`
 
-- **`secret_scanner`**: `enabled: true`, `mark_taint: false` (note: PEM private keys and `.git/config` URL credentials always mark `SECRET_TAINT`).
+- **`secret_scanner`**: `enabled: true`, `mark_taint: false` in `default_policy.yaml` (`mark_taint: true` in `strict_policy.yaml`; note PEM private keys and `.git/config` URL credentials always mark `SECRET_TAINT`).
 - **`tool_pinning`**: `enabled: true`, `on_drift: ASK_USER` (`ASK_USER` | `DENY`).
 - **`cross_server_taint`**: `enabled: true`, `ttl_seconds: 1800` (must be `>= 1`).
 

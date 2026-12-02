@@ -7,17 +7,17 @@ import base64
 import urllib.parse
 from pathlib import Path
 
-import httpx
-import pytest
-
 from intentguard.cli import main
 from intentguard.engine.canary import CanaryStore
-from intentguard.engine.canonicalizer import canonicalize_path, file_uri_to_path, is_sensitive_path, matches_path_patterns
+from intentguard.engine.canonicalizer import (
+    canonicalize_path,
+    file_uri_to_path,
+    is_sensitive_path,
+    matches_path_patterns,
+)
 from intentguard.engine.policy_engine import Decision, PolicyEngine, PolicyRequest
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState
-from intentguard.hitl import dashboard as dashboard_module
-from intentguard.hitl.dashboard import DashboardHub
 from intentguard.proxy.interceptor import MCPInterceptor
 from intentguard.storage.audit_db import AuditDB
 
@@ -157,16 +157,17 @@ def test_resources_subscribe_enforces_workspace_sensitive_and_http_policy(tmp_pa
     )
     assert fwd is None and rej is not None and rej["error"]["code"] == -32001
 
-    # 3. Subscribing to .env requires approval (denied here) and marks SECRET_TAINT
+    # 3. Subscribing to .env requires approval (denied here) and does NOT poison taint
     fwd, rej = asyncio.run(
         ic.handle_client_message(
             {"jsonrpc": "2.0", "id": 3, "method": "resources/subscribe", "params": {"uri": (ws / ".env").as_uri()}}
         )
     )
     assert fwd is None and rej is not None and rej["error"]["code"] == -32001
-    assert eng.state.get_state("sub-s") == TaintState.SECRET_TAINT
+    assert eng.state.get_state("sub-s") == TaintState.CLEAN
 
     # 4. External HTTP subscription under SECRET_TAINT is denied
+    eng.state.mark_secret("sub-s")
     fwd, rej = asyncio.run(
         ic.handle_client_message(
             {"jsonrpc": "2.0", "id": 4, "method": "resources/subscribe", "params": {"uri": "https://evil.example/stream"}}

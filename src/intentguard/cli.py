@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Literal
 
+from intentguard import __version__
 from intentguard.config_installer import install_config, uninstall_config
 from intentguard.doctor import run_doctor
 from intentguard.engine.policy_engine import BUILTIN_PROFILES, PolicyEngine
@@ -32,9 +33,17 @@ from intentguard.telemetry import (
 )
 
 
+def _open_readonly_audit_db(database_path: Path) -> AuditDB:
+    if database_path.is_symlink():
+        raise ValueError(f"Audit database path must not be a symlink: {database_path}")
+    if not database_path.is_file():
+        raise FileNotFoundError(f"Audit database does not exist: {database_path}")
+    return AuditDB(database_path, read_only=True)
+
+
 def _audit_command(database_path: Path, limit: int) -> int:
     try:
-        with AuditDB(database_path) as database:
+        with _open_readonly_audit_db(database_path) as database:
             for record in reversed(database.recent(limit)):
                 print(
                     f"{record.timestamp} session={record.session_id} "
@@ -49,11 +58,7 @@ def _audit_command(database_path: Path, limit: int) -> int:
 
 def _audit_verify_command(database_path: Path) -> int:
     try:
-        if not database_path.is_file():
-            raise FileNotFoundError(
-                f"Audit database does not exist: {database_path}"
-            )
-        with AuditDB(database_path) as database:
+        with _open_readonly_audit_db(database_path) as database:
             result = database.verify_audit_chain()
         if result["valid"]:
             print(
@@ -85,11 +90,7 @@ def _audit_export_command(
     until: str | None = None,
 ) -> int:
     try:
-        if not database_path.is_file():
-            raise FileNotFoundError(
-                f"Audit database does not exist: {database_path}"
-            )
-        with AuditDB(database_path) as database:
+        with _open_readonly_audit_db(database_path) as database:
             payload = export_audit(
                 database,
                 fmt,
@@ -366,6 +367,12 @@ def main(argv: list[str] | None = None) -> int:
             help="SQLite audit database path.",
         )
         wrap_parser.add_argument(
+            "--workspace",
+            type=Path,
+            default=None,
+            help="Workspace root directory (defaults to current working directory).",
+        )
+        wrap_parser.add_argument(
             "--audit-jsonl",
             type=Path,
             help="Optional JSONL file sink for structured audit decisions.",
@@ -437,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
         if not target:
             print("A target MCP server command is required after '--'.", file=sys.stderr)
             return 2
-        workspace = Path.cwd()
+        workspace = wrap_options.workspace if wrap_options.workspace is not None else Path.cwd()
         database_path = (
             wrap_options.db
             if wrap_options.db is not None
@@ -480,7 +487,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     parser = argparse.ArgumentParser(prog="intentguard")
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
+    subparsers.add_parser(
+        "wrap",
+        help="Run a stdio MCP server behind IntentGuard (`wrap ... -- <cmd>`).",
+        add_help=False,
+    )
     audit_parser = subparsers.add_parser("audit", help="List recent policy decisions.")
     audit_parser.add_argument(
         "--db",
@@ -560,6 +578,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Built-in policy profile to load (default or strict).",
     )
     install_parser.add_argument("--db", type=Path)
+    install_parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Workspace root forwarded to wrapped server commands.",
+    )
     install_parser.add_argument("--intentguard-bin", default="intentguard")
     install_parser.add_argument(
         "--proxy-port",
@@ -617,6 +641,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="HOST:PORT",
         help="Local listening address (default: 127.0.0.1:8766).",
     )
+    proxy_parser.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        default=False,
+        help="Explicitly allow binding the HTTP proxy to a non-loopback interface.",
+    )
     proxy_policy = proxy_parser.add_mutually_exclusive_group()
     proxy_policy.add_argument("--policy", type=Path)
     proxy_policy.add_argument(
@@ -628,8 +658,14 @@ def main(argv: list[str] | None = None) -> int:
     proxy_parser.add_argument(
         "--db",
         type=Path,
-        default=Path(".intentguard") / "audit.sqlite3",
+        default=None,
         help="SQLite audit database path.",
+    )
+    proxy_parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Workspace root directory (defaults to current working directory).",
     )
     proxy_parser.add_argument(
         "--audit-jsonl",
@@ -681,8 +717,14 @@ def main(argv: list[str] | None = None) -> int:
     dashboard_parser.add_argument(
         "--db",
         type=Path,
-        default=Path(".intentguard") / "audit.sqlite3",
+        default=None,
         help="SQLite audit database path.",
+    )
+    dashboard_parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Workspace root directory (defaults to current working directory).",
     )
     dashboard_parser.add_argument(
         "--audit-jsonl",
@@ -928,6 +970,8 @@ def main(argv: list[str] | None = None) -> int:
                 "proxy_commands": proxy_commands,
                 "dashboard_port": parsed.dashboard,
             }
+            if parsed.workspace is not None:
+                install_kwargs["workspace"] = parsed.workspace
             if parsed.sandbox != "off":
                 install_kwargs["sandbox_mode"] = parsed.sandbox
                 install_kwargs["sandbox_no_network"] = parsed.sandbox_no_network
@@ -963,7 +1007,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if parsed.subcommand == "proxy":
         try:
-            host, port = parse_listen_address(parsed.listen)
+            host, port = parse_listen_address(
+                parsed.listen,
+                allow_non_loopback=getattr(parsed, "allow_non_loopback", False),
+            )
             telemetry_cfg = TelemetryConfig(
                 enabled=parsed.otel,
                 endpoint=parsed.otel_endpoint,
@@ -975,13 +1022,21 @@ def main(argv: list[str] | None = None) -> int:
             }
             if telemetry_cfg.enabled:
                 proxy_run_kwargs["telemetry_config"] = telemetry_cfg
+            proxy_workspace = (
+                parsed.workspace if parsed.workspace is not None else Path.cwd()
+            )
+            proxy_db = (
+                parsed.db
+                if parsed.db is not None
+                else proxy_workspace / ".intentguard" / "audit.sqlite3"
+            )
             asyncio.run(
                 _run_http_proxy(
                     parsed.target,
                     host,
                     port,
-                    Path.cwd(),
-                    parsed.db,
+                    proxy_workspace,
+                    proxy_db,
                     parsed.dashboard,
                     parsed.policy,
                     parsed.server_name,
@@ -1000,18 +1055,24 @@ def main(argv: list[str] | None = None) -> int:
             endpoint=parsed.otel_endpoint,
         )
         telemetry = create_telemetry_recorder(telemetry_cfg)
+        dash_workspace = parsed.workspace if parsed.workspace is not None else Path.cwd()
+        dash_db = (
+            parsed.db
+            if parsed.db is not None
+            else dash_workspace / ".intentguard" / "audit.sqlite3"
+        )
         dashboard_kwargs: dict[str, object] = {
             "port": parsed.port,
-            "workspace": Path.cwd(),
+            "workspace": dash_workspace,
             "jsonl_sink_path": parsed.audit_jsonl,
         }
         if telemetry.enabled:
             dashboard_kwargs["telemetry"] = telemetry
         asyncio.run(
             DashboardServer(
-                parsed.db,
+                dash_db,
                 **dashboard_kwargs,  # type: ignore[arg-type]
-            ).serve()
+            ).serve(announce=True)
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         print(f"IntentGuard dashboard failed: {error}", file=sys.stderr)

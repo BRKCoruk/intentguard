@@ -21,4 +21,4 @@ prune .github
 prune dist
 prune build
 
-global-exclude __pycache__ *.py[cod] .DS_Store Thumbs.db .env .env.* *.pem *.key *.db *.sqlite* audit.sqlite3* dashboard.token canary.salt benchmark-results*.json
+global-exclude __pycache__ *.py[cod] .DS_Store Thumbs.db .env .env.* *.pem *.key *.db *.sqlite* audit.sqlite3* dashboard.token dashboard.proxy.token canary.salt audit.hmac.key benchmark-results*.json

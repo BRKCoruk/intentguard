@@ -4,13 +4,13 @@ import socket
 import sqlite3
 import sys
 import tomllib
+from datetime import UTC
 from pathlib import Path
 
 import httpx
 import pytest
 
-from intentguard import __version__
-from intentguard import cli
+from intentguard import __version__, cli
 from intentguard.cli import main
 from intentguard.hitl.dashboard import dashboard_token_path
 from intentguard.storage.audit_db import AuditDB
@@ -418,7 +418,6 @@ def test_policy_explain_cli_matches_engine_evaluate_across_states(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     from intentguard.engine.policy_engine import PolicyEngine, PolicyRequest
-    from intentguard.engine.state import TaintState
 
     monkeypatch.chdir(tmp_path)
     policy_file = tmp_path / "policy.yaml"
@@ -576,10 +575,10 @@ def test_audit_export_cli_json_csv_filters_and_atomic_output(
     import csv
     import io
     import os
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     db_path = tmp_path / "audit.sqlite3"
-    t0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=UTC)
     with AuditDB(db_path) as database:
         database.record_decision(
             "s1",

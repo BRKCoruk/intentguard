@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -11,113 +13,18 @@ import secrets
 import sqlite3
 import stat
 import sys
-import errno
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
-
-_SENSITIVE_KEY_PARTS = (
-    "authorization",
-    "cookie",
-    "password",
-    "secret",
-    "token",
-    "api_key",
+from intentguard.redaction import redact_sensitive_data
+from intentguard.runtime_paths import (
+    audit_hmac_key_path,
+    canary_salt_path,
 )
-_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
-_BEARER_VALUE = re.compile(r"(?i)\bBearer\s+\S+")
+
 _CANARY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _runtime_root() -> Path:
-    """Return the user-private runtime base directory outside workspaces."""
-    if sys.platform == "win32":
-        base = (
-            Path(os.environ.get("USERPROFILE") or Path.home())
-            / ".intentguard"
-            / "run"
-        )
-    else:
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        xdg_path = Path(xdg_runtime).expanduser() if xdg_runtime else None
-        if xdg_path is not None and xdg_path.is_absolute():
-            base = xdg_path / "intentguard"
-        else:
-            base = Path.home() / ".intentguard" / "run"
-    return Path(os.path.realpath(os.fspath(base)))
-
-
-def _workspace_dir_for_db(
-    workspace: str | Path | None = None,
-    database_path: str | Path | None = None,
-) -> Path:
-    if workspace is not None:
-        return Path(workspace).expanduser().resolve()
-    if database_path is not None and str(database_path) != ":memory:":
-        resolved_db = Path(database_path).expanduser().resolve()
-        if resolved_db.parent.name == ".intentguard":
-            return resolved_db.parent.parent
-        return resolved_db.parent
-    return Path.cwd().resolve()
-
-
-def canary_salt_path(
-    workspace: str | Path | None = None,
-    database_path: str | Path | None = None,
-) -> Path:
-    """Return the per-workspace user-private canary salt path outside the workspace."""
-    resolved_workspace = _workspace_dir_for_db(workspace, database_path)
-    canonical_workspace = os.path.normcase(
-        os.path.realpath(os.fspath(resolved_workspace))
-    )
-    workspace_hash = hashlib.sha256(
-        canonical_workspace.encode("utf-8")
-    ).hexdigest()[:16]
-    return _runtime_root() / workspace_hash / "canary.salt"
-
-
-def redact_sensitive_data(value: object) -> object:
-    """Remove URL query data and common credential values before persistence or display."""
-    if isinstance(value, dict):
-        redacted: dict[str, object] = {}
-        for key, item in value.items():
-            normalized_key = str(key).lower().replace("-", "_")
-            if any(part in normalized_key for part in _SENSITIVE_KEY_PARTS):
-                redacted[str(key)] = "[REDACTED]"
-            else:
-                redacted[str(key)] = redact_sensitive_data(item)
-        return redacted
-    if isinstance(value, (list, tuple)):
-        return [redact_sensitive_data(item) for item in value]
-    if not isinstance(value, str):
-        return value
-
-    def sanitize_url(match: re.Match[str]) -> str:
-        raw_url = match.group(0)
-        suffix = ""
-        while raw_url and raw_url[-1] in ".,;:!?)]}":
-            suffix = raw_url[-1] + suffix
-            raw_url = raw_url[:-1]
-        try:
-            parsed = urlsplit(raw_url)
-            hostname = parsed.hostname or ""
-            port = parsed.port
-        except ValueError:
-            return "[REDACTED_URL]" + suffix
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        netloc = f"{hostname}:{port}" if port is not None else hostname
-        safe_url = urlunsplit(
-            (parsed.scheme, netloc, parsed.path, "", "")
-        )
-        return safe_url + suffix
-
-    return _BEARER_VALUE.sub(
-        "Bearer [REDACTED]", _URL_IN_TEXT.sub(sanitize_url, value)
-    )
 
 
 def server_id_for_command(command: Sequence[str] | None = None) -> str:
@@ -174,14 +81,28 @@ def approval_request_digest(
     session_id: str,
     tool_name: str,
     arguments: Mapping[str, object],
+    *,
+    server_id: str | None = None,
+    taint_state: str | None = None,
+    reason: str | None = None,
+    candidate_hash: str | None = None,
 ) -> str:
     """Return the canonical SHA-256 digest binding an approval to a specific tool call."""
+    payload: dict[str, object] = {
+        "session_id": session_id,
+        "tool_name": tool_name,
+        "arguments": dict(arguments),
+    }
+    if server_id is not None:
+        payload["server_id"] = server_id
+    if taint_state is not None:
+        payload["taint_state"] = taint_state
+    if reason is not None:
+        payload["reason"] = reason
+    if candidate_hash is not None:
+        payload["candidate_hash"] = candidate_hash
     canonical = json.dumps(
-        {
-            "session_id": session_id,
-            "tool_name": tool_name,
-            "arguments": dict(arguments),
-        },
+        payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -259,6 +180,7 @@ class AuditDB:
         path: str | Path,
         *,
         canary_salt_path: str | Path | None = None,
+        hmac_key_path: str | Path | None = None,
         jsonl_sink_path: str | Path | None = None,
         read_only: bool = False,
     ) -> None:
@@ -268,10 +190,22 @@ class AuditDB:
         self._explicit_canary_salt_path = (
             Path(canary_salt_path) if canary_salt_path is not None else None
         )
+        self._explicit_hmac_key_path = (
+            Path(hmac_key_path) if hmac_key_path is not None else None
+        )
         self.jsonl_sink_path: Path | None = (
             Path(jsonl_sink_path) if jsonl_sink_path is not None else None
         )
         self._canary_salt: bytes | None = None
+        self._audit_hmac_key: bytes | None = None
+        if database_path != ":memory:":
+            db_file = Path(database_path)
+            if db_file.is_symlink():
+                raise ValueError(f"Audit database path must not be a symlink: {database_path}")
+            if db_file.parent.exists() and db_file.parent.is_symlink():
+                raise ValueError(
+                    f"Audit database directory must not be a symlink: {db_file.parent}"
+                )
         if read_only:
             if database_path == ":memory:":
                 raise ValueError("Cannot open an in-memory AuditDB in read-only mode.")
@@ -287,13 +221,29 @@ class AuditDB:
             self._connection.execute("PRAGMA busy_timeout = 5000")
             return
         if database_path != ":memory:":
-            Path(database_path).parent.mkdir(parents=True, exist_ok=True)
+            db_file = Path(database_path)
+            parent_existed = db_file.parent.exists()
+            db_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if sys.platform != "win32" and (not parent_existed or db_file.parent.name == ".intentguard"):
+                with contextlib.suppress(OSError):
+                    os.chmod(db_file.parent, 0o700)
         self._connection = sqlite3.connect(database_path)
         self._connection.row_factory = sqlite3.Row
         if database_path != ":memory:":
             self._connection.execute("PRAGMA journal_mode = WAL")
             self._connection.execute("PRAGMA synchronous = NORMAL")
             self._connection.execute("PRAGMA busy_timeout = 5000")
+            if sys.platform != "win32":
+                db_file = Path(database_path)
+                for candidate in (
+                    db_file,
+                    Path(f"{database_path}-wal"),
+                    Path(f"{database_path}-shm"),
+                    Path(f"{database_path}-journal"),
+                ):
+                    if candidate.exists() and not candidate.is_symlink():
+                        with contextlib.suppress(OSError):
+                            os.chmod(candidate, 0o600)
         self._connection.execute("PRAGMA foreign_keys = ON")
         self._connection.executescript(
             """
@@ -385,10 +335,13 @@ class AuditDB:
             );
             CREATE INDEX IF NOT EXISTS idx_tool_activity_timestamp
                 ON tool_activity(timestamp DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_tool_activity_decision_server
+                ON tool_activity(decision, server_name, id DESC);
             CREATE TABLE IF NOT EXISTS audit_chain_state (
                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                 last_event_id INTEGER NOT NULL,
-                last_event_hash TEXT NOT NULL
+                last_event_hash TEXT NOT NULL,
+                chain_mode TEXT NOT NULL DEFAULT 'sha256'
             );
             CREATE TABLE IF NOT EXISTS session_resets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -447,14 +400,29 @@ class AuditDB:
                 "ALTER TABLE tool_activity ADD COLUMN "
                 "transport TEXT NOT NULL DEFAULT 'stdio'"
             )
+        chain_columns = {
+            row["name"]
+            for row in self._connection.execute("PRAGMA table_info(audit_chain_state)")
+        }
+        if "chain_mode" not in chain_columns:
+            self._connection.execute(
+                "ALTER TABLE audit_chain_state ADD COLUMN "
+                "chain_mode TEXT NOT NULL DEFAULT 'sha256'"
+            )
+        self._connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_decision_server
+                ON audit_logs(decision, server_name, id DESC)
+            """
+        )
         self._connection.commit()
 
     @staticmethod
     def _utc_timestamp(value: datetime | None = None) -> datetime:
-        timestamp = value or datetime.now(timezone.utc)
+        timestamp = value or datetime.now(UTC)
         if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        return timestamp.astimezone(timezone.utc)
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC)
 
     @staticmethod
     def _shared_taint_from_row(row: sqlite3.Row) -> SharedTaintRecord:
@@ -773,23 +741,69 @@ class AuditDB:
         }
 
     @staticmethod
-    def _read_salt_file(salt_file: Path) -> bytes:
-        if salt_file.is_symlink():
-            raise PermissionError("Refusing to use symlinked canary salt file.")
+    def _read_key_file(key_file: Path, label: str) -> bytes:
+        if key_file.is_symlink():
+            raise PermissionError(f"Refusing to use symlinked {label} file.")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(salt_file, flags)
+        fd = os.open(key_file, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            raw_hex = handle.read(256).strip()
         try:
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                raw_hex = handle.read(256).strip()
-        except BaseException:
-            raise
-        try:
-            salt = bytes.fromhex(raw_hex)
+            key = bytes.fromhex(raw_hex)
         except ValueError as error:
-            raise ValueError("Canary salt file is corrupted.") from error
-        if len(salt) < 32:
-            raise ValueError("Canary salt must be at least 32 bytes.")
-        return salt
+            raise ValueError(f"{label.capitalize()} file is corrupted.") from error
+        if len(key) < 32:
+            raise ValueError(f"{label.capitalize()} must be at least 32 bytes.")
+        return key
+
+    @classmethod
+    def _get_or_create_key_file(cls, key_file: Path, label: str) -> bytes:
+        try:
+            return cls._read_key_file(key_file, label)
+        except FileNotFoundError:
+            pass
+
+        key_directory = key_file.parent
+        key_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if sys.platform != "win32":
+            os.chmod(key_directory, 0o700)
+
+        raw_key = secrets.token_bytes(32)
+        temp_path = (
+            key_directory / f".{key_file.name}.{os.getpid()}.{secrets.token_hex(8)}"
+        )
+        create_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(temp_path, create_flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(raw_key.hex())
+            if sys.platform != "win32":
+                os.chmod(temp_path, 0o600)
+            try:
+                os.link(temp_path, key_file)
+                return raw_key
+            except FileExistsError:
+                return cls._read_key_file(key_file, label)
+            except OSError:
+                pass
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+        try:
+            direct_fd = os.open(key_file, create_flags, 0o600)
+        except FileExistsError:
+            return cls._read_key_file(key_file, label)
+        try:
+            with os.fdopen(direct_fd, "w", encoding="utf-8") as handle:
+                handle.write(raw_key.hex())
+            if sys.platform != "win32":
+                os.chmod(key_file, 0o600)
+        except BaseException:
+            key_file.unlink(missing_ok=True)
+            raise
+        return raw_key
 
     def get_canary_salt(self) -> bytes:
         """Return the local 32-byte canary HMAC salt, creating it outside the workspace if needed."""
@@ -798,62 +812,29 @@ class AuditDB:
         if self.database_path == ":memory:" and self._explicit_canary_salt_path is None:
             self._canary_salt = secrets.token_bytes(32)
             return self._canary_salt
-
         salt_file = self._explicit_canary_salt_path or canary_salt_path(
             database_path=self.database_path
         )
-        try:
-            self._canary_salt = self._read_salt_file(salt_file)
-            return self._canary_salt
-        except FileNotFoundError:
-            pass
+        self._canary_salt = self._get_or_create_key_file(salt_file, "canary salt")
+        return self._canary_salt
 
-        salt_directory = salt_file.parent
-        salt_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if sys.platform != "win32":
-            os.chmod(salt_directory, 0o700)
-
-        raw_salt = secrets.token_bytes(32)
-        temp_path = (
-            salt_directory / f".canary.salt.{os.getpid()}.{secrets.token_hex(8)}"
+    def get_audit_hmac_key(self, *, create: bool = True) -> bytes | None:
+        """Return the local 32-byte audit HMAC key when file-backed, or None for :memory:."""
+        if self._audit_hmac_key is not None:
+            return self._audit_hmac_key
+        if self.database_path == ":memory:" and self._explicit_hmac_key_path is None:
+            return None
+        key_file = self._explicit_hmac_key_path or audit_hmac_key_path(
+            database_path=self.database_path
         )
-        create_flags = (
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        )
-        fd = os.open(temp_path, create_flags, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(raw_salt.hex())
-            if sys.platform != "win32":
-                os.chmod(temp_path, 0o600)
+        if not create:
             try:
-                os.link(temp_path, salt_file)
-                self._canary_salt = raw_salt
-                return raw_salt
-            except FileExistsError:
-                self._canary_salt = self._read_salt_file(salt_file)
-                return self._canary_salt
-            except OSError:
-                pass
-        finally:
-            temp_path.unlink(missing_ok=True)
-
-        # Fallback for filesystems that disallow hardlinks
-        try:
-            direct_fd = os.open(salt_file, create_flags, 0o600)
-        except FileExistsError:
-            self._canary_salt = self._read_salt_file(salt_file)
-            return self._canary_salt
-        try:
-            with os.fdopen(direct_fd, "w", encoding="utf-8") as handle:
-                handle.write(raw_salt.hex())
-            if sys.platform != "win32":
-                os.chmod(salt_file, 0o600)
-        except BaseException:
-            salt_file.unlink(missing_ok=True)
-            raise
-        self._canary_salt = raw_salt
-        return raw_salt
+                self._audit_hmac_key = self._read_key_file(key_file, "audit HMAC key")
+                return self._audit_hmac_key
+            except FileNotFoundError:
+                return None
+        self._audit_hmac_key = self._get_or_create_key_file(key_file, "audit HMAC key")
+        return self._audit_hmac_key
 
     def upsert_shared_canaries(
         self,
@@ -1021,7 +1002,7 @@ class AuditDB:
                 LIMIT ?
             )
             ORDER BY timestamp ASC, id ASC
-            """,
+            """,  # noqa: S608
             values,
         ).fetchall()
         return [ToolActivityRecord(**dict(row)) for row in rows]
@@ -1041,52 +1022,58 @@ class AuditDB:
         self, server_id: str, tool_name: str, tool_hash: str, schema_json: str
     ) -> tuple[ToolPinRecord, bool]:
         """Pin the first schema and report whether this observation introduced drift."""
-        now = datetime.now(timezone.utc).isoformat()
-        row = self._connection.execute(
-            """
-            SELECT server_id, tool_name, pinned_hash, pinned_schema_json, status,
-                   candidate_hash, candidate_schema_json, pinned_at, updated_at
-            FROM tool_pins WHERE server_id = ? AND tool_name = ?
-            """,
-            (server_id, tool_name),
-        ).fetchone()
-        if row is None:
-            self._connection.execute(
+        now = datetime.now(UTC).isoformat()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._connection.execute(
                 """
-                INSERT INTO tool_pins
-                    (server_id, tool_name, pinned_hash, pinned_schema_json, status,
-                     candidate_hash, candidate_schema_json, pinned_at, updated_at)
-                VALUES (?, ?, ?, ?, 'PINNED', NULL, NULL, ?, ?)
+                SELECT server_id, tool_name, pinned_hash, pinned_schema_json, status,
+                       candidate_hash, candidate_schema_json, pinned_at, updated_at
+                FROM tool_pins WHERE server_id = ? AND tool_name = ?
                 """,
-                (server_id, tool_name, tool_hash, schema_json, now, now),
-            )
-            drift_started = False
-        elif tool_hash == row["pinned_hash"]:
-            self._connection.execute(
-                """
-                UPDATE tool_pins
-                SET status = 'PINNED', candidate_hash = NULL,
-                    candidate_schema_json = NULL, updated_at = ?
-                WHERE server_id = ? AND tool_name = ?
-                """,
-                (now, server_id, tool_name),
-            )
-            drift_started = False
-        else:
-            drift_started = (
-                row["status"] != "DRIFT_DETECTED"
-                or row["candidate_hash"] != tool_hash
-            )
-            self._connection.execute(
-                """
-                UPDATE tool_pins
-                SET status = 'DRIFT_DETECTED', candidate_hash = ?,
-                    candidate_schema_json = ?, updated_at = ?
-                WHERE server_id = ? AND tool_name = ?
-                """,
-                (tool_hash, schema_json, now, server_id, tool_name),
-            )
-        self._connection.commit()
+                (server_id, tool_name),
+            ).fetchone()
+            if row is None:
+                self._connection.execute(
+                    """
+                    INSERT INTO tool_pins
+                        (server_id, tool_name, pinned_hash, pinned_schema_json, status,
+                         candidate_hash, candidate_schema_json, pinned_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'PINNED', NULL, NULL, ?, ?)
+                    """,
+                    (server_id, tool_name, tool_hash, schema_json, now, now),
+                )
+                drift_started = False
+            elif tool_hash == row["pinned_hash"]:
+                self._connection.execute(
+                    """
+                    UPDATE tool_pins
+                    SET status = 'PINNED', candidate_hash = NULL,
+                        candidate_schema_json = NULL, updated_at = ?
+                    WHERE server_id = ? AND tool_name = ?
+                    """,
+                    (now, server_id, tool_name),
+                )
+                drift_started = False
+            else:
+                drift_started = (
+                    row["status"] != "DRIFT_DETECTED"
+                    or row["candidate_hash"] != tool_hash
+                )
+                self._connection.execute(
+                    """
+                    UPDATE tool_pins
+                    SET status = 'DRIFT_DETECTED', candidate_hash = ?,
+                        candidate_schema_json = ?, updated_at = ?
+                    WHERE server_id = ? AND tool_name = ?
+                    """,
+                    (tool_hash, schema_json, now, server_id, tool_name),
+                )
+            self._connection.commit()
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.rollback()
+            raise
         pin = self.get_tool_pin(server_id, tool_name)
         if pin is None:
             raise RuntimeError("Tool schema pin disappeared after observation.")
@@ -1266,14 +1253,14 @@ class AuditDB:
                 {where}
                 ORDER BY id DESC
                 {limit_clause}
-                """,
+                """,  # noqa: S608
                 values,
             ).fetchall()
             records = [AuditRecord(**dict(row)) for row in rows]
             records.reverse()
             return records
 
-        rows = self._connection.execute(
+        cursor = self._connection.execute(
             f"""
             SELECT id, timestamp, session_id, tool_name, decision, reason, session_state,
                    COALESCE(session_state_before, session_state) AS session_state_before,
@@ -1282,19 +1269,22 @@ class AuditDB:
             FROM audit_logs
             {where}
             ORDER BY id DESC
-            """,
+            """,  # noqa: S608
             values,
-        ).fetchall()
+        )
         matched: list[AuditRecord] = []
-        for row in rows:
-            record_dt = self._parse_iso_timestamp(str(row["timestamp"]), "timestamp")
-            if since_dt is not None and record_dt < since_dt:
-                continue
-            if until_dt is not None and record_dt > until_dt:
-                continue
-            matched.append(AuditRecord(**dict(row)))
-            if limit is not None and len(matched) >= limit:
-                break
+        try:
+            for row in cursor:
+                record_dt = self._parse_iso_timestamp(str(row["timestamp"]), "timestamp")
+                if since_dt is not None and record_dt < since_dt:
+                    continue
+                if until_dt is not None and record_dt > until_dt:
+                    continue
+                matched.append(AuditRecord(**dict(row)))
+                if limit is not None and len(matched) >= limit:
+                    break
+        finally:
+            cursor.close()
         matched.reverse()
         return matched
 
@@ -1344,7 +1334,7 @@ class AuditDB:
             FROM audit_logs
             WHERE decision IN ({placeholders})
             ORDER BY id DESC LIMIT ?
-            """,
+            """,  # noqa: S608
             (*decisions, limit),
         ).fetchall()
         return [AuditRecord(**dict(row)) for row in rows]
@@ -1361,6 +1351,9 @@ class AuditDB:
         server_name: str | None = None,
         transport: str = "stdio",
         request_hash: str | None = None,
+        *,
+        server_id: str | None = None,
+        candidate_hash: str | None = None,
     ) -> None:
         if transport not in {"stdio", "http", "sse"}:
             raise ValueError(f"Unknown MCP transport: {transport}")
@@ -1369,12 +1362,20 @@ class AuditDB:
             if server_name is not None
             else None
         )
-        computed_hash = approval_request_digest(session_id, tool_name, arguments)
+        computed_hash = approval_request_digest(
+            session_id,
+            tool_name,
+            arguments,
+            server_id=server_id,
+            taint_state=taint_state,
+            reason=reason,
+            candidate_hash=candidate_hash,
+        )
         if request_hash is not None and not hmac.compare_digest(
             request_hash.lower(), computed_hash
         ):
             raise ValueError("Approval request_hash does not match call payload.")
-        timestamp = datetime.now(timezone.utc).isoformat()
+        timestamp = datetime.now(UTC).isoformat()
         arguments_json = json.dumps(
             redact_sensitive_data(arguments),
             ensure_ascii=False,
@@ -1526,7 +1527,7 @@ class AuditDB:
                     raise PermissionError(
                         "SECRET_TAINT sessions cannot be declassified."
                     )
-                resolved_at = datetime.now(timezone.utc).isoformat()
+                resolved_at = datetime.now(UTC).isoformat()
                 cursor = self._connection.execute(
                     """
                     UPDATE approval_events SET decision = 'DECLASSIFIED', resolved_at = ?
@@ -1537,6 +1538,19 @@ class AuditDB:
                 if cursor.rowcount != 1:
                     self._connection.rollback()
                     return False
+                self._connection.execute(
+                    """
+                    UPDATE shared_taint
+                    SET taint_level = 'CLEAN',
+                        origin_server = NULL,
+                        origin_tool = NULL,
+                        origin_resource = NULL,
+                        reason = 'Shared taint cleared after approved declassification.',
+                        updated_at = ?
+                    WHERE taint_level != 'SECRET_TAINT'
+                    """,
+                    (resolved_at,),
+                )
                 row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
                     str(row["session_id"]),
                     str(row["tool_name"]),
@@ -1578,31 +1592,33 @@ class AuditDB:
             except Exception:
                 self._connection.rollback()
                 raise
-        row = self._connection.execute(
-            """
-            SELECT session_id, tool_name, taint_state, server_name, transport,
-                   request_hash
-            FROM approval_events
-            WHERE approval_id = ? AND decision = 'ASK_USER'
-            """,
-            (approval_id,),
-        ).fetchone()
-        if row is None:
-            return False
-        if (
-            expected_request_hash is not None
-            and row["request_hash"] is not None
-            and not hmac.compare_digest(
-                expected_request_hash.lower(), str(row["request_hash"])
-            )
-        ):
-            raise PermissionError("Approval request binding mismatch.")
-        state_before = str(row["taint_state"])
         if normalized_decision == "APPROVE_REPIN":
             if server_id is None or candidate_hash is None:
                 raise ValueError("Re-pinning requires a server id and candidate hash.")
             self._connection.execute("BEGIN IMMEDIATE")
             try:
+                row = self._connection.execute(
+                    """
+                    SELECT session_id, tool_name, taint_state, server_name, transport,
+                           request_hash
+                    FROM approval_events
+                    WHERE approval_id = ? AND decision = 'ASK_USER'
+                    """,
+                    (approval_id,),
+                ).fetchone()
+                if row is None:
+                    self._connection.rollback()
+                    return False
+                if (
+                    expected_request_hash is not None
+                    and row["request_hash"] is not None
+                    and not hmac.compare_digest(
+                        expected_request_hash.lower(), str(row["request_hash"])
+                    )
+                ):
+                    self._connection.rollback()
+                    raise PermissionError("Approval request binding mismatch.")
+                state_before = str(row["taint_state"])
                 repin_record = self._apply_tool_repin(
                     server_id,
                     str(row["tool_name"]),
@@ -1615,7 +1631,7 @@ class AuditDB:
                 if repin_record is None:
                     self._connection.rollback()
                     return False
-                resolved_at = datetime.now(timezone.utc).isoformat()
+                resolved_at = datetime.now(UTC).isoformat()
                 cursor = self._connection.execute(
                     """
                     UPDATE approval_events SET decision = 'APPROVE_REPIN', resolved_at = ?
@@ -1661,6 +1677,10 @@ class AuditDB:
                     )
                 )
                 return True
+            except PermissionError:
+                if self._connection.in_transaction:
+                    self._connection.rollback()
+                raise
             except Exception:
                 self._connection.rollback()
                 raise
@@ -1668,30 +1688,62 @@ class AuditDB:
             "ALLOW_ONCE": "ALLOW_ONCE",
             "DENY": "DENIED",
         }[normalized_decision]
-        state_after = state_before
-        resolved_at = datetime.now(timezone.utc).isoformat()
-        cursor = self._connection.execute(
-            """
-            UPDATE approval_events SET decision = ?, resolved_at = ?
-            WHERE approval_id = ? AND decision = 'ASK_USER'
-            """,
-            (result, resolved_at, approval_id),
-        )
-        if cursor.rowcount != 1:
-            self._connection.rollback()
-            return False
-        row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
-            str(row["session_id"]),
-            str(row["tool_name"]),
-            result,
-            reason,
-            state_after,
-            state_before,
-            state_after,
-            server_name=row["server_name"],
-            transport=row["transport"],
-        )
-        self._connection.commit()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._connection.execute(
+                """
+                SELECT session_id, tool_name, taint_state, server_name, transport,
+                       request_hash
+                FROM approval_events
+                WHERE approval_id = ? AND decision = 'ASK_USER'
+                """,
+                (approval_id,),
+            ).fetchone()
+            if row is None:
+                self._connection.rollback()
+                return False
+            if (
+                expected_request_hash is not None
+                and row["request_hash"] is not None
+                and not hmac.compare_digest(
+                    expected_request_hash.lower(), str(row["request_hash"])
+                )
+            ):
+                self._connection.rollback()
+                raise PermissionError("Approval request binding mismatch.")
+            state_before = str(row["taint_state"])
+            state_after = state_before
+            resolved_at = datetime.now(UTC).isoformat()
+            cursor = self._connection.execute(
+                """
+                UPDATE approval_events SET decision = ?, resolved_at = ?
+                WHERE approval_id = ? AND decision = 'ASK_USER'
+                """,
+                (result, resolved_at, approval_id),
+            )
+            if cursor.rowcount != 1:
+                self._connection.rollback()
+                return False
+            row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+                str(row["session_id"]),
+                str(row["tool_name"]),
+                result,
+                reason,
+                state_after,
+                state_before,
+                state_after,
+                server_name=row["server_name"],
+                transport=row["transport"],
+            )
+            self._connection.commit()
+        except PermissionError:
+            if self._connection.in_transaction:
+                self._connection.rollback()
+            raise
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.rollback()
+            raise
         self._append_jsonl_sink(
             AuditRecord(
                 id=row_id,
@@ -1766,7 +1818,7 @@ class AuditDB:
         ).fetchone()
         if pin is None:
             return None
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
         cursor = self._connection.execute(
             """
             UPDATE tool_pins
@@ -1832,7 +1884,7 @@ class AuditDB:
         owns_transaction = not self._connection.in_transaction
         if owns_transaction:
             self._connection.execute("BEGIN IMMEDIATE")
-        event_timestamp = timestamp or datetime.now(timezone.utc).isoformat()
+        event_timestamp = timestamp or datetime.now(UTC).isoformat()
         reason = str(redact_sensitive_data(reason))
         server_name = (
             str(redact_sensitive_data(server_name))
@@ -1886,7 +1938,16 @@ class AuditDB:
             }
             if transport != "stdio":
                 event_payload["transport"] = transport
-            event_hash = self._calculate_audit_hash(event_payload)
+            chain_state_row = self._connection.execute(
+                "SELECT chain_mode FROM audit_chain_state WHERE singleton = 1"
+            ).fetchone()
+            if chain_state_row is not None and chain_state_row["chain_mode"] == "sha256":
+                chain_mode = "sha256"
+                hmac_key = None
+            else:
+                hmac_key = self.get_audit_hmac_key(create=True)
+                chain_mode = "hmac-sha256" if hmac_key is not None else "sha256"
+            event_hash = self._calculate_audit_hash(event_payload, hmac_key=hmac_key)
             self._connection.execute(
                 "UPDATE audit_logs SET event_hash = ? WHERE id = ?",
                 (event_hash, row_id),
@@ -1894,13 +1955,14 @@ class AuditDB:
             self._connection.execute(
                 """
                 INSERT INTO audit_chain_state
-                    (singleton, last_event_id, last_event_hash)
-                VALUES (1, ?, ?)
+                    (singleton, last_event_id, last_event_hash, chain_mode)
+                VALUES (1, ?, ?, ?)
                 ON CONFLICT(singleton) DO UPDATE SET
                     last_event_id = excluded.last_event_id,
-                    last_event_hash = excluded.last_event_hash
+                    last_event_hash = excluded.last_event_hash,
+                    chain_mode = excluded.chain_mode
                 """,
-                (row_id, event_hash),
+                (row_id, event_hash, chain_mode),
             )
             if owns_transaction:
                 self._connection.commit()
@@ -1911,7 +1973,9 @@ class AuditDB:
             raise
 
     @staticmethod
-    def _calculate_audit_hash(event: dict[str, object]) -> str:
+    def _calculate_audit_hash(
+        event: dict[str, object], *, hmac_key: bytes | None = None
+    ) -> str:
         canonical = json.dumps(
             event,
             ensure_ascii=False,
@@ -1919,10 +1983,53 @@ class AuditDB:
             separators=(",", ":"),
             allow_nan=False,
         )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        encoded = canonical.encode("utf-8")
+        if hmac_key is not None:
+            return hmac.new(hmac_key, encoded, hashlib.sha256).hexdigest()
+        return hashlib.sha256(encoded).hexdigest()
 
-    def verify_audit_chain(self) -> dict[str, object]:
-        rows = self._connection.execute(
+    def _read_chain_head(self) -> tuple[int, str, str] | None:
+        try:
+            head = self._connection.execute(
+                """
+                SELECT last_event_id, last_event_hash, chain_mode
+                FROM audit_chain_state WHERE singleton = 1
+                """
+            ).fetchone()
+            if head is None:
+                return None
+            return (
+                int(head["last_event_id"]),
+                str(head["last_event_hash"]),
+                str(head["chain_mode"] or "sha256"),
+            )
+        except sqlite3.OperationalError:
+            head = self._connection.execute(
+                """
+                SELECT last_event_id, last_event_hash
+                FROM audit_chain_state WHERE singleton = 1
+                """
+            ).fetchone()
+            if head is None:
+                return None
+            return int(head["last_event_id"]), str(head["last_event_hash"]), "sha256"
+
+    def verify_audit_chain(self, *, strict: bool = False) -> dict[str, object]:
+        head_info = self._read_chain_head()
+        chain_mode = head_info[2] if head_info is not None else "sha256"
+        hmac_key: bytes | None = None
+        if chain_mode == "hmac-sha256":
+            hmac_key = self.get_audit_hmac_key(create=False)
+            if hmac_key is None:
+                return {
+                    "valid": False,
+                    "verified_rows": 0,
+                    "legacy_rows": 0,
+                    "broken_at_id": head_info[0] if head_info is not None else None,
+                    "error": "Audit HMAC key is missing; cannot verify keyed audit chain.",
+                }
+
+        cursor = self._connection.execute(
             """
             SELECT id, prev_hash, event_hash, timestamp, server_name, session_id,
                    tool_name, decision, reason, session_state,
@@ -1931,13 +2038,14 @@ class AuditDB:
                    transport
             FROM audit_logs ORDER BY id
             """
-        ).fetchall()
+        )
         legacy_rows = 0
+        first_legacy_id: int | None = None
         verified_rows = 0
         chain_started = False
         expected_prev_hash = "GENESIS"
         last_verified_id: int | None = None
-        for row in rows:
+        for row in cursor:
             row_id = int(row["id"])
             event_hash = row["event_hash"]
             if event_hash is None:
@@ -1950,6 +2058,8 @@ class AuditDB:
                         "error": "A hash is missing after the hash chain began.",
                     }
                 legacy_rows += 1
+                if first_legacy_id is None:
+                    first_legacy_id = row_id
                 continue
             chain_started = True
             if row["prev_hash"] != expected_prev_hash:
@@ -1978,8 +2088,8 @@ class AuditDB:
             }
             if row["transport"] != "stdio":
                 payload["transport"] = row["transport"]
-            calculated = self._calculate_audit_hash(payload)
-            if event_hash != calculated:
+            calculated = self._calculate_audit_hash(payload, hmac_key=hmac_key)
+            if not hmac.compare_digest(str(event_hash), calculated):
                 return {
                     "valid": False,
                     "verified_rows": verified_rows,
@@ -1990,28 +2100,28 @@ class AuditDB:
             expected_prev_hash = str(event_hash)
             last_verified_id = row_id
             verified_rows += 1
-        head = self._connection.execute(
-            """
-            SELECT last_event_id, last_event_hash FROM audit_chain_state
-            WHERE singleton = 1
-            """
-        ).fetchone()
-        if verified_rows == 0 and head is not None:
+        if strict and legacy_rows > 0:
             return {
                 "valid": False,
                 "verified_rows": verified_rows,
                 "legacy_rows": legacy_rows,
-                "broken_at_id": int(head["last_event_id"]),
+                "broken_at_id": first_legacy_id,
+                "error": "Unchained legacy audit rows are rejected in strict verification mode.",
+            }
+        if verified_rows == 0 and head_info is not None:
+            return {
+                "valid": False,
+                "verified_rows": verified_rows,
+                "legacy_rows": legacy_rows,
+                "broken_at_id": head_info[0],
                 "error": "The stored chain head points to a missing hash-chained row.",
             }
         if verified_rows and (
-            head is None
-            or int(head["last_event_id"]) != last_verified_id
-            or str(head["last_event_hash"]) != expected_prev_hash
+            head_info is None
+            or head_info[0] != last_verified_id
+            or not hmac.compare_digest(head_info[1], expected_prev_hash)
         ):
-            broken_id = (
-                int(head["last_event_id"]) if head is not None else last_verified_id
-            )
+            broken_id = head_info[0] if head_info is not None else last_verified_id
             return {
                 "valid": False,
                 "verified_rows": verified_rows,
@@ -2045,7 +2155,7 @@ class AuditDB:
         classification: str,
         session_id: str,
     ) -> ProvenanceRecord:
-        timestamp = datetime.now(timezone.utc).isoformat()
+        timestamp = datetime.now(UTC).isoformat()
         cursor = self._connection.execute(
             """
             INSERT INTO file_provenance

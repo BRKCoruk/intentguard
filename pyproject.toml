@@ -29,13 +29,14 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2,<3",
     "PyYAML>=6,<7",
     "fastapi>=0.110,<1",
-    "httpx>=0.27",
+    "httpx>=0.27,<1",
     "starlette>=0.38,<2",
     "uvicorn>=0.30,<1",
     "websockets>=14,<16",
@@ -48,12 +49,12 @@ intentguard = "intentguard.cli:main"
 test = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
-    "httpx>=0.27",
+    "httpx>=0.27,<1",
 ]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
-    "httpx>=0.27",
+    "httpx>=0.27,<1",
     "ruff>=0.6",
     "mypy>=1.11",
 ]
@@ -83,7 +84,9 @@ intentguard = ["policies/*.yaml", "hitl/static/*.html"]
     "*.sqlite*",
     "*.db",
     "dashboard.token",
+    "dashboard.proxy.token",
     "canary.salt",
+    "audit.hmac.key",
     ".env",
     ".env.*",
     "*.pem",
@@ -95,3 +98,28 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-ra"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "PIE", "PERF", "RUF"]
+ignore = ["E501", "RUF001"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S104", "S105", "S106", "S108", "S603", "S607"]
+"benchmarks/**" = ["S101", "S105", "S106"]
+"src/intentguard/sandbox.py" = ["S108", "S603"]
+"src/intentguard/proxy/mcp_stdio.py" = ["S603"]
+"src/intentguard/doctor.py" = ["S603"]
+"src/intentguard/engine/policy_engine.py" = ["S105"]
+"src/intentguard/policy_cli.py" = ["S105"]
+"src/intentguard/engine/shell_ast.py" = ["S105"]
+"src/intentguard/shell_guard.py" = ["S105"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true

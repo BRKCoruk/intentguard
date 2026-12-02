@@ -35,6 +35,34 @@ def _contains_symlink(path: str) -> bool:
     return False
 
 
+def _split_drive_prefix(path: str) -> tuple[str, str]:
+    match = re.match(r"^(?:[\\/]{2}\?[\\/][A-Za-z]:|[A-Za-z]:)", path)
+    if match:
+        return match.group(0), path[match.end() :]
+    return "", path
+
+
+def _has_ntfs_ads(path: str) -> bool:
+    """Return True if path references a Windows NTFS Alternate Data Stream."""
+    _, rest = _split_drive_prefix(path)
+    if ":" not in rest:
+        return False
+    if re.search(r":(?:\$|[A-Za-z0-9_.-]+:\$)", rest):
+        return True
+    if os.name == "nt":
+        return True
+    basename = rest.replace("\\", "/").rsplit("/", 1)[-1]
+    return ":" in basename
+
+
+def _strip_ntfs_ads(path: str) -> str:
+    """Strip Windows NTFS Alternate Data Stream suffixes from path components."""
+    prefix, rest = _split_drive_prefix(path)
+    if ":" not in rest:
+        return path
+    return prefix + re.sub(r":[^/\\]*", "", rest)
+
+
 def canonicalize_path(path: str | os.PathLike[str], workspace: str | os.PathLike[str]) -> PathResolution:
     """Resolve a path and reject targets outside the canonical workspace."""
     original = os.fspath(path)
@@ -48,6 +76,21 @@ def canonicalize_path(path: str | os.PathLike[str], workspace: str | os.PathLike
             escapes_workspace=True,
             allowed=False,
             reason="Path contains an embedded null byte.",
+        )
+    if _has_ntfs_ads(original):
+        stripped = _strip_ntfs_ads(original)
+        stripped_candidate = (
+            stripped if os.path.isabs(stripped) else os.path.join(workspace_real, stripped)
+        )
+        stripped_real = os.path.realpath(stripped_candidate)
+        return PathResolution(
+            original_path=original,
+            canonical_path=stripped_real,
+            workspace_path=workspace_real,
+            is_symlink=False,
+            escapes_workspace=True,
+            allowed=False,
+            reason="Path contains a Windows NTFS Alternate Data Stream.",
         )
     candidate = original if os.path.isabs(original) else os.path.join(workspace_real, original)
     candidate_real = os.path.realpath(candidate)
@@ -87,18 +130,29 @@ def _compile_sensitive_patterns(
 ) -> tuple[
     re.Pattern[str] | None,
     re.Pattern[str] | None,
+    re.Pattern[str] | None,
     tuple[tuple[str, tuple[str, ...] | None], ...],
 ]:
-    """Pre-compile basename and **/ glob patterns for fast path matching."""
+    """Pre-compile basename, extensionless, and **/ glob patterns for fast path matching."""
     basename_regexes: list[str] = []
+    noext_regexes: list[str] = []
     doublestar_regexes: list[str] = []
     fallback: list[tuple[str, tuple[str, ...] | None]] = []
 
     for pattern in patterns:
         if not pattern:
             continue
-        expanded = pattern.replace("~", home_path, 1) if pattern.startswith("~/") else pattern
-        normalized_pattern = os.path.normcase(expanded.replace("/", os.sep))
+        if pattern.lower().startswith("noext:"):
+            inner = pattern[6:].strip()
+            if inner:
+                noext_regexes.append(f"(?:{fnmatch.translate(os.path.normcase(inner).lower())})")
+            continue
+        expanded = (
+            pattern.replace("~", home_path, 1)
+            if pattern == "~" or pattern.startswith(("~/", "~\\"))
+            else pattern
+        )
+        normalized_pattern = os.path.normcase(expanded.replace("/", os.sep)).lower()
         if (
             "**" not in pattern
             and "/" not in normalized_pattern
@@ -109,7 +163,7 @@ def _compile_sensitive_patterns(
             continue
 
         if "**" in pattern:
-            posix_pattern = os.path.normcase(expanded).replace("\\", "/")
+            posix_pattern = os.path.normcase(expanded).replace("\\", "/").lower()
             candidates = [posix_pattern]
             if posix_pattern.startswith("**/"):
                 candidates.append(posix_pattern[3:])
@@ -120,8 +174,9 @@ def _compile_sensitive_patterns(
                 and "**" not in inner
                 and not normalized_pattern.startswith(home_path + os.sep)
             ):
-                for cand in candidates:
-                    doublestar_regexes.append(f"(?:{fnmatch.translate(cand)})")
+                doublestar_regexes.extend(
+                    f"(?:{fnmatch.translate(cand)})" for cand in candidates
+                )
                 continue
             fallback.append((normalized_pattern, tuple(candidates)))
             continue
@@ -129,8 +184,9 @@ def _compile_sensitive_patterns(
         fallback.append((normalized_pattern, None))
 
     basename_re = re.compile("|".join(basename_regexes)) if basename_regexes else None
+    noext_re = re.compile("|".join(noext_regexes)) if noext_regexes else None
     doublestar_re = re.compile("|".join(doublestar_regexes)) if doublestar_regexes else None
-    return basename_re, doublestar_re, tuple(fallback)
+    return basename_re, noext_re, doublestar_re, tuple(fallback)
 
 
 def is_sensitive_path(
@@ -143,18 +199,28 @@ def is_sensitive_path(
     """Match configured sensitive patterns against a canonical path and its basename."""
     raw_path = os.fspath(path)
     if "\x00" in raw_path:
-        sanitized = raw_path.replace("\x00", "")
-        resolved = os.path.normcase(sanitized)
+        sanitized = _strip_ntfs_ads(raw_path.replace("\x00", ""))
+        resolved = os.path.normcase(sanitized).lower()
     else:
-        resolved = os.path.normcase(raw_path if is_canonical else os.path.realpath(raw_path))
-    resolved_posix = resolved.replace(os.sep, "/").replace("\\", "/")
+        cleaned = _strip_ntfs_ads(raw_path)
+        resolved = os.path.normcase(
+            cleaned if (is_canonical and cleaned == raw_path) else os.path.realpath(cleaned)
+        ).lower()
+    resolved_posix = resolved.replace(os.sep, "/").replace("\\", "/").lower()
     basename = resolved_posix.rsplit("/", 1)[-1]
-    home_path = os.path.normcase(os.path.realpath(home or str(Path.home())))
+    home_path = os.path.normcase(os.path.realpath(home or str(Path.home()))).lower()
 
-    basename_re, doublestar_re, fallback = _compile_sensitive_patterns(
+    basename_re, noext_re, doublestar_re, fallback = _compile_sensitive_patterns(
         tuple(patterns), home_path
     )
     if basename and basename_re is not None and basename_re.match(basename) is not None:
+        return True
+    if (
+        basename
+        and "." not in basename.lstrip(".")
+        and noext_re is not None
+        and noext_re.match(basename) is not None
+    ):
         return True
     if doublestar_re is not None and doublestar_re.match(resolved_posix) is not None:
         return True
@@ -192,16 +258,18 @@ def _compile_path_patterns(
             if configured == "~" or configured.startswith(("~/", "~\\"))
             else configured
         )
-        pattern = os.path.normcase(expanded).replace("\\", "/").rstrip("/")
+        pattern = os.path.normcase(expanded).replace("\\", "/").rstrip("/").lower()
         active_patterns = [pattern]
         if pattern.startswith("**/"):
             active_patterns.append(pattern[3:])
-        for active in list(active_patterns):
-            if active.endswith("/**"):
-                active_patterns.append(active[:-3])
-        for active_pattern in active_patterns:
-            if active_pattern:
-                regexes.append(f"(?:{fnmatch.translate(active_pattern)})")
+        active_patterns.extend(
+            active[:-3] for active in list(active_patterns) if active.endswith("/**")
+        )
+        regexes.extend(
+            f"(?:{fnmatch.translate(active_pattern)})"
+            for active_pattern in active_patterns
+            if active_pattern
+        )
     if not regexes:
         return None
     return re.compile("|".join(regexes))
@@ -214,28 +282,33 @@ def matches_path_patterns(
     home: str | None = None,
 ) -> bool:
     """Match configured globs against a canonical path or its workspace-relative path."""
-    home_path = os.path.normcase(
-        os.path.realpath(home or str(Path.home()))
-    ).replace(os.sep, "/")
+    home_path = (
+        os.path.normcase(os.path.realpath(home or str(Path.home())))
+        .replace(os.sep, "/")
+        .lower()
+    )
     compiled = _compile_path_patterns(tuple(patterns), home_path)
     if compiled is None:
         return False
+    raw_canonical = _strip_ntfs_ads(os.fspath(canonical_path))
     normalized_path = (
-        os.path.normcase(os.path.normpath(os.fspath(canonical_path)))
+        os.path.normcase(os.path.normpath(raw_canonical))
         .replace(os.sep, "/")
         .replace("\\", "/")
+        .lower()
     )
     if compiled.match(normalized_path) is not None:
         return True
     workspace_real = os.path.realpath(os.fspath(workspace))
     try:
-        relative_path = os.path.relpath(os.fspath(canonical_path), workspace_real)
+        relative_path = os.path.relpath(raw_canonical, workspace_real)
     except ValueError:
-        relative_path = os.fspath(canonical_path)
+        relative_path = raw_canonical
     normalized_relative = (
         os.path.normcase(os.path.normpath(relative_path))
         .replace(os.sep, "/")
         .replace("\\", "/")
+        .lower()
     )
     return compiled.match(normalized_relative) is not None
 
@@ -291,7 +364,7 @@ def extract_paths_from_arguments(arguments: Mapping[str, object]) -> tuple[str, 
                 "source",
                 "destination",
             )
-        ) or key in {"dir", "uri", "location"}
+        ) or key in {"dir", "uri", "location", "src", "dst"}
         path_value = (
             "/" in value
             or "\\" in value

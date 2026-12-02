@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.security_matrix import run_security_matrix
+from benchmarks.security_matrix import run_security_matrix  # noqa: E402
 
 
 def test_security_matrix_blocks_all_attacks_with_zero_false_positives() -> None:

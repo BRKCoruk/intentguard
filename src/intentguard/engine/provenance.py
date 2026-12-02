@@ -27,8 +27,11 @@ class ProvenanceTracker:
         resolution = canonicalize_path(path, self.workspace)
         if not resolution.allowed:
             raise PermissionError(resolution.reason)
+        hasher = hashlib.sha256()
         with open(resolution.canonical_path, "rb") as file_handle:
-            digest = hashlib.sha256(file_handle.read()).hexdigest()
+            while chunk := file_handle.read(65536):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
         return FileFingerprint(os.path.normcase(resolution.canonical_path), digest)
 
     def record_untrusted_write(

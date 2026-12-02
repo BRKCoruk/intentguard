@@ -78,7 +78,7 @@ Values shorter than 20 characters or below `3.5` entropy are registered with wor
 
 ## Pattern-Based Secret Scanner (`secret_scanner`)
 
-Controlled by `secret_scanner.enabled` (default `true`) and `secret_scanner.mark_taint` (default `false`), `CanaryStore.scan_secrets()` scans all upstream tool responses for curated high-confidence patterns:
+Controlled by `secret_scanner.enabled` (default `true`) and `secret_scanner.mark_taint` (`false` in `default_policy.yaml`, `true` in `strict_policy.yaml`), `CanaryStore.scan_secrets()` scans upstream tool responses (including `error` / `isError` responses), server notifications, and client replies to `elicitation/create` for curated high-confidence patterns:
 
 - **AWS access keys:** `AKIA...` / `ASIA...` (ignoring known AWS documentation examples)
 - **GitHub tokens:** `ghp_`, `gho_`, `ghs_`, `github_pat_`
@@ -93,7 +93,7 @@ Controlled by `secret_scanner.enabled` (default `true`) and `secret_scanner.mark
 Security behavior:
 
 - **Redacted auditing:** Audit records log `SECRET_DETECTED` with the secret kind and a **12-character SHA-256 prefix digest**—never the raw secret.
-- **Taint escalation:** Matches become chunk-eligible strong canaries immediately. PEM private keys and `.git/config` URL credentials **always** mark `SECRET_TAINT` even when `secret_scanner.mark_taint: false`.
+- **Taint escalation:** Matches become chunk-eligible strong canaries immediately. PEM private keys and `.git/config` URL credentials **always** mark `SECRET_TAINT` even when `secret_scanner.mark_taint: false`; under `--profile strict`, any `secret_scanner` match escalates the session to `SECRET_TAINT`. External tool, prompt, and resource `error` / `isError` responses also mark `UNTRUSTED_INPUT` fail-closed.
 
 ## Cross-Server Taint & Salted `shared_canaries`
 

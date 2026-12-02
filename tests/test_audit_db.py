@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -226,7 +226,7 @@ def test_old_audit_database_migrates_and_hashes_new_rows(tmp_path: Path) -> None
         VALUES (?, ?, ?, ?, ?, ?)
         """,
         (
-            datetime.now(timezone.utc).isoformat(),
+            datetime.now(UTC).isoformat(),
             "legacy-session",
             "fetch",
             "ALLOW",
@@ -267,7 +267,7 @@ def test_http_transport_is_hash_chained_and_sensitive_url_data_is_redacted() -> 
 
 def test_shared_taint_preserves_highest_active_level_and_expires() -> None:
     database = AuditDB(":memory:")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     untrusted = database.upsert_shared_taint(
         "UNTRUSTED_INPUT",
         "fetch",
@@ -311,7 +311,7 @@ def test_shared_taint_preserves_highest_active_level_and_expires() -> None:
 
 def test_shared_taint_can_be_cleared_and_recent_activity_is_chronological() -> None:
     database = AuditDB(":memory:")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     database.upsert_shared_taint(
         "UNTRUSTED_INPUT",
         "fetch",
@@ -357,7 +357,7 @@ def test_shared_canaries_upsert_ttl_prune_and_validation() -> None:
     }
     assert "shared_canaries" in tables
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     digest_a = hashlib.sha256(b"token-a").hexdigest()
     digest_b = hashlib.sha256(b"token-b").hexdigest()
 
@@ -448,7 +448,7 @@ def test_canary_salt_lifecycle_permissions_and_symlink_protection(
 
 
 def test_query_decisions_filters_by_decision_server_time_and_limit() -> None:
-    base = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 11, 30, 12, 0, 0, tzinfo=UTC)
     database = AuditDB(":memory:")
     database.record_decision(
         "s1",
@@ -660,11 +660,11 @@ def test_jsonl_sink_appends_redacted_records_sets_0600_and_rejects_symlinks(
         target.write_text("do-not-overwrite", encoding="utf-8")
         symlink_sink = tmp_path / "symlink.jsonl"
         os.symlink(target, symlink_sink)
-        with AuditDB(tmp_path / "sym-siem.sqlite3", jsonl_sink_path=symlink_sink) as sym_db:
-            with pytest.raises(PermissionError):
-                sym_db.record_decision(
-                    "s", "tool", "ALLOW", "ok", "CLEAN"
-                )
+        with (
+            AuditDB(tmp_path / "sym-siem.sqlite3", jsonl_sink_path=symlink_sink) as sym_db,
+            pytest.raises(PermissionError),
+        ):
+            sym_db.record_decision("s", "tool", "ALLOW", "ok", "CLEAN")
         assert target.read_text(encoding="utf-8") == "do-not-overwrite"
 
 

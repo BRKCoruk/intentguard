@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import tomllib
-import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +17,7 @@ import httpx
 import pytest
 
 from intentguard import cli
-from intentguard.engine.policy_engine import Decision, PolicyEngine
+from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
 from intentguard.hitl.dashboard import ApprovalSubmission, DashboardHub
@@ -950,20 +949,19 @@ def test_http_proxy_records_upstream_failure_and_dashboard_records_hitl_and_rese
                 telemetry=recorder,
                 dashboard_records_hitl=True,
             )
-            async with app.router.lifespan_context(app):
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
-                    base_url="http://127.0.0.1:8766",
-                ) as client:
-                    resp = await client.post(
-                        "/mcp",
-                        headers={
-                            "Host": "127.0.0.1:8766",
-                            "Content-Type": "application/json",
-                        },
-                        json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
-                    )
-                    assert resp.status_code == 502
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:8766",
+            ) as client:
+                resp = await client.post(
+                    "/mcp",
+                    headers={
+                        "Host": "127.0.0.1:8766",
+                        "Content-Type": "application/json",
+                    },
+                    json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+                )
+                assert resp.status_code == 502
             await upstream_client.aclose()
 
             # DashboardHub approval & session reset telemetry
@@ -1158,7 +1156,7 @@ def test_cli_entrypoints_call_telemetry_shutdown_in_finally(
         def __init__(self, *args, **kwargs) -> None:
             self.kwargs = kwargs
 
-        async def serve(self) -> None:
+        async def serve(self, *, announce: bool = False, stream: object = None) -> None:
             raise RuntimeError("boom-dash")
 
     monkeypatch.setattr(cli, "DashboardServer", _FakeDashboardServer)

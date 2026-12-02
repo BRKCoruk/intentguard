@@ -6,11 +6,12 @@ import json
 import shutil
 import socket
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from intentguard import cli
 from intentguard.engine.policy_engine import (
     CrossServerTaintConfig,
     PolicyConfig,
@@ -21,9 +22,8 @@ from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
 from intentguard.hitl.dashboard import ApprovalResult, DashboardHub, DashboardServer
 from intentguard.hitl.tty_prompt import TtyPrompt
-from intentguard import cli
-from intentguard.proxy.interceptor import ApprovalPrompt, MCPInterceptor
 from intentguard.proxy import mcp_stdio
+from intentguard.proxy.interceptor import ApprovalPrompt, MCPInterceptor
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
 from intentguard.storage.audit_db import AuditDB
 
@@ -1231,7 +1231,7 @@ def test_expired_shared_taint_does_not_affect_a_new_proxy_session(
 ) -> None:
     async def scenario() -> None:
         database_path = tmp_path / "expired.sqlite3"
-        now = datetime.now(timezone.utc) - timedelta(seconds=5)
+        now = datetime.now(UTC) - timedelta(seconds=5)
         with AuditDB(database_path) as database:
             database.upsert_shared_taint(
                 "SECRET_TAINT",

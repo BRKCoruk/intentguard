@@ -20,12 +20,22 @@ from pydantic import ValidationError
 
 from intentguard import __version__
 from intentguard.config_installer import (
-    _is_wrapped,
-    _load_object,
-    _local_proxy_url,
-    _remote_endpoint,
-    _server_collections,
-    _string_arguments,
+    is_wrapped as _is_wrapped,
+)
+from intentguard.config_installer import (
+    load_config_object as _load_object,
+)
+from intentguard.config_installer import (
+    local_proxy_url as _local_proxy_url,
+)
+from intentguard.config_installer import (
+    remote_endpoint as _remote_endpoint,
+)
+from intentguard.config_installer import (
+    server_collections as _server_collections,
+)
+from intentguard.config_installer import (
+    string_arguments as _string_arguments,
 )
 from intentguard.policy_cli import (
     _format_validation_error,
@@ -196,7 +206,7 @@ def _check_policy(
 
     warnings = collect_policy_warnings(config)
     status: DoctorStatus = "WARN" if warnings else "PASS"
-    active_label = profile or "custom" if policy_path is not None else "default"
+    active_label = (profile or "default") if policy_path is None else "custom"
     summary = (
         f"Policy valid ({resolved_path.name}, profile={active_label}) with {len(warnings)} warning(s)."
         if warnings
@@ -288,6 +298,11 @@ def _check_audit_db(database_path: Path) -> DoctorCheck:
             ),
             details=details,
             warnings=warnings,
+        )
+
+    if int(chain["legacy_rows"]) > 0:
+        warnings.append(
+            f"Audit database contains {chain['legacy_rows']} legacy row(s) without hash-chain protection."
         )
 
     status: DoctorStatus = "WARN" if warnings else "PASS"
@@ -430,7 +445,20 @@ def _check_mcp_config(config_path: Path) -> DoctorCheck:
 
     wrapped_names: list[str] = []
     unwrapped_names: list[str] = []
+    unverified_local_proxies: list[str] = []
     warnings: list[str] = []
+    backup_path = Path(f"{config_path}.bak")
+    backup_servers: dict[str, dict[str, object]] = {}
+    has_backup = False
+    if backup_path.exists() and not backup_path.is_symlink() and backup_path.is_file():
+        try:
+            parsed_bak = _load_object(backup_path.read_text(encoding="utf-8"), backup_path)
+            backup_servers = {
+                col_name: bak_srv for col_name, bak_srv in _server_collections(parsed_bak)
+            }
+            has_backup = True
+        except (OSError, ValueError):
+            warnings.append(f"Backup configuration '{backup_path.name}' could not be parsed.")
 
     for collection_name, servers in collections:
         for server_name, entry in servers.items():
@@ -473,12 +501,34 @@ def _check_mcp_config(config_path: Path) -> DoctorCheck:
             if isinstance(remote_url, str):
                 if _local_proxy_url(remote_url) is not None:
                     wrapped_names.append(safe_name)
+                    if has_backup and server_name not in backup_servers.get(collection_name, {}):
+                        warnings.append(
+                            f"Server '{safe_name}' points to a local proxy URL but has no original entry in '{backup_path.name}'."
+                        )
+                    elif not has_backup:
+                        unverified_local_proxies.append(safe_name)
                 else:
                     try:
                         _remote_endpoint(remote_url)
                     except ValueError as error:
                         warnings.append(f"Server '{safe_name}': {error}")
                     unwrapped_names.append(safe_name)
+                continue
+
+            alt_url = next(
+                (
+                    (key, entry[key])
+                    for key in ("serverUrl", "sseUrl", "httpUrl", "endpoint")
+                    if isinstance(entry.get(key), str) and entry.get(key)
+                ),
+                None,
+            )
+            if alt_url is not None:
+                alt_key, _ = alt_url
+                unwrapped_names.append(safe_name)
+                warnings.append(
+                    f"Server '{safe_name}' uses unrecognized URL key '{alt_key}'; IntentGuard only auto-proxies 'url' entries."
+                )
 
     total = len(wrapped_names) + len(unwrapped_names)
     details: dict[str, object] = {
@@ -488,6 +538,8 @@ def _check_mcp_config(config_path: Path) -> DoctorCheck:
         "unwrapped_count": len(unwrapped_names),
         "wrapped_servers": wrapped_names,
         "unwrapped_servers": unwrapped_names,
+        "backup_present": has_backup,
+        "unverified_local_proxies": unverified_local_proxies,
     }
 
     if total == 0:
@@ -518,9 +570,14 @@ def _check_mcp_config(config_path: Path) -> DoctorCheck:
     return DoctorCheck(
         id="mcp_config",
         name="MCP Client Config",
-        status="PASS",
-        summary=f"All {total}/{total} MCP server(s) are wrapped by IntentGuard.",
+        status="WARN" if warnings else "PASS",
+        summary=(
+            f"All {total}/{total} MCP server(s) wrapped with {len(warnings)} warning(s)."
+            if warnings
+            else f"All {total}/{total} MCP server(s) are wrapped by IntentGuard."
+        ),
         details=details,
+        warnings=warnings,
     )
 
 
@@ -580,15 +637,20 @@ def format_doctor_text(report: Mapping[str, object]) -> str:
     """Format a doctor report as concise human-readable diagnostic lines."""
     lines = ["IntentGuard Doctor"]
     checks = report.get("checks", [])
-    assert isinstance(checks, list)
+    if not isinstance(checks, list):
+        raise TypeError("Doctor report 'checks' must be a list.")
     for item in checks:
-        assert isinstance(item, dict)
+        if not isinstance(item, dict):
+            raise TypeError("Each doctor check entry must be a dict.")
         lines.append(f"[{item['status']}] {item['name']}: {item['summary']}")
-        for warning in item.get("warnings", []):
-            if warning != item["summary"]:
-                lines.append(f"       warning: {warning}")
+        lines.extend(
+            f"       warning: {warning}"
+            for warning in item.get("warnings", [])
+            if warning != item["summary"]
+        )
     summary = report["summary"]
-    assert isinstance(summary, dict)
+    if not isinstance(summary, dict):
+        raise TypeError("Doctor report 'summary' must be a dict.")
     lines.append(
         f"Summary: {summary['pass']} passed, {summary['warn']} warning(s), "
         f"{summary['fail']} failed (strict={'on' if report.get('strict') else 'off'})."

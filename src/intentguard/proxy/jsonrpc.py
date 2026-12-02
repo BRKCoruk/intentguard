@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-
 JSONRPC_BATCH_UNSUPPORTED_MESSAGE = (
     "JSON-RPC batch requests are not supported by IntentGuard."
 )
@@ -32,16 +31,20 @@ def _verify_json_depth(value: object, max_depth: int) -> None:
             if depth > max_depth:
                 raise ValueError("JSON nesting depth exceeds maximum allowed.")
             next_depth = depth + 1
-            for child in current.values():
-                if isinstance(child, (dict, list)):
-                    stack.append((child, next_depth))
+            stack.extend(
+                (child, next_depth)
+                for child in current.values()
+                if isinstance(child, (dict, list))
+            )
         elif isinstance(current, list):
             if depth > max_depth:
                 raise ValueError("JSON nesting depth exceeds maximum allowed.")
             next_depth = depth + 1
-            for child in current:
-                if isinstance(child, (dict, list)):
-                    stack.append((child, next_depth))
+            stack.extend(
+                (child, next_depth)
+                for child in current
+                if isinstance(child, (dict, list))
+            )
 
 
 def parse_json_strict(
@@ -68,8 +71,16 @@ def is_jsonrpc_batch(message: object) -> bool:
     return isinstance(message, list)
 
 
+def _is_valid_jsonrpc_id(value: object) -> bool:
+    return value is None or (isinstance(value, (str, int)) and not isinstance(value, bool))
+
+
 def is_jsonrpc_message(message: object) -> bool:
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return False
+    if "id" in message and not _is_valid_jsonrpc_id(message.get("id")):
+        return False
+    if "params" in message and not isinstance(message.get("params"), (dict, list)):
         return False
     method = message.get("method")
     if isinstance(method, str):
@@ -77,13 +88,15 @@ def is_jsonrpc_message(message: object) -> bool:
     if "id" not in message or ("result" in message) == ("error" in message):
         return False
     error = message.get("error")
-    if "error" in message and (
-        not isinstance(error, dict)
-        or not isinstance(error.get("code"), int)
-        or not isinstance(error.get("message"), str)
-    ):
-        return False
-    return True
+    return not (
+        "error" in message
+        and (
+            not isinstance(error, dict)
+            or isinstance(error.get("code"), bool)
+            or not isinstance(error.get("code"), int)
+            or not isinstance(error.get("message"), str)
+        )
+    )
 
 
 def encode_message(message: dict[str, object]) -> bytes:

@@ -31,7 +31,7 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "event_hash",
 )
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "\t", "\r")
 
 
 def sanitize_csv_cell(value: object) -> str:
@@ -66,7 +66,8 @@ def record_to_export_dict(record: AuditRecord) -> dict[str, object]:
         "event_hash": record.event_hash,
     }
     redacted = redact_sensitive_data(raw)
-    assert isinstance(redacted, dict)
+    if not isinstance(redacted, dict):
+        raise TypeError("Redacted audit record must be a dictionary.")
     return redacted
 
 

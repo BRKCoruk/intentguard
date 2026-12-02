@@ -71,7 +71,7 @@ def _expand_user_path(raw_path: str, home: Path | None) -> str:
     if home is not None:
         if raw_path == "~":
             return os.fspath(home)
-        if raw_path.startswith("~/") or raw_path.startswith("~\\"):
+        if raw_path.startswith(("~/", "~\\")):
             return os.fspath(home / raw_path[2:])
     return os.path.expanduser(raw_path)
 
@@ -267,7 +267,7 @@ def validate_extra_bind_path(
             )
 
     base_name = os.path.basename(os.path.normcase(resolved))
-    if base_name in {"dashboard.token", "canary.salt"}:
+    if base_name in {"dashboard.token", "dashboard.proxy.token", "canary.salt", "audit.hmac.key"}:
         raise ValueError(
             f"Refusing sandbox bind for protected IntentGuard secret file: {raw_path}"
         )
@@ -693,8 +693,10 @@ def build_seatbelt_profile(
         '  (literal "/dev/zero")',
         '  (literal "/dev/dtracehelper")',
     ]
-    for prefix in runtime_prefixes:
-        lines.append(f'  (subpath "{_validate_sbpl_path(prefix, "runtime prefix")}")')
+    lines.extend(
+        f'  (subpath "{_validate_sbpl_path(prefix, "runtime prefix")}")'
+        for prefix in runtime_prefixes
+    )
     lines.append(")")
     lines.extend(
         [
@@ -710,10 +712,8 @@ def build_seatbelt_profile(
         lines.append(f'  (subpath "{sb_tmp_real}")')
     lines.append(")")
 
-    for ro_path in validated_ro:
-        lines.append(f'(allow file-read* (subpath "{ro_path}"))')
-    for rw_path in validated_rw:
-        lines.append(f'(allow file-read* file-write* (subpath "{rw_path}"))')
+    lines.extend(f'(allow file-read* (subpath "{ro_path}"))' for ro_path in validated_ro)
+    lines.extend(f'(allow file-read* file-write* (subpath "{rw_path}"))' for rw_path in validated_rw)
 
     if config.no_network:
         lines.append("(deny network*)")
@@ -742,11 +742,9 @@ def build_seatbelt_profile(
                 deny_literals.append(variant)
 
     lines.append("(deny file-read* file-write*")
-    for sp in deny_subpaths:
-        lines.append(f'  (subpath "{sp}")')
-    for lit in deny_literals:
-        lines.append(f'  (literal "{lit}")')
-    lines.append('  (regex #".*/(dashboard\\.token|canary\\.salt)$")')
+    lines.extend(f'  (subpath "{sp}")' for sp in deny_subpaths)
+    lines.extend(f'  (literal "{lit}")' for lit in deny_literals)
+    lines.append('  (regex #".*/(dashboard\\.token|dashboard\\.proxy\\.token|canary\\.salt|audit\\.hmac\\.key)$")')
     lines.append(")")
     return "\n".join(lines) + "\n"
 

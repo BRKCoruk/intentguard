@@ -4,11 +4,9 @@ import json
 import os
 from urllib.parse import quote
 
-import pytest
-
 from intentguard.engine.canary import (
-    CanaryStore,
     _MAX_VARIANTS,
+    CanaryStore,
     _resolve_variants,
     hash_canary_token,
 )

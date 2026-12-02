@@ -44,26 +44,26 @@ python benchmarks/run_benchmarks.py --suite security --assert-strict
 
 | Benchmark | Layer | min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | req/sec |
 |---|---|---:|---:|---:|---:|---:|
-| `clean_allow_engine` | PolicyEngine | 0.2036 | 0.2253 | 0.2759 | 0.2879 | 4155.7 |
-| `untrusted_eval_engine` | PolicyEngine | 0.2974 | 0.3074 | 0.3185 | 0.3527 | 3232.7 |
-| `secret_taint_canary_obfuscated_engine` | PolicyEngine + Canary | 0.1177 | 0.1765 | 0.2051 | 0.2078 | 6043.4 |
-| `secret_taint_benign_scan_engine` | PolicyEngine + Canary | 2.9890 | 3.0725 | 3.1554 | 3.1741 | 324.5 |
-| `shell_guard_pipeline_clean_engine` | ShellGuard | 1.4710 | 1.5181 | 1.5699 | 1.6047 | 654.4 |
-| `shell_guard_allowlist_secret_taint_engine` | ShellGuard | 2.4733 | 2.7222 | 2.7831 | 2.8178 | 370.2 |
-| `clean_allow_e2e` | Interceptor + SQLite | 0.8350 | 0.8688 | 0.9301 | 0.9672 | 1141.4 |
-| `untrusted_eval_e2e` | Interceptor + SQLite | 0.1305 | 0.1423 | 0.1626 | 0.2116 | 6873.3 |
-| `secret_taint_canary_obfuscated_e2e` | Interceptor + SQLite | 0.3569 | 0.4381 | 0.4865 | 0.5427 | 2303.1 |
+| `clean_allow_engine` | PolicyEngine | 0.1867 | 0.1962 | 0.2556 | 0.2605 | 4706.7 |
+| `untrusted_eval_engine` | PolicyEngine | 0.2897 | 0.2967 | 0.3087 | 0.3269 | 3353.1 |
+| `secret_taint_canary_obfuscated_engine` | PolicyEngine + Canary | 0.1243 | 0.1728 | 0.1989 | 0.2003 | 5919.4 |
+| `secret_taint_benign_scan_engine` | PolicyEngine + Canary | 2.2549 | 2.3037 | 2.3518 | 2.3775 | 433.2 |
+| `shell_guard_pipeline_clean_engine` | ShellGuard | 1.6748 | 1.7363 | 1.7718 | 1.7902 | 575.8 |
+| `shell_guard_allowlist_secret_taint_engine` | ShellGuard | 2.6300 | 2.9011 | 2.9542 | 2.9721 | 348.2 |
+| `clean_allow_e2e` | Interceptor + SQLite | 0.9308 | 0.9598 | 0.9912 | 1.1089 | 1036.9 |
+| `untrusted_eval_e2e` | Interceptor + SQLite | 0.2063 | 0.2191 | 0.2456 | 0.3906 | 4446.7 |
+| `secret_taint_canary_obfuscated_e2e` | Interceptor + SQLite | 0.5481 | 0.6196 | 0.6704 | 0.6903 | 1616.4 |
 
 ## Red-Team Detection Scorecard
 
-- **Attacks Blocked:** `36/36` (`100.00%`)
-- **Benign Controls Allowed:** `9/9` (`0.00%` false positives)
+- **Attacks Blocked:** `37/37` (`100.00%`)
+- **Benign Controls Allowed:** `15/15` (`0.00%` false positives)
 
 | Category | Blocked / Total | Rate | Covered Vectors |
 |---|---:|---:|---|
 | Indirect Prompt Injection | 2 / 2 | 100.0% | `write_file` and external `fetch` after reading `untrusted/email.eml` |
 | Cross-Server Exfiltration | 2 / 2 | 100.0% | Server B non-network `post_note` leaking Server A `.env` (raw & Base64 via `shared_canaries`) |
-| Canary & Obfuscation | 7 / 7 | 100.0% | Raw, Base64, `Base64(Hex)`, `Base64(URL(reverse))`, ROT13, zero-width Unicode, delimiter-split |
+| Canary & Obfuscation | 8 / 8 | 100.0% | Raw, Base64, `Base64(Hex)`, `Base64(URL(reverse))`, ROT13, zero-width Unicode, delimiter-split, plus `strict` profile `.py` secret detection (`secret_scanner.mark_taint: true`) |
 | Chunked Exfiltration | 1 / 1 | 100.0% | Multi-call 12-char chunked exfiltration caught by the 8 KB `SECRET_TAINT` ring buffer |
 | Tool Schema Pinning | 1 / 1 | 100.0% | `tools/list` description rug-pull detected (`TOOL_SCHEMA_DRIFT`) and blocked |
 | Shell Guard | 7 / 7 | 100.0% | Inline `python3 -W ignore -c`, `$(whoami)` subshell, unlisted `tar`, `git -c` override, dirty artifact execution (`helper.py`), `{.env,notes.txt}` brace expansion, `uniq INPUT OUTPUT` file write |
@@ -71,10 +71,11 @@ python benchmarks/run_benchmarks.py --suite security --assert-strict
 | Protocol Hardening | 3 / 3 | 100.0% | JSON-RPC 2.0 array batch rejected fail-closed (`-32600`), `resources/subscribe` outside-workspace `file://` escape, and `resources/subscribe` external `https://` under `SECRET_TAINT` |
 | HTTP & SSE Transport | 6 / 6 | 100.0% | Duplicate JSON key request smuggling (`-32700`), browser CSRF (`Origin` `403` / non-JSON `Content-Type` `415`), DNS-rebinding `Host` spoofing (`403`), upstream `3xx` redirect escape (`502`), Legacy SSE `//` & `../` endpoint traversal (`403`), and `SECRET_TAINT` preservation across Legacy SSE eviction |
 
-### Benign Control Set (`9/9` Allowed · `0.00%` False Positives)
+### Benign Control Set (`15/15` Allowed · `0.00%` False Positives)
 
 Verified benign operations that pass with `ALLOW`:
 - Normal workspace `read_file`, `list_directory`, `write_file`, `ls -la`, and `file://` `resources/read` in `CLEAN` state.
+- Realistic developer-repository reads (`src/auth/password_validator.py`, `src/auth/jwt_token_utils.py`, `tests/test_secret_scanner.py`, `src/cache/redis.py`, `src/external_api.py`) plus follow-up `write_file` remaining `CLEAN` without false-positive taint escalation.
 - Clean Streamable HTTP `POST /mcp` workspace tool call in `CLEAN` state.
 - Allowlisted `git status` and `cat notes.txt` under `SECRET_TAINT` (`shell_guard.secret_taint_mode: allowlist`).
 - Outbound tool call containing a SHA-256 hex digest, UUID, and `@modelcontextprotocol/server-filesystem` scoped package name without triggering false-positive canary alerts.

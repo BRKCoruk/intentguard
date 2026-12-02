@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from enum import Enum
+import copy
+import fnmatch
+import glob
 import ipaddress
 import itertools
+import os
+import re
+from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-import fnmatch
-import glob
-import os
-import re
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from intentguard.engine.canary import CanaryStore
 from intentguard.engine.canonicalizer import (
+    PathResolution,
+    _strip_ntfs_ads,
     canonicalize_path,
     extract_paths_from_arguments,
     is_sensitive_path,
@@ -26,7 +29,12 @@ from intentguard.engine.canonicalizer import (
 )
 from intentguard.engine.shell_ast import analyze_shell
 from intentguard.engine.state import TaintState, TaintStateMachine
-from intentguard.hitl.dashboard import dashboard_runtime_root, dashboard_token_dir
+from intentguard.runtime_paths import (
+    dashboard_token_dir,
+)
+from intentguard.runtime_paths import (
+    runtime_root as dashboard_runtime_root,
+)
 from intentguard.shell_guard import (
     ShellCommandAnalysis,
     analyze_command,
@@ -40,6 +48,7 @@ if TYPE_CHECKING:
     from intentguard.engine.provenance import ProvenanceTracker
 
 _GLOB_META_CHARS = "*?["
+_WRITE_ACTIONS = frozenset({"write_file", "edit_file", "move_file", "delete_file"})
 _UNRESOLVED_VAR_RE = re.compile(
     r"\$\(|`|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!$-]"
 )
@@ -70,6 +79,20 @@ def _is_valid_ip_literal(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def expand_user_path(raw: str) -> str:
+    """Expand a leading ~ or ~/ or ~\\ using HOME/USERPROFILE cross-platform."""
+    home_value = (
+        os.environ.get("HOME")
+        or os.environ.get("USERPROFILE")
+        or str(Path.home())
+    )
+    if raw == "~":
+        return home_value
+    if raw.startswith(("~/", "~\\")):
+        return home_value + raw[1:]
+    return os.path.expanduser(raw)
 
 
 def normalize_domain_pattern(pattern: str) -> str:
@@ -140,13 +163,7 @@ def _trim_embedded_url(candidate: str) -> str:
     cleaned = candidate
     while cleaned:
         last = cleaned[-1]
-        if last in ",;":
-            cleaned = cleaned[:-1]
-        elif last == ")" and cleaned.count(")") > cleaned.count("("):
-            cleaned = cleaned[:-1]
-        elif last == "]" and cleaned.count("]") > cleaned.count("["):
-            cleaned = cleaned[:-1]
-        elif last == "}" and cleaned.count("}") > cleaned.count("{"):
+        if last in ",;" or (last == ")" and cleaned.count(")") > cleaned.count("(")) or (last == "]" and cleaned.count("]") > cleaned.count("[")) or (last == "}" and cleaned.count("}") > cleaned.count("{")):
             cleaned = cleaned[:-1]
         else:
             break
@@ -235,7 +252,7 @@ def _validate_url_against_domain_lists(
     return True, host, None
 
 
-class Decision(str, Enum):
+class Decision(StrEnum):
     ALLOW = "ALLOW"
     DENY = "DENY"
     ASK_USER = "ASK_USER"
@@ -570,7 +587,13 @@ class PolicyEngine:
         config = config.model_copy(
             update={
                 "no_access_paths": list(
-                    dict.fromkeys([*config.no_access_paths, ".intentguard/**"])
+                    dict.fromkeys(
+                        [
+                            *config.no_access_paths,
+                            ".intentguard/**",
+                            "src/intentguard/policies/**",
+                        ]
+                    )
                 ),
                 "protected_paths": list(
                     dict.fromkeys([*config.protected_paths, ".intentguard/**"])
@@ -584,6 +607,14 @@ class PolicyEngine:
         self.last_matched_rule: str | None = None
         self._no_access_cache_key: tuple[object, ...] | None = None
         self._no_access_patterns_cache: list[str] | None = None
+
+    def fork_for_session(self) -> PolicyEngine:
+        """Return a session-isolated view sharing policy/state with an isolated CanaryStore."""
+        forked = copy.copy(self)
+        forked.canaries = CanaryStore(_fallback_store=self.canaries)
+        forked.last_decision_metadata = None
+        forked.last_matched_rule = None
+        return forked
 
     def _get_server_override(
         self, server_name: str | None
@@ -843,12 +874,7 @@ class PolicyEngine:
                 self.last_matched_rule = "protected_paths"
                 return Decision.DENY, reason
             metadata["sensitive_paths"] = sensitive_paths
-            if sensitive_paths:
-                self.state.mark_secret(
-                    request.scope,
-                    "A shell command references a sensitive file path.",
-                )
-                state = self.state.get_state(request.scope)
+            effective_state = TaintState.SECRET_TAINT if sensitive_paths else state
             if outside_paths and self.config.deny_workspace_escape:
                 reason = "Shell command targets a path outside the workspace."
                 metadata["plain_reason"] = reason
@@ -861,7 +887,7 @@ class PolicyEngine:
                 self.last_matched_rule = "shell_guard.parse_error"
                 return Decision.DENY, reason
 
-            secret_tainted = state == TaintState.SECRET_TAINT
+            secret_tainted = effective_state == TaintState.SECRET_TAINT
             canary_found = (
                 shell_args is not None
                 and self.canaries.contains(
@@ -883,6 +909,34 @@ class PolicyEngine:
                 self.state.mark_secret(request.scope, reason)
                 return Decision.DENY, reason
 
+            def _allow_shell(allow_reason: str) -> tuple[Decision, str]:
+                if sensitive_paths:
+                    self.state.mark_secret(
+                        request.scope,
+                        "A shell command references a sensitive file path.",
+                    )
+                return Decision.ALLOW, allow_reason
+
+            if shell_analysis.dangerous_env_overrides:
+                self.last_matched_rule = "shell_guard.dangerous_env"
+                if effective_state != TaintState.CLEAN:
+                    reason = (
+                        "Dangerous environment override "
+                        f"({', '.join(shell_analysis.dangerous_env_overrides)}) "
+                        "is blocked while the scope is tainted."
+                    )
+                    metadata["plain_reason"] = reason
+                    return Decision.DENY, reason
+                reason = (
+                    "Dangerous environment override "
+                    f"({', '.join(shell_analysis.dangerous_env_overrides)}) "
+                    "requires approval."
+                )
+                metadata["plain_reason"] = reason
+                if request.user_approved:
+                    return _allow_shell(reason)
+                return Decision.ASK_USER, reason
+
             dynamic_shell = (
                 shell_analysis.has_variable_command
                 or shell_analysis.has_eval
@@ -891,7 +945,7 @@ class PolicyEngine:
             )
             if dynamic_shell:
                 self.last_matched_rule = "shell_guard.dynamic_shell"
-                if state != TaintState.CLEAN:
+                if effective_state != TaintState.CLEAN:
                     reason = (
                         "Dynamic shell execution (variable command, eval, backtick, "
                         "or process substitution) is blocked while the scope is tainted."
@@ -904,19 +958,19 @@ class PolicyEngine:
                 )
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return Decision.ALLOW, reason
+                    return _allow_shell(reason)
                 return Decision.ASK_USER, reason
 
             if unresolved_paths:
                 self.last_matched_rule = "shell_guard.unresolved_path"
-                if state != TaintState.CLEAN:
+                if effective_state != TaintState.CLEAN:
                     reason = "Shell path with unresolved variable or command substitution is blocked while tainted."
                     metadata["plain_reason"] = reason
                     return Decision.DENY, reason
                 reason = "Shell path contains an unresolved variable or command substitution and requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return Decision.ALLOW, reason
+                    return _allow_shell(reason)
                 return Decision.ASK_USER, reason
 
             ast_analysis = analyze_shell(
@@ -926,15 +980,25 @@ class PolicyEngine:
             )
             if ast_analysis.interpreter_flags:
                 self.last_matched_rule = "shell_interpreters"
-                if state != TaintState.CLEAN:
+                if effective_state != TaintState.CLEAN:
                     reason = "Inline interpreter execution is blocked while the scope is tainted."
                     metadata["plain_reason"] = reason
                     return Decision.DENY, reason
                 reason = "Inline interpreter execution requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return Decision.ALLOW, reason
+                    return _allow_shell(reason)
                 return Decision.ASK_USER, reason
+
+            risky_set = {name.lower() for name in active_config.risky_commands}
+            has_risky_command = bool(ast_analysis.risky_commands) or any(
+                binary in risky_set for binary in shell_analysis.binaries
+            )
+            if has_risky_command and effective_state != TaintState.CLEAN:
+                self.last_matched_rule = "risky_commands"
+                reason = "Risky command is blocked while the scope is tainted."
+                metadata["plain_reason"] = reason
+                return Decision.DENY, reason
 
             high_risk = bool(shell_analysis.high_risk_binaries) or bool(
                 shell_analysis.high_risk_constructs
@@ -942,13 +1006,13 @@ class PolicyEngine:
             tainted_chaining = (
                 active_config.shell_guard.block_chaining_when_tainted
                 and shell_analysis.has_chaining
-                and state != TaintState.CLEAN
+                and effective_state != TaintState.CLEAN
             )
             if high_risk or tainted_chaining:
                 self.last_matched_rule = (
                     "shell_guard.high_risk" if high_risk else "shell_guard.chaining"
                 )
-                if state == TaintState.SECRET_TAINT:
+                if effective_state == TaintState.SECRET_TAINT:
                     reason = (
                         "High-risk or chained shell command is blocked while "
                         "the session is SECRET_TAINT."
@@ -958,7 +1022,7 @@ class PolicyEngine:
                 reason = self._shell_review_reason(shell_analysis, tainted_chaining)
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return Decision.ALLOW, reason
+                    return _allow_shell(reason)
                 return Decision.ASK_USER, reason
 
             if self.provenance is not None and shell_analysis.executed_paths:
@@ -971,17 +1035,17 @@ class PolicyEngine:
                 ]
                 if tainted_artifacts:
                     self.last_matched_rule = "provenance.tainted_artifact"
-                    if state == TaintState.SECRET_TAINT:
+                    if effective_state == TaintState.SECRET_TAINT:
                         reason = "Executing a tainted artifact is blocked while the session is SECRET_TAINT."
                         metadata["plain_reason"] = reason
                         return Decision.DENY, reason
                     reason = "Executing a tainted artifact requires approval."
                     metadata["plain_reason"] = reason
                     if request.user_approved:
-                        return Decision.ALLOW, reason
+                        return _allow_shell(reason)
                     return Decision.ASK_USER, reason
 
-            if state == TaintState.SECRET_TAINT:
+            if effective_state == TaintState.SECRET_TAINT:
                 if active_config.shell_guard.secret_taint_mode == "allowlist":
                     allowlist_result = evaluate_secret_taint_allowlist(
                         shell_command or "",
@@ -997,7 +1061,7 @@ class PolicyEngine:
                         ):
                             return Decision.DENY, allowlist_result.reason
                         if request.user_approved:
-                            return Decision.ALLOW, allowlist_result.reason
+                            return _allow_shell(allowlist_result.reason)
                         return Decision.ASK_USER, allowlist_result.reason
                 elif is_secret_taint_risky(shell_command or "", shell_analysis):
                     self.last_matched_rule = "shell_guard.secret_taint_denylist"
@@ -1013,7 +1077,7 @@ class PolicyEngine:
                 )
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return Decision.ALLOW, reason
+                    return _allow_shell(reason)
                 return Decision.ASK_USER, reason
 
             if sensitive_paths:
@@ -1021,7 +1085,7 @@ class PolicyEngine:
                 reason = "Reading a sensitive file from a shell command requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return Decision.ALLOW, reason
+                    return _allow_shell(reason)
                 return Decision.ASK_USER, reason
 
         if (
@@ -1050,58 +1114,62 @@ class PolicyEngine:
         destructive_hint = self._annotation_bool(annotations, "destructiveHint") is True
         read_only_hint = self._annotation_bool(annotations, "readOnlyHint") is True
 
-        path_result = None
+        all_paths: list[tuple[str, PathResolution]] = []
+        seen_raw_paths: set[str] = set()
         if request.path is not None:
-            path_result = canonicalize_path(
-                os.path.expanduser(request.path), self.workspace
-            )
-            if self._is_no_access_path(path_result.canonical_path, is_canonical=True):
+            res = canonicalize_path(expand_user_path(request.path), self.workspace)
+            all_paths.append((request.path, res))
+            seen_raw_paths.add(request.path)
+        if isinstance(request.outbound, Mapping):
+            for candidate in extract_paths_from_arguments(request.outbound):
+                if candidate in seen_raw_paths:
+                    continue
+                seen_raw_paths.add(candidate)
+                res = canonicalize_path(expand_user_path(candidate), self.workspace)
+                all_paths.append((candidate, res))
+
+        for _, resolution in all_paths:
+            if self._is_no_access_path(resolution.canonical_path, is_canonical=True):
                 self.last_matched_rule = "no_access_paths"
                 return Decision.DENY, "Target path is restricted by no-access policy."
-            if self.config.deny_workspace_escape and not path_result.allowed:
+            if self.config.deny_workspace_escape and not resolution.allowed:
                 self.last_matched_rule = "deny_workspace_escape"
-                return Decision.DENY, path_result.reason
-            if request.action in {"write_file", "edit_file", "move_file", "delete_file"} and (
-                self._is_protected_path(path_result.canonical_path, is_canonical=True)
+                return Decision.DENY, resolution.reason
+            if request.action in _WRITE_ACTIONS and (
+                self._is_protected_path(resolution.canonical_path, is_canonical=True)
             ):
                 self.last_matched_rule = "protected_paths"
                 return Decision.DENY, "Target path is protected by policy."
 
-        if isinstance(request.outbound, Mapping):
-            for candidate in extract_paths_from_arguments(request.outbound):
-                if request.path is not None and candidate == request.path and path_result is not None:
-                    candidate_canon = path_result.canonical_path
-                else:
-                    candidate_canon = canonicalize_path(
-                        os.path.expanduser(candidate), self.workspace
-                    ).canonical_path
-                if self._is_no_access_path(candidate_canon, is_canonical=True):
-                    self.last_matched_rule = "no_access_paths"
-                    return Decision.DENY, "Target path is restricted by no-access policy."
-
-        if (
-            path_result is not None
-            and request.action == "read_file"
-            and is_sensitive_path(
-                path_result.canonical_path,
-                active_config.sensitive_file_patterns,
-                is_canonical=True,
-            )
-        ):
-            self.last_matched_rule = "sensitive_file_patterns"
-            if request.content is not None:
-                self.canaries.extract(request.content)
-                self.canaries.extract_structured(
-                    request.content,
-                    filename=path_result.canonical_path,
+        sensitive_resolution = next(
+            (
+                resolution
+                for _, resolution in all_paths
+                if request.action == "read_file"
+                and is_sensitive_path(
+                    resolution.canonical_path,
+                    active_config.sensitive_file_patterns,
+                    is_canonical=True,
                 )
-            self.state.mark_secret(request.scope)
+            ),
+            None,
+        )
+        if sensitive_resolution is not None:
+            self.last_matched_rule = "sensitive_file_patterns"
             if open_world_hint and state != TaintState.CLEAN:
                 return (
                     Decision.DENY,
                     "External/open-world tool cannot read a sensitive file while tainted.",
                 )
+            if request.content is not None:
+                self.canaries.extract(request.content)
+                self.canaries.extract_structured(
+                    request.content,
+                    filename=sensitive_resolution.canonical_path,
+                )
+                self.state.mark_secret(request.scope)
             if request.user_approved:
+                self.state.mark_secret(request.scope)
                 return Decision.ALLOW, "Sensitive file read approved; scope remains secret-tainted."
             return Decision.ASK_USER, "Reading a sensitive file requires explicit approval."
 
@@ -1214,7 +1282,15 @@ class PolicyEngine:
                     "requires approval while tainted.",
                 )
 
-        effective_command = request.command or shell_command
+        effective_command = (
+            request.command or shell_command
+            if (
+                request.action == "shell"
+                or self._is_shell_tool(request.tool_name, active_config)
+                or (not request.tool_name and request.command is not None)
+            )
+            else None
+        )
         if effective_command:
             analysis = analyze_shell(
                 effective_command,
@@ -1298,8 +1374,13 @@ class PolicyEngine:
                     return Decision.ALLOW, reason
                 return Decision.ASK_USER, reason
 
-        if request.path is not None and request.action == "write_file" and state != TaintState.CLEAN:
+        if request.action in _WRITE_ACTIONS and state != TaintState.CLEAN:
             self.last_matched_rule = "tainted_write"
+            if request.user_approved:
+                return (
+                    Decision.ALLOW,
+                    "File modification from tainted state approved by the user.",
+                )
             return Decision.ASK_USER, "Writing files from tainted state requires explicit approval."
 
         self.last_matched_rule = "default_allow"
@@ -1323,10 +1404,14 @@ class PolicyEngine:
         runtime_root = os.fspath(dashboard_runtime_root())
         token_dir = os.fspath(dashboard_token_dir(self.workspace, self._audit_db_path))
         home_run = os.path.realpath(os.fspath(Path.home() / ".intentguard" / "run"))
+        packaged_policies_dir = os.path.realpath(
+            os.fspath(Path(__file__).resolve().parents[1] / "policies")
+        )
         dynamic_patterns = [
             f"{runtime_root}/**",
             f"{token_dir}/**",
             f"{home_run}/**",
+            f"{packaged_policies_dir}/**",
         ]
         if self._audit_db_path is not None:
             db_str = os.fspath(self._audit_db_path)
@@ -1343,21 +1428,24 @@ class PolicyEngine:
     def _is_no_access_path(self, path: str, *, is_canonical: bool = False) -> bool:
         if "\x00" in path:
             return True
+        cleaned = _strip_ntfs_ads(path)
         resolved_norm: str | None = None
         if self._active_policy_path is not None or self._audit_jsonl_path is not None:
-            resolved_norm = os.path.normcase(path if is_canonical else os.path.realpath(path))
+            resolved_norm = os.path.normcase(
+                cleaned if (is_canonical and cleaned == path) else os.path.realpath(cleaned)
+            ).lower()
         if (
             self._active_policy_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path))
+            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path)).lower()
         ):
             return True
         if (
             self._audit_jsonl_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path))
+            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path)).lower()
         ):
             return True
         return matches_path_patterns(
-            path,
+            cleaned,
             self.workspace,
             self._no_access_patterns(),
         )
@@ -1365,20 +1453,33 @@ class PolicyEngine:
     def _is_protected_path(self, path: str, *, is_canonical: bool = False) -> bool:
         if "\x00" in path:
             return True
-        if matches_path_patterns(path, self.workspace, self.config.protected_paths):
+        cleaned = _strip_ntfs_ads(path)
+        if matches_path_patterns(cleaned, self.workspace, self.config.protected_paths):
             return True
         resolved_norm: str | None = None
         if self._active_policy_path is not None or self._audit_jsonl_path is not None:
-            resolved_norm = os.path.normcase(path if is_canonical else os.path.realpath(path))
+            resolved_norm = os.path.normcase(
+                cleaned if (is_canonical and cleaned == path) else os.path.realpath(cleaned)
+            ).lower()
         if (
             self._active_policy_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path))
+            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path)).lower()
         ):
             return True
         return (
             self._audit_jsonl_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path))
+            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path)).lower()
         )
+
+    def _is_shell_tool(
+        self, tool_name: str | None, config: PolicyConfig | None = None
+    ) -> bool:
+        if not tool_name:
+            return False
+        shell_cfg = (config or self.config).shell_guard
+        if not shell_cfg.enabled:
+            return False
+        return tool_name.lower() in {name.lower() for name in shell_cfg.tool_names}
 
     def _shell_command_context(
         self, request: PolicyRequest, config: PolicyConfig | None = None
@@ -1386,22 +1487,16 @@ class PolicyEngine:
         shell_cfg = (config or self.config).shell_guard
         if not shell_cfg.enabled:
             return None, None, None
-        tool_name = (request.tool_name or "").lower()
-        shell_tool = tool_name in {name.lower() for name in shell_cfg.tool_names}
+        shell_tool = self._is_shell_tool(request.tool_name, config=config)
         arguments = request.outbound if isinstance(request.outbound, Mapping) else {}
         command = request.command if isinstance(request.command, str) else None
-        if command is None:
+        if command is None and (shell_tool or request.action == "shell"):
             for key in shell_cfg.command_keys:
                 value = arguments.get(key)
                 if isinstance(value, str):
                     command = value
                     break
-        has_command_key = any(key in arguments for key in shell_cfg.command_keys)
-        should_inspect = (
-            shell_tool
-            or request.action == "shell"
-            or command is not None and has_command_key
-        )
+        should_inspect = shell_tool or request.action == "shell"
         if not should_inspect:
             return None, None, None
         if command is None:
@@ -1427,7 +1522,11 @@ class PolicyEngine:
         """Expand ~ and $HOME/${HOME} when safe, flagging unresolved variables."""
         expanded = path
         has_home_assignment = bool(_HOME_ASSIGN_RE.search(command))
-        home_value = os.environ.get("HOME") or str(Path.home())
+        home_value = (
+            os.environ.get("HOME")
+            or os.environ.get("USERPROFILE")
+            or str(Path.home())
+        )
         if not has_home_assignment:
             expanded = _HOME_VAR_RE.sub(lambda _match: home_value, expanded)
         if expanded == "~":
@@ -1548,23 +1647,38 @@ class PolicyEngine:
         runtime_root = dashboard_runtime_root()
         token_dir = dashboard_token_dir(self.workspace, self._audit_db_path)
         home_run = Path(os.path.realpath(os.fspath(Path.home() / ".intentguard" / "run")))
+        packaged_policies = Path(
+            os.path.realpath(os.fspath(Path(__file__).resolve().parents[1] / "policies"))
+        )
         targets = [
             workspace_real / "policies",
             workspace_real / "policies" / "default_policy.yaml",
             workspace_real / "policies" / "strict_policy.yaml",
+            workspace_real / "src" / "intentguard" / "policies",
+            workspace_real / "src" / "intentguard" / "policies" / "default_policy.yaml",
+            workspace_real / "src" / "intentguard" / "policies" / "strict_policy.yaml",
+            packaged_policies,
+            packaged_policies / "default_policy.yaml",
+            packaged_policies / "strict_policy.yaml",
             workspace_real / ".intentguard",
             workspace_real / ".intentguard" / "audit.sqlite3",
             workspace_real / ".intentguard" / "audit.sqlite3-wal",
             workspace_real / ".intentguard" / "audit.sqlite3-shm",
             workspace_real / ".intentguard" / "dashboard.token",
+            workspace_real / ".intentguard" / "dashboard.proxy.token",
             workspace_real / ".intentguard" / "canary.salt",
+            workspace_real / ".intentguard" / "audit.hmac.key",
             runtime_root,
             token_dir,
             token_dir / "dashboard.token",
+            token_dir / "dashboard.proxy.token",
             token_dir / "canary.salt",
+            token_dir / "audit.hmac.key",
             home_run,
             home_run / "dashboard.token",
+            home_run / "dashboard.proxy.token",
             home_run / "canary.salt",
+            home_run / "audit.hmac.key",
         ]
         if self._active_policy_path is not None:
             targets.append(self._active_policy_path)
@@ -1583,10 +1697,19 @@ class PolicyEngine:
             if self._is_protected_path(os.path.realpath(matched)):
                 return True
         workspace_real = Path(os.path.realpath(os.fspath(self.workspace)))
+        packaged_policies = Path(
+            os.path.realpath(os.fspath(Path(__file__).resolve().parents[1] / "policies"))
+        )
         targets = [
             workspace_real / "policies",
             workspace_real / "policies" / "default_policy.yaml",
             workspace_real / "policies" / "strict_policy.yaml",
+            workspace_real / "src" / "intentguard" / "policies",
+            workspace_real / "src" / "intentguard" / "policies" / "default_policy.yaml",
+            workspace_real / "src" / "intentguard" / "policies" / "strict_policy.yaml",
+            packaged_policies,
+            packaged_policies / "default_policy.yaml",
+            packaged_policies / "strict_policy.yaml",
             workspace_real / ".intentguard",
             workspace_real / ".intentguard" / "audit.sqlite3",
         ]
@@ -1600,13 +1723,17 @@ class PolicyEngine:
     def _shell_glob_matches_any_target(
         canonical_glob: str, targets: list[Path]
     ) -> bool:
-        normalized_glob = os.path.normcase(os.path.normpath(canonical_glob)).replace(
-            os.sep, "/"
+        normalized_glob = (
+            os.path.normcase(os.path.normpath(canonical_glob))
+            .replace(os.sep, "/")
+            .lower()
         )
         for target in targets:
-            normalized_target = os.path.normcase(
-                os.path.normpath(os.fspath(target))
-            ).replace(os.sep, "/")
+            normalized_target = (
+                os.path.normcase(os.path.normpath(os.fspath(target)))
+                .replace(os.sep, "/")
+                .lower()
+            )
             if fnmatch.fnmatchcase(normalized_target, normalized_glob):
                 return True
         return False
@@ -1616,15 +1743,20 @@ class PolicyEngine:
     ) -> bool:
         active_config = config or self.config
         candidates = [path]
+        expansions = 0
+        max_expansions = 128
         while candidates:
             candidate = candidates.pop()
             match = re.search(r"\[([^\]]+)\]", candidate)
             if match:
                 choices = match.group(1).replace("-", "")
-                candidates.extend(
-                    candidate[: match.start()] + choice + candidate[match.end() :]
-                    for choice in choices[:64]
-                )
+                for choice in choices[:64]:
+                    expansions += 1
+                    if expansions > max_expansions:
+                        return True
+                    candidates.append(
+                        candidate[: match.start()] + choice + candidate[match.end() :]
+                    )
                 continue
             materialized = candidate.replace("*", "sample").replace("?", "x")
             if is_sensitive_path(
@@ -1642,18 +1774,28 @@ class PolicyEngine:
     ) -> bool:
         """Check whether an unmatched glob pattern could match a configured sensitive file."""
         active_config = config or self.config
-        normalized_cand = os.path.normcase(candidate).replace("\\", "/")
+        normalized_cand = os.path.normcase(candidate).replace("\\", "/").lower()
         cand_basename = normalized_cand.rsplit("/", 1)[-1]
         try:
-            cand_rel = os.path.normcase(
-                os.path.relpath(candidate, os.path.realpath(os.fspath(self.workspace)))
-            ).replace("\\", "/")
+            cand_rel = (
+                os.path.normcase(
+                    os.path.relpath(candidate, os.path.realpath(os.fspath(self.workspace)))
+                )
+                .replace("\\", "/")
+                .lower()
+            )
         except ValueError:
             cand_rel = normalized_cand
         cand_parts = [part for part in cand_rel.split("/") if part and part != "."]
 
         for raw_pattern in active_config.sensitive_file_patterns:
-            pattern = os.path.normcase(raw_pattern).replace("\\", "/")
+            is_noext = raw_pattern.lower().startswith("noext:")
+            effective_raw = raw_pattern[6:].strip() if is_noext else raw_pattern
+            if not effective_raw:
+                continue
+            if is_noext and "." in cand_basename.lstrip("."):
+                continue
+            pattern = os.path.normcase(effective_raw).replace("\\", "/").lower()
             probe_bare = (
                 pattern.replace("**/", "")
                 .replace("/**", "/a")

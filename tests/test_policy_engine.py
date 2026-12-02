@@ -1302,6 +1302,20 @@ per_server_overrides:
         )[0]
         == Decision.ASK_USER
     )
+    assert engine.state.get_state("c3") == TaintState.CLEAN
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c3",
+                action="read_file",
+                tool_name="read_file",
+                path=str(custom_secret_file),
+                server_name="github",
+                user_approved=True,
+            )
+        )[0]
+        == Decision.ALLOW
+    )
     assert engine.state.get_state("c3") == TaintState.SECRET_TAINT
 
     # Base .env remains sensitive on github
@@ -1316,6 +1330,20 @@ per_server_overrides:
             )
         )[0]
         == Decision.ASK_USER
+    )
+    assert engine.state.get_state("c4") == TaintState.CLEAN
+    assert (
+        engine.evaluate(
+            PolicyRequest(
+                scope="c4",
+                action="read_file",
+                tool_name="read_file",
+                path=str(tmp_path / ".env"),
+                server_name="github",
+                user_approved=True,
+            )
+        )[0]
+        == Decision.ALLOW
     )
     assert engine.state.get_state("c4") == TaintState.SECRET_TAINT
 
@@ -1559,6 +1587,7 @@ def test_policy_path_and_profile_are_mutually_exclusive(tmp_path: Path) -> None:
 def test_is_sensitive_path_and_matches_path_patterns_equivalence(tmp_path: Path) -> None:
     import fnmatch
     import os
+
     from intentguard.engine.canonicalizer import is_sensitive_path, matches_path_patterns
 
     def ref_sensitive(path: str | os.PathLike[str], patterns: list[str], home: str) -> bool:
@@ -1606,9 +1635,9 @@ def test_is_sensitive_path_and_matches_path_patterns_equivalence(tmp_path: Path)
             active_patterns = [pattern]
             if pattern.startswith("**/"):
                 active_patterns.append(pattern[3:])
-            for active in list(active_patterns):
-                if active.endswith("/**"):
-                    active_patterns.append(active[:-3])
+            active_patterns.extend(
+                active[:-3] for active in list(active_patterns) if active.endswith("/**")
+            )
             if any(
                 fnmatch.fnmatchcase(candidate, active_pattern)
                 for candidate in candidates

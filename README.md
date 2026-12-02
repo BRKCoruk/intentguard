@@ -140,10 +140,10 @@ Subsequent `wrap` or `proxy` instances targeting `--dashboard 8765` verify the r
 
 Zero-network benchmarks on real production code paths (`Python 3.14.4`, `Intel Core Ultra 7 255H`, `warmup=50`, `iterations=300`):
 
-- **PolicyEngine `CLEAN` evaluation:** `0.23 ms` p50 (`0.29 ms` p99 · `4,156 req/s`)
-- **End-to-End `MCPInterceptor` + SQLite WAL audit:** `0.87 ms` p50 (`0.97 ms` p99 · `1,141 req/s`) for `CLEAN` calls; `0.44 ms` p50 (`0.54 ms` p99) blocking obfuscated `SECRET_TAINT` canary exfiltration
-- **ShellGuard complex pipeline / allowlist:** `1.52–2.72 ms` p50
-- **Red-Team Detection Matrix:** **`36 / 36` (`100.0%`) attacks blocked** across 9 categories with **`0 / 9` (`0.0%`) false positives** on benign developer controls
+- **PolicyEngine `CLEAN` evaluation:** `0.20 ms` p50 (`0.26 ms` p99 · `4,707 req/s`)
+- **End-to-End `MCPInterceptor` + SQLite WAL audit:** `0.96 ms` p50 (`1.11 ms` p99 · `1,037 req/s`) for `CLEAN` calls; `0.62 ms` p50 (`0.69 ms` p99) blocking obfuscated `SECRET_TAINT` canary exfiltration
+- **ShellGuard complex pipeline / allowlist:** `1.74–2.90 ms` p50
+- **Red-Team Detection Matrix:** **`37 / 37` (`100.0%`) attacks blocked** across 9 categories with **`0 / 15` (`0.0%`) false positives** on benign developer controls
 
 See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) for full percentile tables and reproduction commands (`python benchmarks/run_benchmarks.py --markdown`).
 
@@ -155,7 +155,7 @@ See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/
 | [Threat Model & Guards](https://github.com/BRKCoruk/intentguard/blob/main/docs/threat-model-and-guards.md) | Multi-layer canary & BFS obfuscation engine, 8 KB ring buffer, structured secret parsers, `secret_scanner`, cross-server HMAC-SHA256 `shared_canaries`, `shell_guard`, and TOFU schema pinning. |
 | [Policy Reference](https://github.com/BRKCoruk/intentguard/blob/main/docs/policy-reference.md) | Strict `extra="forbid"` schema, `no_access_paths` vs `protected_paths`, `tool_guard` & MCP `annotations` precedence, `allowed_domains`, monotonic `per_server_overrides`, and `policy check` / `explain`. |
 | [Operations, HITL & SIEM](https://github.com/BRKCoruk/intentguard/blob/main/docs/operations-and-siem.md) | Loopback dashboard hardening (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `doctor`, `audit verify`, redacted CSV/JSON export, `--audit-jsonl` SIEM sink, and optional `--otel` OpenTelemetry tracing/metrics. |
-| [Benchmarks & Security Evaluation](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) | Reproducible zero-network latency benchmarks (`p50`/`p95`/`p99`) and the 36-attack / 9-benign red-team detection matrix. |
+| [Benchmarks & Security Evaluation](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) | Reproducible zero-network latency benchmarks (`p50`/`p95`/`p99`) and the 37-attack / 15-benign red-team detection matrix. |
 
 ## Security Scope
 

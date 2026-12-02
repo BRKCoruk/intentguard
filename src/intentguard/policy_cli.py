@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from intentguard.engine.canonicalizer import extract_paths_from_arguments
 from intentguard.engine.policy_engine import (
+    Decision,
     PolicyConfig,
     PolicyEngine,
     PolicyRequest,
@@ -159,28 +160,28 @@ def collect_policy_warnings(config: PolicyConfig) -> list[str]:
                 )
             )
             if config.allowed_domains:
-                for entry in override.allowed_domains:
+                warnings.extend(
+                    f"{prefix}.allowed_domains entry {entry!r} cannot match global allowed_domains and will have no effect."
+                    for entry in override.allowed_domains
                     if not any(
                         _domain_pattern_can_intersect(entry, g_entry)
                         for g_entry in config.allowed_domains
-                    ):
-                        warnings.append(
-                            f"{prefix}.allowed_domains entry {entry!r} cannot match global allowed_domains and will have no effect."
-                        )
+                    )
+                )
 
         if (
             override.shell_guard is not None
             and override.shell_guard.secret_taint_allowed_commands is not None
             and config.shell_guard.secret_taint_mode == "allowlist"
         ):
-            for cmd in PolicyEngine._expand_allowed_shell_commands(
-                override.shell_guard.secret_taint_allowed_commands
-            ):
-                if cmd not in global_allowed_cmds:
-                    warnings.append(
-                        f"{prefix}.shell_guard.secret_taint_allowed_commands entry {cmd!r} "
-                        "is not in global shell_guard.secret_taint_allowed_commands and will be ignored."
-                    )
+            warnings.extend(
+                f"{prefix}.shell_guard.secret_taint_allowed_commands entry {cmd!r} "
+                "is not in global shell_guard.secret_taint_allowed_commands and will be ignored."
+                for cmd in PolicyEngine._expand_allowed_shell_commands(
+                    override.shell_guard.secret_taint_allowed_commands
+                )
+                if cmd not in global_allowed_cmds
+            )
 
     return warnings
 
@@ -229,12 +230,8 @@ def explain_policy_decision(
     annotations: dict[str, Any] | None = None,
 ) -> dict[str, object]:
     """Evaluate a dry-run policy request without starting servers or writing to AuditDB."""
-    selected_policy = resolve_policy_path(policy_path, profile)
-    if policy_path is not None:
-        # Enforce strict YAML mapping check consistent with policy check.
-        load_policy_config(policy_path)
-
-    engine = PolicyEngine(workspace, policy_path=selected_policy)
+    config, _ = load_policy_config(policy_path, profile=profile)
+    engine = PolicyEngine(workspace, config=config)
     scope = "policy-explain"
     try:
         taint_state = TaintState[state]
@@ -250,33 +247,57 @@ def explain_policy_decision(
             scope, "Simulated SECRET_TAINT state for dry-run policy explain."
         )
 
-    resolved_path = path
-    if (
-        resolved_path is None
-        and action in {"read_file", "write_file"}
-        and isinstance(args, dict)
-    ):
-        extracted = extract_paths_from_arguments(args)
-        if extracted:
-            resolved_path = extracted[0]
+    extracted_paths: list[str] = []
+    if path is not None:
+        candidate_paths: list[str | None] = [path]
+    elif action in {"read_file", "write_file"} and isinstance(args, dict):
+        extracted_paths = list(extract_paths_from_arguments(args))
+        candidate_paths = list(extracted_paths) if extracted_paths else [None]
+    else:
+        candidate_paths = [None]
 
+    severity_rank = {Decision.ALLOW: 0, Decision.ASK_USER: 1, Decision.DENY: 2}
     state_before = engine.state.get_state(scope).name
-    decision, reason = engine.evaluate(
-        PolicyRequest(
-            scope=scope,
-            action=action,
-            path=resolved_path,
-            command=command,
-            tool_name=tool_name,
-            tool_annotations=annotations,
-            outbound=args,
-            server_name=server_name,
+    best_decision = Decision.ALLOW
+    best_reason = ""
+    best_rule = engine.last_matched_rule
+    best_metadata: dict[str, Any] | None = None
+    all_reasons: list[str] = []
+
+    for candidate_path in candidate_paths:
+        eval_decision, eval_reason = engine.evaluate(
+            PolicyRequest(
+                scope=scope,
+                action=action,
+                path=candidate_path,
+                command=command,
+                tool_name=tool_name,
+                tool_annotations=annotations,
+                outbound=args,
+                server_name=server_name,
+            )
         )
-    )
+        if eval_reason and eval_reason not in all_reasons:
+            all_reasons.append(eval_reason)
+        if candidate_path == candidate_paths[0] or (
+            severity_rank[eval_decision] > severity_rank[best_decision]
+        ):
+            best_decision = eval_decision
+            best_reason = eval_reason
+            best_rule = engine.last_matched_rule
+            best_metadata = (
+                dict(engine.last_decision_metadata)
+                if engine.last_decision_metadata is not None
+                else None
+            )
+
+    if len(candidate_paths) > 1 and len(all_reasons) > 1:
+        best_reason = " | ".join(all_reasons)
+
     state_after = engine.state.get_state(scope).name
-    return {
-        "decision": decision.value,
-        "reason": reason,
+    result: dict[str, object] = {
+        "decision": best_decision.value,
+        "reason": best_reason,
         "tool": tool_name,
         "action": action,
         "state": state_before,
@@ -284,9 +305,12 @@ def explain_policy_decision(
         "state_after": state_after,
         "server_name": server_name,
         "server_override_applied": engine.has_server_override(server_name),
-        "matched_rule": engine.last_matched_rule,
-        "metadata": engine.last_decision_metadata,
+        "matched_rule": best_rule,
+        "metadata": best_metadata,
     }
+    if extracted_paths:
+        result["extracted_paths"] = extracted_paths
+    return result
 
 
 def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None:

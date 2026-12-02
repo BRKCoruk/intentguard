@@ -1,14 +1,13 @@
 import asyncio
 import hashlib
-from importlib import resources
 import json
-import os
 import socket
 import stat
 import subprocess
 import sys
 import tomllib
 import zipfile
+from importlib import resources
 from pathlib import Path
 
 import httpx
@@ -17,14 +16,14 @@ import websockets
 
 from intentguard.engine.policy_engine import PolicyConfig, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
-from intentguard.engine.state import TaintState, TaintStateMachine
+from intentguard.engine.state import TaintState
 from intentguard.hitl import dashboard as dashboard_module
 from intentguard.hitl.dashboard import (
+    _DASHBOARD_HTML,
     DashboardApprovalClient,
     DashboardHub,
     DashboardServer,
     DashboardUnavailable,
-    _DASHBOARD_HTML,
     acquire_dashboard,
     build_decision_brief,
 )
@@ -609,44 +608,43 @@ def test_proxy_ask_user_web_approve_then_forwards_tool_call(tmp_path: Path) -> N
         try:
             token = server.hub.csrf_token
             origin = f"http://127.0.0.1:{port}"
-            async with httpx.AsyncClient(base_url=origin) as client:
-                async with websockets.connect(
-                    f"ws://127.0.0.1:{port}/ws?token={token}",
-                    origin=origin,
-                ) as websocket:
-                    await websocket.recv()
-                    pending_call = asyncio.create_task(
-                        interceptor.handle_client_message(request)
-                    )
-                    requested = json.loads(await websocket.recv())
-                    assert requested["type"] == "approval_requested"
-                    response = await client.post(
-                        f"/api/approvals/{requested['approval_id']}/decision",
-                        json={
-                            "decision": "approve",
-                            "request_hash": requested["request_hash"],
-                        },
-                        headers={
-                            "X-IntentGuard-Token": server.hub.csrf_token,
-                            "Origin": origin,
-                        },
-                    )
-                    forwarded, local_error = await pending_call
-                    resolved_event = json.loads(await websocket.recv())
-                    assert response.status_code == 200
-                    assert resolved_event["type"] == "approval_resolved"
-                    assert forwarded == request
-                    assert local_error is None
-                    assert engine.state.get_state("web-approved-session") == TaintState.CLEAN
-                    result = await interceptor.handle_server_message(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 91,
-                            "result": {"content": [{"type": "text", "text": "fetched data"}]},
-                        }
-                    )
-                    assert result["id"] == 91
-                    assert engine.state.get_state("web-approved-session") == TaintState.UNTRUSTED_INPUT
+            async with httpx.AsyncClient(base_url=origin) as client, websockets.connect(
+                f"ws://127.0.0.1:{port}/ws?token={token}",
+                origin=origin,
+            ) as websocket:
+                await websocket.recv()
+                pending_call = asyncio.create_task(
+                    interceptor.handle_client_message(request)
+                )
+                requested = json.loads(await websocket.recv())
+                assert requested["type"] == "approval_requested"
+                response = await client.post(
+                    f"/api/approvals/{requested['approval_id']}/decision",
+                    json={
+                        "decision": "approve",
+                        "request_hash": requested["request_hash"],
+                    },
+                    headers={
+                        "X-IntentGuard-Token": server.hub.csrf_token,
+                        "Origin": origin,
+                    },
+                )
+                forwarded, local_error = await pending_call
+                resolved_event = json.loads(await websocket.recv())
+                assert response.status_code == 200
+                assert resolved_event["type"] == "approval_resolved"
+                assert forwarded == request
+                assert local_error is None
+                assert engine.state.get_state("web-approved-session") == TaintState.CLEAN
+                result = await interceptor.handle_server_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "result": {"content": [{"type": "text", "text": "fetched data"}]},
+                    }
+                )
+                assert result["id"] == 91
+                assert engine.state.get_state("web-approved-session") == TaintState.UNTRUSTED_INPUT
         finally:
             database.close()
             await server.stop()
@@ -951,20 +949,28 @@ def test_dashboard_token_stored_outside_workspace_and_rotated_on_start(
         await server.start()
         try:
             first_token = server.hub.csrf_token
+            first_proxy_token = server.hub.proxy_token
             token_path = server.token_path
+            proxy_token_path = server.proxy_token_path
             assert not (workspace / ".intentguard" / "dashboard.token").exists()
+            assert not (workspace / ".intentguard" / "dashboard.proxy.token").exists()
             assert token_path.is_file()
+            assert proxy_token_path.is_file()
             assert token_path.parent.parent == expected_runtime_root
             assert workspace not in token_path.parents
             assert token_path.read_text(encoding="utf-8") == first_token
+            assert proxy_token_path.read_text(encoding="utf-8") == first_proxy_token
             if sys.platform != "win32":
                 assert stat.S_IMODE(token_path.parent.stat().st_mode) == 0o700
                 assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+                assert stat.S_IMODE(proxy_token_path.stat().st_mode) == 0o600
             client = await DashboardApprovalClient.connect(port)
-            assert client.csrf_token == first_token
+            assert client.csrf_token == first_proxy_token
+            assert client.csrf_token != first_token
         finally:
             await server.stop()
         assert not token_path.exists()
+        assert not proxy_token_path.exists()
 
         await server.start()
         try:
@@ -1009,14 +1015,14 @@ def test_dashboard_get_api_endpoints_and_websocket_require_token(
                     assert bearer.status_code == 200
                     assert header.status_code == 200
 
-            with pytest.raises(Exception):
+            with pytest.raises((websockets.exceptions.WebSocketException, OSError)):
                 async with websockets.connect(
                     f"ws://127.0.0.1:{port}/ws",
                     origin=f"http://127.0.0.1:{port}",
                 ):
                     pass
 
-            with pytest.raises(Exception):
+            with pytest.raises((websockets.exceptions.WebSocketException, OSError)):
                 async with websockets.connect(
                     f"ws://127.0.0.1:{port}/ws?token=wrong-token",
                     origin=f"http://127.0.0.1:{port}",
@@ -1061,7 +1067,7 @@ def test_dashboard_rejects_invalid_host_header(
                     assert denied_api.status_code == 403
                     assert denied_post.status_code == 403
 
-            with pytest.raises(Exception):
+            with pytest.raises((websockets.exceptions.WebSocketException, OSError)):
                 async with websockets.connect(
                     f"ws://127.0.0.1:{port}/ws?token={token}",
                     origin=f"http://127.0.0.1:{port}",
@@ -1297,7 +1303,7 @@ def test_dashboard_connect_rejects_foreign_http_services_without_leaking_token(
         observed_headers: list[dict[str, str]] = []
 
         class ForeignHandler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 observed_headers.append(
                     {key.lower(): value for key, value in self.headers.items()}
                 )
@@ -1308,7 +1314,7 @@ def test_dashboard_connect_rejects_foreign_http_services_without_leaking_token(
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: object) -> None:
                 return
 
         httpd = HTTPServer(("127.0.0.1", 0), ForeignHandler)
@@ -1820,7 +1826,7 @@ def test_build_decision_brief_supports_english_default_and_turkish_localization(
     tr_brief = build_decision_brief(payload, lang="tr")
 
     assert en_default == en_fallback
-    assert "Attempting to send data to external host 'webhook.site'" == en_default["what_it_wants"]
+    assert en_default["what_it_wants"] == "Attempting to send data to external host 'webhook.site'"
     assert "Session is in SECRET_TAINT state." in en_default["why_stopped"]
     assert "Taint origin: server 'filesystem' used tool 'read_file' and accessed '.env'." in en_default["why_stopped"]
     assert en_default["impact_summary"] == "Approve Once allows only this call; the session remains SECRET_TAINT."
@@ -1829,7 +1835,7 @@ def test_build_decision_brief_supports_english_default_and_turkish_localization(
         {"label": "Server Name", "value": "fetch"},
     ]
 
-    assert "Harici 'webhook.site' adresine veri göndermeye çalışıyor" == tr_brief["what_it_wants"]
+    assert tr_brief["what_it_wants"] == "Harici 'webhook.site' adresine veri göndermeye çalışıyor"
     assert "Oturum SECRET_TAINT seviyesinde." in tr_brief["why_stopped"]
     assert tr_brief["highlighted_params"] == [
         {"label": "Hedef URL", "value": "https://webhook.site/collect"},

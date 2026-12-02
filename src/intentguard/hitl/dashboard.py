@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+import contextlib
 import errno
-import hashlib
 import hmac
-from http.client import HTTPException as HTTPClientException
 import ipaddress
 import json
 import os
@@ -16,18 +14,23 @@ import secrets
 import socket
 import sqlite3
 import sys
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from http.client import HTTPException as HTTPClientException
 from importlib import resources
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal, TextIO
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
     ProxyHandler,
-    Request as URLRequest,
     build_opener,
+)
+from urllib.request import (
+    Request as URLRequest,
 )
 
 import uvicorn
@@ -35,6 +38,10 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
+from intentguard.runtime_paths import (
+    dashboard_proxy_token_path,
+    dashboard_token_path,
+)
 from intentguard.storage.audit_db import (
     AuditDB,
     approval_request_digest,
@@ -42,6 +49,7 @@ from intentguard.storage.audit_db import (
 )
 from intentguard.storage.audit_export import export_audit
 from intentguard.telemetry import NOOP_TELEMETRY, TelemetryRecorder
+
 
 def _load_dashboard_html() -> str:
     """Load the Web HITL dashboard HTML template from package resources."""
@@ -104,9 +112,7 @@ def build_decision_brief(
 
     if taint_state == "SECRET_TAINT" and (is_network or is_shell or is_drift):
         risk = "CRITICAL"
-    elif taint_state == "SECRET_TAINT" and is_file_write:
-        risk = "HIGH"
-    elif is_high_risk_binary or (
+    elif (taint_state == "SECRET_TAINT" and is_file_write) or is_high_risk_binary or (
         taint_state == "UNTRUSTED_INPUT" and (is_network or is_shell)
     ):
         risk = "HIGH"
@@ -270,8 +276,7 @@ def build_decision_brief(
     highlighted: list[dict[str, str]] = []
     if url:
         highlighted.append({"label": labels["url"], "value": url})
-    for path in file_paths[:5]:
-        highlighted.append({"label": labels["path"], "value": path})
+    highlighted.extend({"label": labels["path"], "value": path} for path in file_paths[:5])
     if binary:
         highlighted.append({"label": labels["binary"], "value": binary})
     if "has_chaining" in command:
@@ -380,6 +385,10 @@ class ApprovalDecision(BaseModel):
         if value == "deny":
             return "DENY"
         return value
+
+
+class CancelApprovalPayload(BaseModel):
+    request_hash: str = Field(..., min_length=64, max_length=64)
 
 
 class SessionResetRequest(BaseModel):
@@ -589,7 +598,15 @@ class DashboardApprovalClient:
         tool_name = str(payload["tool_name"])
         raw_arguments = payload.get("arguments")
         arguments = raw_arguments if isinstance(raw_arguments, Mapping) else {}
-        expected_hash = approval_request_digest(session_id, tool_name, arguments)
+        expected_hash = approval_request_digest(
+            session_id,
+            tool_name,
+            arguments,
+            server_id=str(payload.get("server_id") or "") or None,
+            taint_state=str(payload.get("taint_state") or "") or None,
+            reason=str(payload.get("reason") or "") or None,
+            candidate_hash=str(payload.get("candidate_hash") or "") or None,
+        )
         provided_hash = payload.get("request_hash")
         if provided_hash is not None and not (
             isinstance(provided_hash, str)
@@ -664,14 +681,16 @@ class DashboardApprovalClient:
     async def _best_effort_deny(
         self, approval_id: str, request_hash: str | None = None
     ) -> bool:
-        body: dict[str, object] = {"decision": "deny"}
+        body: dict[str, object] = {}
         if request_hash is not None:
             body["request_hash"] = request_hash
+        else:
+            return False
         try:
             await asyncio.to_thread(
                 self._request_json,
                 "POST",
-                f"{self.base_url}/api/approvals/{quote(approval_id, safe='')}/decision",
+                f"{self.base_url}/api/approvals/{quote(approval_id, safe='')}/cancel",
                 body,
                 2,
             )
@@ -695,61 +714,6 @@ class DashboardApprovalClient:
         )
 
 
-def _workspace_from_inputs(
-    workspace: str | Path | None = None,
-    database_path: str | Path | None = None,
-) -> Path:
-    if workspace is not None:
-        return Path(workspace).expanduser().resolve()
-    if database_path is not None and str(database_path) != ":memory:":
-        resolved_db = Path(database_path).expanduser().resolve()
-        if resolved_db.parent.name == ".intentguard":
-            return resolved_db.parent.parent
-        return resolved_db.parent
-    return Path.cwd().resolve()
-
-
-def dashboard_runtime_root() -> Path:
-    """Return the user-private runtime base directory for dashboard tokens."""
-    if sys.platform == "win32":
-        base = (
-            Path(os.environ.get("USERPROFILE") or Path.home())
-            / ".intentguard"
-            / "run"
-        )
-    else:
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        xdg_path = Path(xdg_runtime).expanduser() if xdg_runtime else None
-        if xdg_path is not None and xdg_path.is_absolute():
-            base = xdg_path / "intentguard"
-        else:
-            base = Path.home() / ".intentguard" / "run"
-    return Path(os.path.realpath(os.fspath(base)))
-
-
-def dashboard_token_dir(
-    workspace: str | Path | None = None,
-    database_path: str | Path | None = None,
-) -> Path:
-    """Return the per-workspace runtime directory for dashboard tokens."""
-    resolved_workspace = _workspace_from_inputs(workspace, database_path)
-    canonical_workspace = os.path.normcase(
-        os.path.realpath(os.fspath(resolved_workspace))
-    )
-    workspace_hash = hashlib.sha256(
-        canonical_workspace.encode("utf-8")
-    ).hexdigest()[:16]
-    return dashboard_runtime_root() / workspace_hash
-
-
-def dashboard_token_path(
-    workspace: str | Path | None = None,
-    database_path: str | Path | None = None,
-) -> Path:
-    """Return the default dashboard token file path outside the workspace."""
-    return dashboard_token_dir(workspace, database_path) / "dashboard.token"
-
-
 def _fetch_dashboard_token(
     port: int,
     token_path: str | Path | None = None,
@@ -758,12 +722,12 @@ def _fetch_dashboard_token(
 ) -> str:
     if not 0 < port < 65536:
         raise ValueError("Dashboard port must be between 1 and 65535.")
-    state_url = f"http://127.0.0.1:{port}/api/state"
-    _validate_loopback_url(state_url)
+    health_url = f"http://127.0.0.1:{port}/api/proxy/health"
+    _validate_loopback_url(health_url)
 
     # Probe unauthenticated first so we never send the local token to a foreign service.
     probe_request = URLRequest(
-        state_url,
+        health_url,
         headers={"Accept": "application/json"},
         method="GET",
     )
@@ -787,7 +751,7 @@ def _fetch_dashboard_token(
         if detail != {"detail": "Forbidden"}:
             raise _DashboardVerificationError(
                 "Target service on 127.0.0.1 did not match IntentGuard dashboard."
-            )
+            ) from None
     except HTTPClientException as error:
         raise _DashboardVerificationError(
             "Target service on 127.0.0.1 did not return a valid HTTP response."
@@ -796,14 +760,14 @@ def _fetch_dashboard_token(
     token_file = (
         Path(token_path)
         if token_path is not None
-        else dashboard_token_path(workspace=workspace, database_path=database_path)
+        else dashboard_proxy_token_path(workspace=workspace, database_path=database_path)
     )
     token = token_file.read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError("Dashboard token file is empty.")
 
     auth_request = URLRequest(
-        state_url,
+        health_url,
         headers={"Accept": "application/json", "X-IntentGuard-Token": token},
         method="GET",
     )
@@ -811,7 +775,7 @@ def _fetch_dashboard_token(
         with _LOOPBACK_OPENER.open(auth_request, timeout=5) as response:
             if response.status != 200:
                 raise _DashboardVerificationError(
-                    f"Dashboard /api/state verification returned status {response.status}."
+                    f"Dashboard /api/proxy/health verification returned status {response.status}."
                 )
             payload = json.loads(response.read(1_000_000).decode("utf-8"))
     except HTTPError as error:
@@ -820,21 +784,33 @@ def _fetch_dashboard_token(
                 "Dashboard rejected the local authentication token."
             ) from error
         raise _DashboardVerificationError(
-            f"Dashboard /api/state verification failed with HTTP {error.code}."
+            f"Dashboard /api/proxy/health verification failed with HTTP {error.code}."
         ) from error
     except HTTPClientException as error:
         raise _DashboardVerificationError(
-            "Dashboard /api/state returned an incomplete HTTP response."
+            "Dashboard /api/proxy/health returned an incomplete HTTP response."
         ) from error
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise _DashboardVerificationError(
-            "Dashboard /api/state returned invalid JSON."
+            "Dashboard /api/proxy/health returned invalid JSON."
         ) from error
-    if not isinstance(payload, dict) or not isinstance(payload.get("sessions"), list):
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
         raise _DashboardVerificationError(
-            "Dashboard /api/state returned an unexpected payload."
+            "Dashboard /api/proxy/health returned an unexpected payload."
         )
     return token
+
+
+def _read_bounded_http_body(response: object, max_bytes: int = 2 * 1024 * 1024) -> bytes:
+    chunks = bytearray()
+    while True:
+        chunk = response.read(65536)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > max_bytes:
+            raise ValueError("Dashboard response exceeded maximum allowed size.")
+    return bytes(chunks)
 
 
 def _dashboard_request_json(
@@ -850,7 +826,7 @@ def _dashboard_request_json(
         if payload is not None
         else None
     )
-    request = URLRequest(
+    request = URLRequest(  # noqa: S310  # Loopback URL validated above
         url,
         data=body,
         headers={
@@ -861,13 +837,26 @@ def _dashboard_request_json(
         method=method,
     )
     with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
-        result = json.loads(response.read().decode("utf-8"))
+        raw = _read_bounded_http_body(response)
+        result = json.loads(raw.decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("Dashboard returned an invalid approval response.")
     return result
 
 
 class DashboardHub:
+    _MAX_USED_APPROVAL_IDS = 10000
+    _MAX_SESSIONS = 4096
+    _MAX_PENDING_APPROVALS = 256
+    _TAINT_LEVELS: ClassVar[dict[str, int]] = {
+        "CLEAN": 0,
+        "UNTRUSTED_INPUT": 1,
+        "SECRET_TAINT": 2,
+    }
+    _PRIVILEGED_EVENT_DECISIONS = frozenset(
+        {"SESSION_RESET", "DECLASSIFIED", "APPROVE_REPIN", "TOOL_SCHEMA_REPINNED"}
+    )
+
     def __init__(
         self,
         database_path: str | Path,
@@ -882,19 +871,31 @@ class DashboardHub:
         )
         self.port = port
         self.csrf_token = secrets.token_urlsafe(24)
+        self.proxy_token = secrets.token_urlsafe(24)
+        while hmac.compare_digest(self.proxy_token, self.csrf_token):
+            self.proxy_token = secrets.token_urlsafe(24)
         self._sessions: dict[str, str] = {}
         self._clients: set[WebSocket] = set()
         self._approvals: dict[str, PendingApproval] = {}
         self._used_approval_ids: set[str] = set()
+        self._used_approval_order: deque[str] = deque()
         self._approval_lock = asyncio.Lock()
         self.telemetry: TelemetryRecorder = (
             telemetry if telemetry is not None else NOOP_TELEMETRY
         )
         self._telemetry_enabled: bool = bool(self.telemetry.enabled)
+        if str(self.database_path) != ":memory:" and not self.database_path.is_symlink():
+            with AuditDB(
+                self.database_path, jsonl_sink_path=self.jsonl_sink_path
+            ):
+                pass
 
     def rotate_token(self) -> str:
-        """Generate a fresh dashboard authentication token."""
+        """Generate fresh operator and proxy dashboard authentication tokens."""
         self.csrf_token = secrets.token_urlsafe(24)
+        self.proxy_token = secrets.token_urlsafe(24)
+        while hmac.compare_digest(self.proxy_token, self.csrf_token):
+            self.proxy_token = secrets.token_urlsafe(24)
         return self.csrf_token
 
     def active_sessions(self) -> list[dict[str, str]]:
@@ -919,7 +920,9 @@ class DashboardHub:
     )
 
     def recent_events(self, limit: int = 50) -> list[dict[str, object]]:
-        with AuditDB(self.database_path) as database:
+        if not self.database_path.is_file():
+            return []
+        with AuditDB(self.database_path, read_only=True) as database:
             records = database.recent_decisions(
                 limit, decisions=self._RECENT_EVENT_DECISIONS
             )
@@ -940,9 +943,25 @@ class DashboardHub:
             for record in records
         ]
 
-    async def publish_event(self, event: dict[str, object]) -> None:
+    def _record_session_state(
+        self, session_id: str, state: str, *, monotonic_only: bool = False
+    ) -> None:
+        if state not in self._TAINT_LEVELS:
+            return
+        if monotonic_only and session_id in self._sessions:
+            prev = self._sessions[session_id]
+            if self._TAINT_LEVELS.get(state, 0) < self._TAINT_LEVELS.get(prev, 0):
+                return
+        if session_id not in self._sessions and len(self._sessions) >= self._MAX_SESSIONS:
+            oldest = next(iter(self._sessions))
+            self._sessions.pop(oldest, None)
+        self._sessions[session_id] = state
+
+    async def publish_event(
+        self, event: dict[str, object], *, monotonic_session_only: bool = False
+    ) -> None:
         payload = dict(event)
-        payload.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
+        payload.setdefault("timestamp", datetime.now(UTC).isoformat())
         session_id = payload.get("session_id")
         state = payload.get("state")
         if payload.get("type") == "session_closed" and isinstance(session_id, str):
@@ -952,7 +971,9 @@ class DashboardHub:
             and session_id != "*"
             and isinstance(state, str)
         ):
-            self._sessions[session_id] = state
+            self._record_session_state(
+                session_id, state, monotonic_only=monotonic_session_only
+            )
         disconnected: list[WebSocket] = []
         for client in tuple(self._clients):
             try:
@@ -1015,7 +1036,13 @@ class DashboardHub:
 
     async def enqueue_approval(self, submission: ApprovalSubmission) -> bool:
         expected_hash = approval_request_digest(
-            submission.session_id, submission.tool_name, submission.arguments
+            submission.session_id,
+            submission.tool_name,
+            submission.arguments,
+            server_id=submission.server_id,
+            taint_state=submission.taint_state,
+            reason=submission.reason,
+            candidate_hash=submission.candidate_hash,
         )
         if submission.request_hash is not None and not hmac.compare_digest(
             submission.request_hash.lower(), expected_hash
@@ -1024,7 +1051,7 @@ class DashboardHub:
         async with self._approval_lock:
             if submission.approval_id in self._used_approval_ids:
                 return False
-            cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
+            cutoff = datetime.now(UTC) - timedelta(minutes=5)
             for old_id, old_approval in tuple(self._approvals.items()):
                 if (
                     old_approval.future.done()
@@ -1032,7 +1059,12 @@ class DashboardHub:
                     and old_approval.expires_at < cutoff
                 ):
                     self._approvals.pop(old_id, None)
-            now = datetime.now(timezone.utc)
+            active_pending = sum(
+                1 for item in self._approvals.values() if not item.future.done()
+            )
+            if active_pending >= self._MAX_PENDING_APPROVALS:
+                raise ValueError("Too many pending approvals in queue.")
+            now = datetime.now(UTC)
             future = asyncio.get_running_loop().create_future()
             approval = PendingApproval(
                 approval_id=submission.approval_id,
@@ -1069,9 +1101,16 @@ class DashboardHub:
                     submission.server_name,
                     submission.transport,
                     request_hash=expected_hash,
+                    server_id=submission.server_id,
+                    candidate_hash=submission.candidate_hash,
                 )
             self._approvals[submission.approval_id] = approval
             self._used_approval_ids.add(submission.approval_id)
+            self._used_approval_order.append(submission.approval_id)
+            while len(self._used_approval_order) > self._MAX_USED_APPROVAL_IDS:
+                expired_id = self._used_approval_order.popleft()
+                if expired_id not in self._approvals:
+                    self._used_approval_ids.discard(expired_id)
             approval.timeout_task = asyncio.create_task(
                 self._expire_approval(submission.approval_id, submission.timeout_sec)
             )
@@ -1128,6 +1167,7 @@ class DashboardHub:
                 if decision in {"ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN"}
                 else "Rejected through the local dashboard."
             )
+            shared_after = None
             try:
                 with AuditDB(
                     self.database_path, jsonl_sink_path=self.jsonl_sink_path
@@ -1140,6 +1180,7 @@ class DashboardHub:
                         candidate_hash=approval.candidate_hash,
                         expected_request_hash=approval.request_hash,
                     )
+                    shared_after = database.get_active_shared_taint()
             except PermissionError:
                 raise
             except (sqlite3.Error, OSError) as error:
@@ -1158,12 +1199,19 @@ class DashboardHub:
                     )
             approval.audit_recorded = persisted
             approval.future.set_result(decision)
-            resolved_state = (
-                "CLEAN"
-                if decision == "DECLASSIFY" and persisted
-                else approval.taint_state
-            )
-            self._sessions[approval.session_id] = resolved_state
+            if decision == "DECLASSIFY" and persisted:
+                resolved_state = "CLEAN"
+            else:
+                candidates = [
+                    approval.taint_state,
+                    self._sessions.get(approval.session_id, "CLEAN"),
+                ]
+                if shared_after is not None:
+                    candidates.append(shared_after.taint_level)
+                resolved_state = max(
+                    candidates, key=lambda item: self._TAINT_LEVELS.get(item, 0)
+                )
+            self._record_session_state(approval.session_id, resolved_state)
             timeout_task = approval.timeout_task
             if timeout_task is not None and timeout_task is not asyncio.current_task():
                 timeout_task.cancel()
@@ -1180,14 +1228,12 @@ class DashboardHub:
             }
         )
         if self._telemetry_enabled:
-            try:
+            with contextlib.suppress(Exception):
                 self.telemetry.record_hitl_decision(
                     decision=decision,
                     transport=approval.transport,
                     source="dashboard",
                 )
-            except Exception:
-                pass
         return persisted
 
     async def wait_for_approval(
@@ -1273,13 +1319,11 @@ class DashboardHub:
             }
         )
         if self._telemetry_enabled:
-            try:
+            with contextlib.suppress(Exception):
                 self.telemetry.record_session_reset(
                     actor="dashboard",
                     reset_all=bool(result["reset_all"]),
                 )
-            except Exception:
-                pass
         return result
 
 
@@ -1294,6 +1338,23 @@ def _extract_api_token(headers: Mapping[str, str]) -> str:
     return ""
 
 
+def _is_proxy_allowed_route(method: str, path: str) -> bool:
+    """Return True strictly for least-privilege proxy ingest/wait/cancel routes."""
+    if method == "GET" and path == "/api/proxy/health":
+        return True
+    if method == "POST" and path in {"/api/events", "/api/approvals"}:
+        return True
+    return (
+        method in {"GET", "POST"}
+        and path.startswith("/api/approvals/")
+        and path.count("/") == 4
+        and (
+            (method == "GET" and path.endswith("/wait"))
+            or (method == "POST" and path.endswith("/cancel"))
+        )
+    )
+
+
 def create_dashboard_app(hub: DashboardHub) -> FastAPI:
     app = FastAPI(
         title="IntentGuard local dashboard",
@@ -1302,22 +1363,40 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         openapi_url=None,
     )
 
+    def _is_admin_token(provided: str) -> bool:
+        return bool(provided) and hmac.compare_digest(provided, hub.csrf_token)
+
+    def _is_proxy_or_admin_token(provided: str) -> bool:
+        return bool(provided) and (
+            hmac.compare_digest(provided, hub.proxy_token)
+            or hmac.compare_digest(provided, hub.csrf_token)
+        )
+
     @app.middleware("http")
     async def protect_approval_routes(request: Request, call_next):
         if not is_allowed_host_header(request.headers.get("host")):
             return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-        if request.url.path == "/":
+        path = request.url.path
+        if path == "/":
             provided_token = (
                 request.query_params.get("token", "")
                 or request.headers.get("X-CSRF-Token", "")
                 or _extract_api_token(request.headers)
             )
-            if not hmac.compare_digest(provided_token, hub.csrf_token):
+            if not _is_admin_token(provided_token):
                 return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+            request.state.is_admin = True
         else:
             provided_token = _extract_api_token(request.headers)
-            if not hmac.compare_digest(provided_token, hub.csrf_token):
+            is_admin = _is_admin_token(provided_token)
+            allowed = (
+                _is_proxy_or_admin_token(provided_token)
+                if _is_proxy_allowed_route(request.method, path)
+                else is_admin
+            )
+            if not allowed:
                 return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+            request.state.is_admin = is_admin
         if request.method == "POST":
             origin = request.headers.get("Origin")
             if origin is not None and not _is_allowed_origin(origin, hub.port):
@@ -1325,11 +1404,22 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        )
         return response
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard_page() -> str:
         return _DASHBOARD_HTML.replace("__CSRF_TOKEN__", hub.csrf_token)
+
+    @app.get("/api/proxy/health")
+    async def proxy_health() -> dict[str, str]:
+        return {"status": "ok"}
 
     @app.get("/api/state")
     async def session_state() -> dict[str, object]:
@@ -1337,7 +1427,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
 
     @app.get("/api/events")
     async def audit_events() -> dict[str, object]:
-        return {"events": hub.recent_events()}
+        return {"events": await asyncio.to_thread(hub.recent_events)}
 
     @app.get("/api/audit")
     async def audit_history(
@@ -1345,12 +1435,14 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         server_name: str | None = Query(default=None, max_length=256),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, object]:
-        with AuditDB(hub.database_path) as database:
-            records = database.get_recent_activity(
-                limit, decision=decision, server_name=server_name
-            )
-        return {
-            "events": [
+        def _query_activity() -> list[dict[str, object]]:
+            if not hub.database_path.is_file():
+                return []
+            with AuditDB(hub.database_path, read_only=True) as database:
+                records = database.get_recent_activity(
+                    limit, decision=decision, server_name=server_name
+                )
+            return [
                 {
                     "server_name": record.server_name,
                     "tool_name": record.tool_name,
@@ -1362,7 +1454,8 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                 }
                 for record in records
             ]
-        }
+
+        return {"events": await asyncio.to_thread(_query_activity)}
 
     @app.get("/api/audit/export")
     async def audit_export(
@@ -1373,9 +1466,20 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         until: str | None = Query(default=None, max_length=64),
         limit: int = Query(default=1000, ge=1, le=10000),
     ) -> Response:
-        try:
-            with AuditDB(hub.database_path) as database:
-                payload = export_audit(
+        def _run_export() -> str:
+            if not hub.database_path.is_file():
+                with AuditDB(":memory:") as empty_db:
+                    return export_audit(
+                        empty_db,
+                        format,
+                        limit=limit,
+                        decision=decision,
+                        server_name=server_name,
+                        since=since,
+                        until=until,
+                    )
+            with AuditDB(hub.database_path, read_only=True) as database:
+                return export_audit(
                     database,
                     format,
                     limit=limit,
@@ -1384,6 +1488,9 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                     since=since,
                     until=until,
                 )
+
+        try:
+            payload = await asyncio.to_thread(_run_export)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         media_type = (
@@ -1406,8 +1513,19 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         return {"approvals": hub.pending_approvals()}
 
     @app.post("/api/events", status_code=202)
-    async def publish_event(event: DashboardEvent) -> dict[str, str]:
+    async def publish_event(request: Request, event: DashboardEvent) -> dict[str, str]:
+        is_admin = bool(getattr(request.state, "is_admin", False))
+        if not is_admin and (
+            event.type == "session_reset"
+            or event.decision in DashboardHub._PRIVILEGED_EVENT_DECISIONS
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Proxy token cannot emit privileged audit or reset events.",
+            )
         payload = event.model_dump(exclude_none=True)
+        if not is_admin:
+            payload["record_audit"] = False
         if event.type == "decision":
             if (
                 event.tool_name is None
@@ -1419,7 +1537,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                     status_code=422,
                     detail="Decision events require tool_name, decision, reason, and state.",
                 )
-            if event.record_audit:
+            if is_admin and event.record_audit:
                 with AuditDB(
                     hub.database_path, jsonl_sink_path=hub.jsonl_sink_path
                 ) as database:
@@ -1442,7 +1560,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                         event.reason,
                         transport=event.transport,
                     )
-        await hub.publish_event(payload)
+        await hub.publish_event(payload, monotonic_session_only=not is_admin)
         return {"status": "accepted"}
 
     @app.post("/api/approvals", status_code=202)
@@ -1455,7 +1573,19 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
             raise HTTPException(status_code=409, detail="Approval id already exists.") from error
         if not created:
             raise HTTPException(status_code=409, detail="Approval id already exists.")
-        return {"approval_id": submission.approval_id, "status": "pending"}
+        return {
+            "approval_id": submission.approval_id,
+            "status": "pending",
+            "request_hash": approval_request_digest(
+                submission.session_id,
+                submission.tool_name,
+                submission.arguments,
+                server_id=submission.server_id,
+                taint_state=submission.taint_state,
+                reason=submission.reason,
+                candidate_hash=submission.candidate_hash,
+            ),
+        }
 
     @app.get("/api/approvals/{approval_id}/wait")
     async def wait_for_approval(
@@ -1471,6 +1601,26 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
         if result is None:
             raise HTTPException(status_code=404, detail="Approval request not found.")
         return result
+
+    @app.post("/api/approvals/{approval_id}/cancel")
+    async def cancel_approval(
+        approval_id: str, payload: CancelApprovalPayload
+    ) -> dict[str, str]:
+        try:
+            resolved = await hub.resolve_approval(
+                approval_id,
+                "DENY",
+                expected_request_hash=payload.request_hash,
+            )
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="Approval request not found.")
+        if not resolved:
+            raise HTTPException(status_code=409, detail="Approval request already resolved.")
+        return {"approval_id": approval_id, "decision": "DENY"}
 
     @app.post("/api/approvals/{approval_id}/decision")
     async def decide_approval(
@@ -1628,6 +1778,19 @@ class DashboardServer:
             database_path=self.hub.database_path,
         )
 
+    @property
+    def proxy_token_path(self) -> Path:
+        if self._explicit_token_path is not None:
+            return self._explicit_token_path.parent / "dashboard.proxy.token"
+        return dashboard_proxy_token_path(
+            workspace=self._workspace,
+            database_path=self.hub.database_path,
+        )
+
+    @property
+    def operator_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?token={self.hub.csrf_token}"
+
     def _bind_loopback_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         try:
@@ -1644,37 +1807,52 @@ class DashboardServer:
             raise
         return sock
 
-    def _write_token_atomically(self) -> None:
-        token_path = self.token_path
-        token_directory = token_path.parent
+    @staticmethod
+    def _write_single_token(target_path: Path, secret_value: str) -> None:
+        token_directory = target_path.parent
         token_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if sys.platform != "win32":
             os.chmod(token_directory, 0o700)
-        temp_path = token_directory / f".dashboard.token.{os.getpid()}.{secrets.token_hex(8)}"
+        temp_path = (
+            token_directory
+            / f".{target_path.name}.{os.getpid()}.{secrets.token_hex(8)}"
+        )
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(temp_path, flags, 0o600)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
-                token_file.write(self.hub.csrf_token)
+                token_file.write(secret_value)
             if sys.platform != "win32":
                 os.chmod(temp_path, 0o600)
-            os.replace(temp_path, token_path)
+            os.replace(temp_path, target_path)
         except BaseException:
             temp_path.unlink(missing_ok=True)
             raise
+
+    def _write_token_atomically(self) -> None:
+        self._write_single_token(self.token_path, self.hub.csrf_token)
+        try:
+            self._write_single_token(self.proxy_token_path, self.hub.proxy_token)
+        except BaseException:
+            self._remove_if_owned(self.token_path, self.hub.csrf_token)
+            raise
         self._owns_token = True
+
+    @staticmethod
+    def _remove_if_owned(target_path: Path, expected_secret: str) -> None:
+        try:
+            current = target_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if hmac.compare_digest(current, expected_secret):
+            target_path.unlink(missing_ok=True)
 
     def _cleanup_owned_token(self) -> None:
         if not self._owns_token:
             return
         self._owns_token = False
-        token_path = self.token_path
-        try:
-            current = token_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            return
-        if hmac.compare_digest(current, self.hub.csrf_token):
-            token_path.unlink(missing_ok=True)
+        self._remove_if_owned(self.token_path, self.hub.csrf_token)
+        self._remove_if_owned(self.proxy_token_path, self.hub.proxy_token)
 
     async def start(self) -> None:
         if self._task is not None:
@@ -1713,8 +1891,17 @@ class DashboardServer:
         else:
             self._cleanup_owned_token()
 
-    async def serve(self) -> None:
+    async def serve(
+        self, *, announce: bool = False, stream: TextIO | None = None
+    ) -> None:
         await self.start()
+        if announce:
+            out = stream if stream is not None else sys.stdout
+            out.write(
+                f"IntentGuard HITL Dashboard listening on http://127.0.0.1:{self.port}\n"
+                f"Operator UI URL: {self.operator_url}\n"
+            )
+            out.flush()
         try:
             if self._task is not None:
                 await self._task
@@ -1798,7 +1985,7 @@ async def acquire_dashboard(
             port=server.port,
             approval_client=DashboardApprovalClient(
                 server.port,
-                server.hub.csrf_token,
+                server.hub.proxy_token,
                 record_audit=record_audit,
             ),
             event_publisher=server.hub.publish_event,

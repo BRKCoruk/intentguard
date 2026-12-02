@@ -91,9 +91,10 @@ This allows concurrent `intentguard wrap`, `intentguard proxy`, `intentguard das
 
 ## Hash-Chained Audit Verification (`audit` & `audit verify`)
 
-Audit decisions are recorded in SQLite (default: `.intentguard/audit.sqlite3`) with a cryptographic SHA-256 hash chain (`prev_hash` starting from `"GENESIS"`, chained to `event_hash` per row):
+Audit decisions are recorded in SQLite (default: `<workspace>/.intentguard/audit.sqlite3`, overridable via `--workspace PATH` or `--db PATH`) with a keyed cryptographic HMAC-SHA256 hash chain (`chain_mode = 'hmac-sha256'` using a `0o600` user-private `audit.hmac.key` for new file-backed DBs, and backward-compatible `sha256` verification for legacy rows; `prev_hash` starting from `"GENESIS"`, chained to `event_hash` per row). Read-only CLI inspection (`intentguard audit`, `audit verify`, `audit export`) and dashboard GET polling open the database with `read_only=True`:
 
 ```console
+intentguard --version
 intentguard audit --db .intentguard/audit.sqlite3 --limit 50
 intentguard audit verify --db .intentguard/audit.sqlite3
 ```
@@ -113,8 +114,8 @@ intentguard audit export --db .intentguard/audit.sqlite3 --format csv --server-n
 - **Dashboard endpoint:** `GET /api/audit/export?format=json|csv&decision=...&server_name=...&since=...&until=...&limit=1000` (`limit` `1..10000`; sets `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`).
 - **Exported columns:** `id`, `timestamp`, `session_id`, `server_name`, `transport`, `tool_name`, `decision`, `reason`, `session_state_before`, `session_state_after`, `prev_hash`, `event_hash`.
 - **Security guarantees:**
-  - Every field passes through `redact_sensitive_data()` (stripping URL query/fragments/credentials and `Bearer` tokens).
-  - CSV uses RFC 4180 formatting (`\r\n` line endings, `QUOTE_MINIMAL`) and formula-injection sanitization: any cell beginning (even after leading whitespace) with `=`, `+`, `-`, `@`, `\t`, or `\r` is prefixed with `'`.
+  - Every field passes through `src/intentguard/redaction.py` (`redact_sensitive_data()` — scrubbing `Bearer`/`Basic` auth tokens, inline credentials, `postgres://`/`redis://` credentialed URIs, expanded sensitive key names, and URL query/fragments).
+  - CSV uses RFC 4180 formatting (`\r\n` line endings, `QUOTE_MINIMAL`) and formula-injection sanitization: any cell beginning (even after leading whitespace) with `=`, `+`, `-`, `@`, `|`, `\t`, or `\r` is prefixed with `'`.
   - Writing `--output` uses atomic temp-file replacement with `0600` permissions and `O_NOFOLLOW` symlink refusal.
 
 ## Structured SIEM JSONL Sink (`--audit-jsonl`)

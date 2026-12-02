@@ -161,36 +161,102 @@ def _secret_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:12]
 
 
+def _is_printable_text(text: str) -> bool:
+    normalized = _normalize(text)
+    return len(normalized) >= 4 and all(
+        ch.isprintable() or ch in "\r\n\t" for ch in normalized
+    )
+
+
+def _is_plain_word(token: str) -> bool:
+    if re.fullmatch(r"[A-Za-z]+", token):
+        return token.islower() or token.istitle() or token.isupper()
+    return bool(re.fullmatch(r"[a-z]+(?:[_-][a-z]+)+", token))
+
+
 def _extract_candidates(text: str) -> list[str]:
-    candidates: list[str] = []
+    raw_candidates: list[str] = []
     for pattern in (
         _BASE64_CANDIDATE,
         _BASE32_CANDIDATE,
         _HEX_CANDIDATE,
         _URL_ENCODED_CANDIDATE,
     ):
-        candidates.extend(match.group(0) for match in pattern.finditer(text))
+        raw_candidates.extend(match.group(0) for match in pattern.finditer(text))
 
     for match in re.finditer(r"https?://[^\s\"'<>]+", text, re.IGNORECASE):
         url = match.group(0).rstrip(".,;)")
         try:
-            candidates.extend(value for _, value in parse_qsl(urlsplit(url).query))
+            raw_candidates.extend(value for _, value in parse_qsl(urlsplit(url).query))
         except ValueError:
             continue
-    return candidates
+
+    decodable: list[str] = []
+    indirect: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        cand = _normalize(raw)
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        if (
+            "%" in cand
+            or _decode_base64_variants(cand)
+            or _decode_base32(cand) is not None
+            or _decode_hex(cand) is not None
+        ):
+            decodable.append(cand)
+        elif not _is_plain_word(cand):
+            indirect.append(cand)
+
+    decodable.sort(
+        key=lambda tok: (
+            1 if ("=" in tok or "%" in tok) else 0,
+            1 if any(ch in "+/_-" for ch in tok) else 0,
+            round(_entropy(tok), 2),
+            len(tok),
+        ),
+        reverse=True,
+    )
+    return decodable + indirect
 
 
-def _decode_base64(value: str) -> str | None:
+def _decode_base64_variants(value: str) -> list[str]:
     if len(value) < 8:
-        return None
+        return []
     normalized = value.translate(str.maketrans("-_", "+/"))
     padded = normalized + "=" * (-len(normalized) % 4)
     try:
         decoded = base64.b64decode(padded, validate=True)
     except (ValueError, base64.binascii.Error):
-        return None
-    result = decoded.decode("utf-8", errors="ignore")
-    return result or None
+        return []
+
+    results: list[str] = []
+    if b"\x00" not in decoded:
+        try:
+            utf8_text = _normalize(decoded.decode("utf-8"))
+        except UnicodeDecodeError:
+            utf8_text = ""
+        if utf8_text and _is_printable_text(utf8_text):
+            results.append(utf8_text)
+
+    if len(decoded) >= 8 and len(decoded) % 2 == 0 and (
+        b"\x00" in decoded or decoded.startswith((b"\xff\xfe", b"\xfe\xff"))
+    ):
+        for encoding in ("utf-16-le", "utf-16-be"):
+            try:
+                utf16_text = decoded.decode(encoding).lstrip("\ufeff")
+            except UnicodeDecodeError:
+                continue
+            utf16_norm = _normalize(utf16_text)
+            if utf16_norm and _is_printable_text(utf16_norm) and utf16_norm not in results:
+                results.append(utf16_norm)
+    return results
+
+
+def _decode_base64(value: str) -> str | None:
+    variants = _decode_base64_variants(value)
+    return variants[0] if variants else None
 
 
 def _decode_base32(value: str) -> str | None:
@@ -203,10 +269,10 @@ def _decode_base32(value: str) -> str | None:
     except (ValueError, base64.binascii.Error):
         return None
     try:
-        result = decoded.decode("utf-8")
+        result = _normalize(decoded.decode("utf-8"))
     except UnicodeDecodeError:
         return None
-    if len(result) < 4 or not all(ch.isprintable() or ch in "\r\n\t" for ch in result):
+    if not _is_printable_text(result):
         return None
     return result
 
@@ -214,20 +280,31 @@ def _decode_base32(value: str) -> str | None:
 def _decode_hex(value: str) -> str | None:
     candidate = value[2:] if value.lower().startswith("0x") else value
     candidate = candidate.replace(":", "")
-    if len(candidate) < 6 or len(candidate) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", candidate):
+    if (
+        len(candidate) < 6
+        or len(candidate) % 2
+        or not any(ch.isdigit() for ch in candidate)
+        or not re.fullmatch(r"[0-9a-fA-F]+", candidate)
+    ):
         return None
     try:
         decoded = bytes.fromhex(candidate)
     except ValueError:
         return None
-    result = decoded.decode("utf-8", errors="ignore")
-    return result or None
+    try:
+        result = _normalize(decoded.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+    if not _is_printable_text(result):
+        return None
+    return result
 
 
 def _resolve_variants(value: str) -> list[str]:
     """Return bounded BFS decode candidates, including the original payload."""
+    max_seeds = max(1, _MAX_VARIANTS // 3)
     seeds = [_normalize(value)]
-    seeds.extend(_normalize(candidate) for candidate in _extract_candidates(value))
+    seeds.extend(_extract_candidates(value)[: max_seeds - 1])
 
     seen: set[str] = set()
     queue: deque[tuple[str, int]] = deque()
@@ -246,9 +323,7 @@ def _resolve_variants(value: str) -> list[str]:
         decoded_candidates: list[str] = []
         if "%" in current:
             decoded_candidates.append(unquote(current))
-        base64_decoded = _decode_base64(current)
-        if base64_decoded is not None:
-            decoded_candidates.append(base64_decoded)
+        decoded_candidates.extend(_decode_base64_variants(current))
         base32_decoded = _decode_base32(current)
         if base32_decoded is not None:
             decoded_candidates.append(base32_decoded)
@@ -320,10 +395,11 @@ def _strong_variants(secret: str) -> set[bytes]:
 
 def hash_canary_token(token: str | bytes, salt: bytes) -> str:
     """Return a keyed HMAC-SHA256 hex digest for case-insensitive canary matching."""
-    if isinstance(token, str):
-        data = _normalize(token).lower().encode("utf-8", errors="ignore")
-    else:
-        data = token.lower()
+    data = (
+        _normalize(token).lower().encode("utf-8", errors="ignore")
+        if isinstance(token, str)
+        else token.lower()
+    )
     return hmac.new(salt, data, hashlib.sha256).hexdigest()
 
 
@@ -521,6 +597,8 @@ class CanaryStore:
     )
     _shared_hashes: frozenset[str] = field(default_factory=frozenset, repr=False)
     _shared_salt: bytes | None = field(default=None, repr=False)
+    _fallback_store: CanaryStore | None = field(default=None, repr=False)
+    _fallback_disabled: bool = field(default=False, repr=False)
 
     def has_strong_entries(self) -> bool:
         """Return whether at least one strong (non-exact_only) canary is registered."""
@@ -556,6 +634,7 @@ class CanaryStore:
         self._outbound_field_buffers.clear()
         self._shared_hashes = frozenset()
         self._shared_salt = None
+        self._fallback_disabled = True
 
     def _register_canary(
         self, secret: str, *, exact_only: bool, from_pattern_scanner: bool = False
@@ -743,19 +822,31 @@ class CanaryStore:
 
             stripped: str | None = None
             for entry in self._entries.values():
-                if entry.exact_only and entry.word_boundary_re is not None:
-                    if entry.word_boundary_re.search(candidate):
-                        return True
+                if (
+                    entry.exact_only
+                    and entry.word_boundary_re is not None
+                    and entry.word_boundary_re.search(candidate)
+                ):
+                    return True
                 if entry.separator_stripped is not None:
                     if stripped is None:
                         stripped = _strip_separators(candidate)
                     if entry.separator_stripped in stripped:
                         return True
-                if secret_tainted and entry.chunk_eligible and entry.chunks_lower:
-                    if any(chunk in cand_lower for chunk in entry.chunks_lower):
-                        return True
-        if self._shared_hashes and self._matches_shared_hashes(normalized, candidates):
+                if (
+                    secret_tainted
+                    and entry.chunk_eligible
+                    and entry.chunks_lower
+                    and any(chunk in cand_lower for chunk in entry.chunks_lower)
+                ):
+                    return True
+        return bool(self._shared_hashes and self._matches_shared_hashes(normalized, candidates))
+
+    def _has_active_canaries(self) -> bool:
+        if self._entries or (self._shared_hashes and self._shared_salt is not None):
             return True
+        if self._fallback_store is not None and not self._fallback_disabled:
+            return self._fallback_store._has_active_canaries()
         return False
 
     def contains(
@@ -767,7 +858,7 @@ class CanaryStore:
         record: bool | None = None,
     ) -> bool:
         """Return whether any nested outbound value (or SECRET_TAINT ring stream) contains a canary."""
-        if not self._entries and not (self._shared_hashes and self._shared_salt):
+        if not self._has_active_canaries():
             return False
 
         texts: list[str] = []
@@ -780,6 +871,12 @@ class CanaryStore:
         for text in texts:
             if self._matches_text(text, secret_tainted=secret_tainted, use_bfs=True):
                 return True
+
+        fallback = self._fallback_store if not self._fallback_disabled else None
+        if fallback is not None and fallback.contains(
+            value, secret_tainted=secret_tainted, scope=scope, record=False
+        ):
+            return True
 
         if not secret_tainted:
             return False
@@ -794,6 +891,11 @@ class CanaryStore:
                 return True
             if self._matches_text(combined[-512:], secret_tainted=True, use_bfs=True):
                 return True
+            if fallback is not None and (
+                fallback._matches_text(combined, secret_tainted=True, use_bfs=False)
+                or fallback._matches_text(combined[-512:], secret_tainted=True, use_bfs=True)
+            ):
+                return True
 
         field_buffers = self._outbound_field_buffers.get(scope, {})
         updated_fields: dict[str, str] = dict(field_buffers)
@@ -807,6 +909,11 @@ class CanaryStore:
                 return True
             if self._matches_text(
                 field_combined[-512:], secret_tainted=True, use_bfs=True
+            ):
+                return True
+            if fallback is not None and (
+                fallback._matches_text(field_combined, secret_tainted=True, use_bfs=False)
+                or fallback._matches_text(field_combined[-512:], secret_tainted=True, use_bfs=True)
             ):
                 return True
             updated_fields[field_key] = field_combined
@@ -903,8 +1010,7 @@ def _parse_ini_values(text: str) -> list[str]:
     for section in parser.sections():
         for _, raw_val in parser.items(section):
             values.append(_unwrap_quotes(raw_val.strip()))
-    for _, raw_val in parser.defaults().items():
-        values.append(_unwrap_quotes(raw_val.strip()))
+    values.extend(_unwrap_quotes(raw_val.strip()) for raw_val in parser.defaults().values())
     return values
 
 
@@ -914,7 +1020,7 @@ def _parse_dotenv_values(text: str) -> list[str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped.startswith("export ") or stripped.startswith("export\t"):
+        if stripped.startswith(("export ", "export\t")):
             stripped = stripped[6:].lstrip()
         if "=" not in stripped:
             continue
@@ -1025,7 +1131,7 @@ def _is_path_candidate(text: str, start: int, end: int) -> bool:
     if ("/" in value or "\\" in value) and _PATH_EXTENSION.search(value):
         return True
     normalized = value.replace("\\", "/")
-    if (
+    return (
         (
             normalized.startswith(("/", "./", "../", "~/"))
             or bool(re.match(r"^[A-Za-z]:/", normalized))
@@ -1033,6 +1139,4 @@ def _is_path_candidate(text: str, start: int, end: int) -> bool:
         and normalized.count("/") >= 2
         and "+" not in normalized
         and "=" not in normalized
-    ):
-        return True
-    return False
+    )

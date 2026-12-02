@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import ipaddress
 import json
@@ -42,6 +43,22 @@ class _PayloadTooLargeError(Exception):
     """Internal sentinel raised when an HTTP or SSE payload exceeds limits."""
 
 
+_ALLOWED_UPSTREAM_REQUEST_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "authorization",
+        "cache-control",
+        "content-type",
+        "cookie",
+        "last-event-id",
+        "mcp-protocol-version",
+        "mcp-session-id",
+        "user-agent",
+        "x-api-key",
+    }
+)
 _HOP_BY_HOP_HEADERS = {
     "connection",
     "content-length",
@@ -97,7 +114,7 @@ def _validate_target(target_url: str, allowed_upstream: Iterable[str] | None) ->
     try:
         parsed = urlsplit(target_url)
         hostname = parsed.hostname
-        parsed.port
+        _ = parsed.port
     except ValueError as error:
         raise ValueError("The upstream target URL is invalid.") from error
     if (
@@ -156,11 +173,12 @@ def _is_allowed_proxy_origin(value: str) -> bool:
 def _upstream_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
     excluded = set(_HOP_BY_HOP_HEADERS)
     connection = headers.get("connection", "")
-    excluded.update(value.strip().lower() for value in connection.split(","))
+    excluded.update(value.strip().lower() for value in connection.split(",") if value.strip())
     return {
         key: value
         for key, value in headers.items()
-        if key.lower() not in excluded
+        if (lower := key.lower()) in _ALLOWED_UPSTREAM_REQUEST_HEADERS
+        and lower not in excluded
     }
 
 
@@ -237,7 +255,7 @@ def _rewrite_legacy_endpoint(
     ):
         raise ValueError("Upstream endpoint URL is invalid.")
     try:
-        parsed.port
+        _ = parsed.port
     except ValueError as error:
         raise ValueError("Upstream endpoint URL is invalid.") from error
     if _origin(resolved) != _origin(target_url):
@@ -294,6 +312,47 @@ async def _read_upstream_body(response: httpx.Response, max_bytes: int) -> bytes
     return bytes(buffer)
 
 
+async def _iter_sse_lines_bounded(
+    response: httpx.Response,
+    max_event_bytes: int,
+) -> AsyncIterator[str]:
+    """Yield decoded SSE lines from raw byte chunks without unbounded line buffering."""
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        pos = 0
+        chunk_len = len(chunk)
+        while pos < chunk_len:
+            nl = chunk.find(b"\n", pos)
+            if nl == -1:
+                segment = chunk[pos:]
+                if len(buffer) + len(segment) > max_event_bytes:
+                    raise _PayloadTooLargeError("Upstream SSE line exceeds maximum allowed size.")
+                buffer.extend(segment)
+                break
+            segment = chunk[pos:nl]
+            if len(buffer) + len(segment) + 1 > max_event_bytes:
+                raise _PayloadTooLargeError("Upstream SSE line exceeds maximum allowed size.")
+            buffer.extend(segment)
+            if buffer.endswith(b"\r"):
+                del buffer[-1]
+            try:
+                line = buffer.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError("Invalid UTF-8 in upstream SSE stream.") from error
+            buffer.clear()
+            yield line
+            pos = nl + 1
+    if buffer:
+        if len(buffer) > max_event_bytes:
+            raise _PayloadTooLargeError("Upstream SSE line exceeds maximum allowed size.")
+        if buffer.endswith(b"\r"):
+            del buffer[-1]
+        try:
+            yield buffer.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("Invalid UTF-8 in upstream SSE stream.") from error
+
+
 async def _iter_sse_events(
     response: httpx.Response,
     max_event_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
@@ -302,7 +361,7 @@ async def _iter_sse_events(
     data_lines: list[str] = []
     metadata: list[str] = []
     event_bytes = 0
-    async for line in response.aiter_lines():
+    async for line in _iter_sse_lines_bounded(response, max_event_bytes):
         if not line:
             yield event_name, "\n".join(data_lines) if data_lines else None, metadata
             event_name = None
@@ -403,6 +462,7 @@ def create_http_proxy_app(
     stable_server_name = server_name or derived_name
     server_id = server_id_for_command([target_url])
     sessions: dict[str, Interceptor] = {}
+    verified_http_sessions: set[str] = set()
     session_last_seen: dict[str, tuple[float, int]] = {}
     legacy_message_endpoints: dict[str, str] = {}
     legacy_interceptors: dict[str, Interceptor] = {}
@@ -435,7 +495,7 @@ def create_http_proxy_app(
             if start_perf is not None
             else 0.0
         )
-        try:
+        with contextlib.suppress(Exception):
             active_telemetry.record_intercept(
                 method=method_name,
                 tool_name=tool_name,
@@ -450,8 +510,6 @@ def create_http_proxy_app(
                 duration_ms=duration_ms,
                 upstream_error=True,
             )
-        except Exception:
-            pass
 
     def next_access_stamp() -> tuple[float, int]:
         nonlocal access_seq
@@ -472,6 +530,7 @@ def create_http_proxy_app(
 
     def evict_http_session(session_id: str) -> None:
         evicted = sessions.pop(session_id, None)
+        verified_http_sessions.discard(session_id)
         session_last_seen.pop(session_id, None)
         if evicted is not None and evicted.scope != session_id:
             _sync_taint(
@@ -516,17 +575,25 @@ def create_http_proxy_app(
         protected_legacy: str | None = None,
     ) -> None:
         while len(sessions) + len(legacy_interceptors) > max_sessions:
-            candidates: list[tuple[tuple[float, int], str, str]] = []
-            for sid in sessions:
-                if sid != protected_http:
-                    candidates.append(
-                        (session_last_seen.get(sid, (0.0, 0)), "http", sid)
-                    )
-            for sid in legacy_interceptors:
-                if sid != protected_legacy:
-                    candidates.append(
-                        (legacy_last_seen.get(sid, (0.0, 0)), "sse", sid)
-                    )
+            unverified_candidates: list[tuple[tuple[float, int], str]] = [
+                (session_last_seen.get(sid, (0.0, 0)), sid)
+                for sid in sessions
+                if sid != protected_http and sid not in verified_http_sessions
+            ]
+            if unverified_candidates:
+                _, victim = min(unverified_candidates, key=lambda item: item[0])
+                evict_http_session(victim)
+                continue
+            candidates: list[tuple[tuple[float, int], str, str]] = [
+                (session_last_seen.get(sid, (0.0, 0)), "http", sid)
+                for sid in sessions
+                if sid != protected_http
+            ]
+            candidates.extend(
+                (legacy_last_seen.get(sid, (0.0, 0)), "sse", sid)
+                for sid in legacy_interceptors
+                if sid != protected_legacy
+            )
             if not candidates:
                 break
             _, kind, victim = min(candidates, key=lambda item: item[0])
@@ -535,10 +602,14 @@ def create_http_proxy_app(
             else:
                 evict_legacy_session(victim)
 
-    def touch_http_session(session_id: str, interceptor: Interceptor) -> None:
+    def touch_http_session(
+        session_id: str, interceptor: Interceptor, *, verified: bool = False
+    ) -> None:
         purge_expired_sessions()
         stamp = next_access_stamp()
         sessions[session_id] = interceptor
+        if verified:
+            verified_http_sessions.add(session_id)
         session_last_seen[session_id] = stamp
         if interceptor.scope != session_id:
             _sync_taint(
@@ -610,8 +681,9 @@ def create_http_proxy_app(
             if transport != "sse" and session_id
             else str(uuid.uuid4())
         )
+        session_engine = engine.fork_for_session()
         interceptor = Interceptor(
-            engine,
+            session_engine,
             workspace,
             audit_db,
             provenance,
@@ -710,9 +782,153 @@ def create_http_proxy_app(
             await upstream_response.aclose()
         return Response(status_code=202)
 
-    async def post_mcp(request: Request) -> Response:
-        if not _has_json_content_type(request):
+    def _is_wildcard_session_id(value: str | None) -> bool:
+        return value is not None and value.strip() == "*"
+
+    def _wildcard_session_response(request_id: object = None) -> JSONResponse:
+        return JSONResponse(
+            _jsonrpc_error(
+                request_id, -32600, "Wildcard session identifier '*' is not permitted."
+            ),
+            status_code=400,
+        )
+
+    def _header_canary_response(
+        request: Request,
+        interceptor: Interceptor,
+        method_label: str,
+        request_id: object = None,
+    ) -> JSONResponse | None:
+        interceptor._sync_shared_taint()
+        header_map = {key: value for key, value in request.headers.items()}
+        secret_tainted = (
+            interceptor.engine.state.get_state(interceptor.scope)
+            == TaintState.SECRET_TAINT
+        )
+        if interceptor.engine.canaries.contains(
+            header_map,
+            secret_tainted=secret_tainted,
+            scope=interceptor.scope,
+            record=False,
+        ):
+            interceptor.engine.state.mark_secret(
+                interceptor.scope, "HTTP request headers contain a sensitive canary."
+            )
+            interceptor._persist_shared_taint(
+                TaintState.SECRET_TAINT, method_label, None
+            )
+            audit_db.record_decision(
+                interceptor.scope,
+                method_label,
+                "DENY",
+                "HTTP request headers contain a sensitive canary.",
+                interceptor.engine.state.get_state(interceptor.scope).name,
+                server_name=interceptor.server_name,
+                transport=interceptor.transport,
+            )
             return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32001,
+                    "HTTP request headers contain a sensitive canary.",
+                ),
+                status_code=403,
+            )
+        return None
+
+    async def _open_sse_streaming_response(
+        upstream_response: httpx.Response,
+        interceptor: Interceptor,
+        fallback_id: object,
+        *,
+        response_headers: dict[str, str],
+        on_inspected: Callable[[], None] | None = None,
+    ) -> Response:
+        sse_iter = _stream_sse_frames(
+            upstream_response,
+            interceptor,
+            fallback_id,
+            max_event_bytes=max_body_bytes,
+            on_inspected=on_inspected,
+        )
+        try:
+            first_frame = await anext(sse_iter, None)
+        except _PayloadTooLargeError:
+            await upstream_response.aclose()
+            return JSONResponse(
+                _jsonrpc_error(
+                    fallback_id,
+                    -32603,
+                    "The upstream SSE event exceeds the maximum allowed size.",
+                ),
+                status_code=502,
+            )
+        except ValueError:
+            await upstream_response.aclose()
+            return JSONResponse(
+                _jsonrpc_error(
+                    fallback_id,
+                    -32603,
+                    "The upstream returned an invalid SSE stream.",
+                ),
+                status_code=502,
+            )
+        except httpx.RequestError:
+            await upstream_response.aclose()
+            return JSONResponse(
+                _jsonrpc_error(
+                    fallback_id,
+                    -32002,
+                    "The upstream event stream was interrupted.",
+                ),
+                status_code=502,
+            )
+
+        async def body_stream() -> AsyncIterator[bytes]:
+            try:
+                if first_frame is not None:
+                    yield first_frame
+                async for frame in sse_iter:
+                    yield frame
+            except _PayloadTooLargeError:
+                message = _jsonrpc_error(
+                    fallback_id,
+                    -32603,
+                    "The upstream SSE event exceeds the maximum allowed size.",
+                )
+                encoded = encode_message(message).decode("utf-8").rstrip("\n")
+                yield f"data: {encoded}\n\n".encode()
+            except ValueError:
+                message = _jsonrpc_error(
+                    fallback_id,
+                    -32603,
+                    "The upstream returned an invalid SSE stream.",
+                )
+                encoded = encode_message(message).decode("utf-8").rstrip("\n")
+                yield f"data: {encoded}\n\n".encode()
+            except httpx.RequestError:
+                message = _jsonrpc_error(
+                    fallback_id,
+                    -32002,
+                    "The upstream event stream was interrupted.",
+                )
+                encoded = encode_message(message).decode("utf-8").rstrip("\n")
+                yield f"data: {encoded}\n\n".encode()
+            finally:
+                await upstream_response.aclose()
+
+        return StreamingResponse(
+            body_stream(),
+            status_code=upstream_response.status_code,
+            headers=response_headers,
+            media_type="text/event-stream",
+        )
+
+    async def _parse_jsonrpc_post(
+        request: Request,
+    ) -> tuple[dict[str, object] | None, Response | None]:
+        if not _has_json_content_type(request):
+            return None, JSONResponse(
                 _jsonrpc_error(
                     None, -32600, "Unsupported Content-Type: expected application/json."
                 ),
@@ -721,7 +937,7 @@ def create_http_proxy_app(
         try:
             raw_body = await _read_request_body(request, max_body_bytes)
         except _PayloadTooLargeError:
-            return JSONResponse(
+            return None, JSONResponse(
                 _jsonrpc_error(
                     None, -32600, "Request payload exceeds the maximum allowed size."
                 ),
@@ -731,12 +947,11 @@ def create_http_proxy_app(
         try:
             message = parse_json_strict(raw_body)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return JSONResponse(
+            return None, JSONResponse(
                 _jsonrpc_error(None, -32700, "Parse error: expected a JSON-RPC message.")
             )
-
         if is_jsonrpc_batch(message):
-            return JSONResponse(
+            return None, JSONResponse(
                 _jsonrpc_error(None, -32600, JSONRPC_BATCH_UNSUPPORTED_MESSAGE)
             )
         if not is_jsonrpc_message(message):
@@ -744,14 +959,188 @@ def create_http_proxy_app(
                 candidate_id = message.get("id")
                 if isinstance(candidate_id, (str, int)) and not isinstance(candidate_id, bool):
                     request_id = candidate_id
-            return JSONResponse(
+            return None, JSONResponse(
                 _jsonrpc_error(request_id, -32600, "Invalid JSON-RPC 2.0 request.")
             )
+        if not isinstance(message, dict):
+            return None, JSONResponse(
+                _jsonrpc_error(request_id, -32600, "Invalid JSON-RPC 2.0 request.")
+            )
+        return message, None
 
-        assert isinstance(message, dict)
-        request_id = message.get("id")
+    async def _forward_and_inspect_post(
+        request: Request,
+        interceptor: Interceptor,
+        upstream_url: str,
+        message: dict[str, object],
+        forward: dict[str, object],
+        request_id: object,
+        *,
+        rollback_empty_2xx: bool,
+        on_upstream_headers: Callable[[httpx.Response], Callable[[], None]] | None = None,
+        on_response_inspected: Callable[[], None] | None = None,
+    ) -> Response:
+        client: httpx.AsyncClient = request.app.state.upstream_client
+        upstream_start = time.perf_counter() if telemetry_enabled else None
+        try:
+            upstream_request = client.build_request(
+                "POST",
+                upstream_url,
+                headers=_forwarded_json_headers(request.headers),
+                content=encode_message(forward).rstrip(b"\n"),
+            )
+            upstream_response = await client.send(upstream_request, stream=True)
+        except httpx.RequestError:
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
+                status_code=502,
+            )
+
+        if 300 <= upstream_response.status_code < 400:
+            await upstream_response.aclose()
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32002,
+                    "The upstream MCP server returned a disallowed redirect.",
+                ),
+                status_code=502,
+            )
+
+        response_headers = _upstream_response_headers(upstream_response.headers)
+        mirror_cb = (
+            on_upstream_headers(upstream_response)
+            if on_upstream_headers is not None
+            else on_response_inspected
+        )
+        content_type = (
+            upstream_response.headers.get("content-type", "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        if content_type == "text/event-stream":
+            sse_response = await _open_sse_streaming_response(
+                upstream_response,
+                interceptor,
+                request_id,
+                response_headers=response_headers,
+                on_inspected=mirror_cb,
+            )
+            if sse_response.status_code == 502:
+                interceptor.rollback_pending_request(request_id)
+                _record_upstream_error(interceptor, message, upstream_start)
+            return sse_response
+
+        try:
+            body = await _read_upstream_body(upstream_response, max_body_bytes)
+        except _PayloadTooLargeError:
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32603,
+                    "The upstream response exceeds the maximum allowed size.",
+                ),
+                status_code=502,
+            )
+        except httpx.RequestError:
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32002,
+                    "The upstream response was interrupted.",
+                ),
+                status_code=502,
+            )
+        finally:
+            await upstream_response.aclose()
+        if not body:
+            if rollback_empty_2xx or not (200 <= upstream_response.status_code < 300):
+                interceptor.rollback_pending_request(request_id)
+            return Response(
+                content=body,
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+            )
+        if content_type != "application/json":
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id, -32603, "The upstream returned an unsupported response."
+                ),
+                status_code=502,
+            )
+        try:
+            response_message = parse_json_strict(body)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
+                status_code=502,
+            )
+        if is_jsonrpc_batch(response_message):
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id,
+                    -32603,
+                    "JSON-RPC batch responses are not supported by IntentGuard.",
+                ),
+                status_code=502,
+            )
+        if not is_jsonrpc_message(response_message):
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id, -32603, "The upstream returned an invalid JSON-RPC message."
+                ),
+                status_code=502,
+            )
+        if not isinstance(response_message, dict):
+            interceptor.rollback_pending_request(request_id)
+            _record_upstream_error(interceptor, message, upstream_start)
+            return JSONResponse(
+                _jsonrpc_error(
+                    request_id, -32603, "The upstream returned an invalid JSON-RPC message."
+                ),
+                status_code=502,
+            )
+        inspected = await interceptor.handle_server_message(response_message)
+        if mirror_cb is not None:
+            mirror_cb()
+        return Response(
+            content=encode_message(inspected).rstrip(b"\n"),
+            status_code=upstream_response.status_code,
+            headers=response_headers,
+            media_type="application/json",
+        )
+
+    async def post_mcp(request: Request) -> Response:
         session_id = request.headers.get("mcp-session-id")
+        if _is_wildcard_session_id(session_id):
+            return _wildcard_session_response()
+        message, error_response = await _parse_jsonrpc_post(request)
+        if error_response is not None or message is None:
+            return error_response or Response(status_code=400)
+        request_id = message.get("id")
         interceptor = interceptor_for(session_id)
+        header_rejection = _header_canary_response(
+            request, interceptor, "http/headers", request_id=request_id
+        )
+        if header_rejection is not None:
+            return header_rejection
         forward, local_response = await interceptor.handle_client_message(message)
         if session_id and interceptor.scope != session_id:
             _sync_taint(
@@ -769,39 +1158,101 @@ def create_http_proxy_app(
                 )
             return Response(status_code=202)
 
+        def on_http_headers(upstream_response: httpx.Response) -> Callable[[], None]:
+            upstream_session_id = upstream_response.headers.get("mcp-session-id")
+            if upstream_session_id:
+                touch_http_session(upstream_session_id, interceptor, verified=True)
+            elif session_id and 200 <= upstream_response.status_code < 300:
+                touch_http_session(session_id, interceptor, verified=True)
+            elif (
+                session_id
+                and upstream_response.status_code >= 400
+                and session_id not in verified_http_sessions
+            ):
+                evict_http_session(session_id)
+
+            def mirror_http_taint() -> None:
+                for sid in (session_id, upstream_session_id):
+                    if sid and sid != interceptor.scope:
+                        _sync_taint(
+                            interceptor.scope,
+                            sid,
+                            f"Mirrored taint from HTTP session scope '{interceptor.scope}'.",
+                        )
+
+            return mirror_http_taint
+
+        return await _forward_and_inspect_post(
+            request,
+            interceptor,
+            target_url,
+            message,
+            forward,
+            request_id,
+            rollback_empty_2xx=True,
+            on_upstream_headers=on_http_headers,
+        )
+
+    async def get_mcp(request: Request) -> Response:
+        purge_expired_sessions()
+        session_id = request.headers.get("mcp-session-id")
+        if _is_wildcard_session_id(session_id):
+            return _wildcard_session_response()
+        interceptor = interceptor_for(session_id)
+        header_rejection = _header_canary_response(request, interceptor, "http/headers")
+        if header_rejection is not None:
+            return header_rejection
         client: httpx.AsyncClient = request.app.state.upstream_client
-        upstream_start = time.perf_counter() if telemetry_enabled else None
+        request_headers = _upstream_request_headers(request.headers)
+        request_headers.setdefault("accept", "text/event-stream")
         try:
-            upstream_request = client.build_request(
-                "POST",
-                target_url,
-                headers=_forwarded_json_headers(request.headers),
-                content=encode_message(forward).rstrip(b"\n"),
+            upstream_response = await client.send(
+                client.build_request(
+                    "GET",
+                    target_url,
+                    headers=request_headers,
+                    extensions={
+                        "timeout": {
+                            "connect": 10.0,
+                            "read": None,
+                            "write": 30.0,
+                            "pool": 10.0,
+                        }
+                    },
+                ),
+                stream=True,
             )
-            upstream_response = await client.send(upstream_request, stream=True)
         except httpx.RequestError:
-            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
-                _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
+                _jsonrpc_error(None, -32002, "The upstream MCP server is unavailable."),
                 status_code=502,
             )
-
         if 300 <= upstream_response.status_code < 400:
             await upstream_response.aclose()
-            _record_upstream_error(interceptor, message, upstream_start)
             return JSONResponse(
                 _jsonrpc_error(
-                    request_id,
+                    None,
                     -32002,
                     "The upstream MCP server returned a disallowed redirect.",
                 ),
                 status_code=502,
             )
-
         response_headers = _upstream_response_headers(upstream_response.headers)
         upstream_session_id = upstream_response.headers.get("mcp-session-id")
         if upstream_session_id:
-            touch_http_session(upstream_session_id, interceptor)
+            touch_http_session(upstream_session_id, interceptor, verified=True)
+        content_type = (
+            upstream_response.headers.get("content-type", "")
+            .split(";", 1)[0]
+            .strip()
+            .lower()
+        )
+        if content_type != "text/event-stream":
+            await upstream_response.aclose()
+            return JSONResponse(
+                _jsonrpc_error(None, -32603, "The upstream returned an unsupported response."),
+                status_code=502,
+            )
 
         def mirror_http_taint() -> None:
             for sid in (session_id, upstream_session_id):
@@ -812,104 +1263,65 @@ def create_http_proxy_app(
                         f"Mirrored taint from HTTP session scope '{interceptor.scope}'.",
                     )
 
-        content_type = (
-            upstream_response.headers.get("content-type", "")
-            .split(";", 1)[0]
-            .strip()
-            .lower()
-        )
-
-        if content_type == "text/event-stream":
-            return StreamingResponse(
-                _stream_sse(
-                    upstream_response,
-                    interceptor,
-                    request_id,
-                    max_event_bytes=max_body_bytes,
-                    on_inspected=mirror_http_taint,
-                ),
-                status_code=upstream_response.status_code,
-                headers=response_headers,
-                media_type="text/event-stream",
-            )
-
-        try:
-            body = await _read_upstream_body(upstream_response, max_body_bytes)
-        except _PayloadTooLargeError:
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(
-                    request_id,
-                    -32603,
-                    "The upstream response exceeds the maximum allowed size.",
-                ),
-                status_code=502,
-            )
-        except httpx.RequestError:
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(
-                    request_id,
-                    -32002,
-                    "The upstream response was interrupted.",
-                ),
-                status_code=502,
-            )
-        finally:
-            await upstream_response.aclose()
-        if not body:
-            return Response(
-                content=body,
-                status_code=upstream_response.status_code,
-                headers=response_headers,
-            )
-        if content_type != "application/json":
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32603, "The upstream returned an unsupported response."),
-                status_code=502,
-            )
-        try:
-            response_message = parse_json_strict(body)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
-                status_code=502,
-            )
-        if is_jsonrpc_batch(response_message):
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(
-                    request_id,
-                    -32603,
-                    "JSON-RPC batch responses are not supported by IntentGuard.",
-                ),
-                status_code=502,
-            )
-        if not is_jsonrpc_message(response_message):
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
-                status_code=502,
-            )
-        assert isinstance(response_message, dict)
-        inspected = await interceptor.handle_server_message(response_message)
-        mirror_http_taint()
-        return Response(
-            content=encode_message(inspected).rstrip(b"\n"),
-            status_code=upstream_response.status_code,
-            headers=response_headers,
-            media_type="application/json",
+        return await _open_sse_streaming_response(
+            upstream_response,
+            interceptor,
+            None,
+            response_headers=response_headers,
+            on_inspected=mirror_http_taint,
         )
 
     async def delete_mcp(request: Request) -> Response:
         purge_expired_sessions()
         session_id = request.headers.get("mcp-session-id")
+        if _is_wildcard_session_id(session_id):
+            return _wildcard_session_response()
         try:
             raw_body = await _read_request_body(request, max_body_bytes)
         except _PayloadTooLargeError:
             return Response(status_code=413)
+        interceptor = interceptor_for(session_id)
+        header_rejection = _header_canary_response(request, interceptor, "http/delete")
+        if header_rejection is not None:
+            return header_rejection
+        if raw_body:
+            interceptor._sync_shared_taint()
+            body_text = raw_body.decode("utf-8", errors="ignore")
+            secret_tainted = (
+                interceptor.engine.state.get_state(interceptor.scope)
+                == TaintState.SECRET_TAINT
+            )
+            if interceptor.engine.canaries.contains(
+                body_text,
+                secret_tainted=secret_tainted,
+                scope=interceptor.scope,
+                record=False,
+            ):
+                interceptor.engine.state.mark_secret(
+                    interceptor.scope, "DELETE /mcp body contains a sensitive canary."
+                )
+                interceptor._persist_shared_taint(
+                    TaintState.SECRET_TAINT, "http/delete", None
+                )
+                audit_db.record_decision(
+                    interceptor.scope,
+                    "http/delete",
+                    "DENY",
+                    "DELETE /mcp body contains a sensitive canary.",
+                    interceptor.engine.state.get_state(interceptor.scope).name,
+                    server_name=interceptor.server_name,
+                    transport=interceptor.transport,
+                )
+                return JSONResponse(
+                    _jsonrpc_error(
+                        None, -32001, "DELETE request body contains a sensitive canary."
+                    ),
+                    status_code=403,
+                )
+            return JSONResponse(
+                _jsonrpc_error(None, -32600, "DELETE /mcp requests must not include a body."),
+                status_code=400,
+            )
         client: httpx.AsyncClient = request.app.state.upstream_client
         try:
             upstream_response = await client.send(
@@ -929,7 +1341,10 @@ def create_http_proxy_app(
         try:
             body = await _read_upstream_body(upstream_response, max_body_bytes)
             response_headers = _upstream_response_headers(upstream_response.headers)
-            if session_id:
+            if session_id and (
+                200 <= upstream_response.status_code < 300
+                or upstream_response.status_code == 404
+            ):
                 evict_http_session(session_id)
             return Response(
                 content=body,
@@ -953,7 +1368,7 @@ def create_http_proxy_app(
             transport=interceptor.transport,
         )
         if telemetry_enabled:
-            try:
+            with contextlib.suppress(Exception):
                 active_telemetry.record_intercept(
                     method="sse/endpoint",
                     server=stable_server_name,
@@ -963,8 +1378,6 @@ def create_http_proxy_app(
                     sandbox="off",
                     reason_code="INVALID_RESOURCE_URI",
                 )
-            except Exception:
-                pass
 
     def mirror_legacy_taint(
         source_interceptor: Interceptor, session_ids: Iterable[str]
@@ -979,13 +1392,30 @@ def create_http_proxy_app(
 
     async def get_legacy_sse(request: Request) -> Response:
         client_session_id = request.query_params.get("sessionId")
+        if _is_wildcard_session_id(client_session_id):
+            return _wildcard_session_response()
         interceptor = interceptor_for(client_session_id, "sse")
+        header_rejection = _header_canary_response(request, interceptor, "sse/headers")
+        if header_rejection is not None:
+            return header_rejection
         client: httpx.AsyncClient = request.app.state.upstream_client
         request_headers = _upstream_request_headers(request.headers)
         request_headers.setdefault("accept", "text/event-stream")
         try:
             upstream_response = await client.send(
-                client.build_request("GET", legacy_sse_url, headers=request_headers),
+                client.build_request(
+                    "GET",
+                    legacy_sse_url,
+                    headers=request_headers,
+                    extensions={
+                        "timeout": {
+                            "connect": 10.0,
+                            "read": None,
+                            "write": 30.0,
+                            "pool": 10.0,
+                        }
+                    },
+                ),
                 stream=True,
             )
         except httpx.RequestError:
@@ -1007,10 +1437,18 @@ def create_http_proxy_app(
 
         events = _iter_sse_events(upstream_response, max_event_bytes=max_body_bytes)
         preceding_events: list[tuple[str | None, str | None, list[str]]] = []
+        preceding_bytes = 0
         first_endpoint: tuple[str, str, list[str]] | None = None
         try:
             async for event_name, data, metadata in events:
                 if event_name != "endpoint":
+                    preceding_bytes += len((data or "").encode("utf-8")) + sum(
+                        len(line.encode("utf-8")) for line in metadata
+                    )
+                    if len(preceding_events) >= 64 or preceding_bytes > max_body_bytes:
+                        raise _PayloadTooLargeError(
+                            "Too many buffered SSE events before endpoint announcement."
+                        )
                     preceding_events.append((event_name, data, metadata))
                     continue
                 if data is None:
@@ -1022,6 +1460,9 @@ def create_http_proxy_app(
                 )
                 if client_session_id and client_session_id != session_id:
                     raise ValueError("Upstream endpoint session does not match the client session.")
+                existing_owner = legacy_interceptors.get(session_id)
+                if existing_owner is not None and existing_owner is not interceptor:
+                    raise ValueError("Upstream endpoint sessionId is already owned by another stream.")
                 touch_legacy_session(session_id, interceptor, resolved)
                 first_endpoint = (session_id, proxy_endpoint, metadata)
                 break
@@ -1057,6 +1498,9 @@ def create_http_proxy_app(
                             legacy_sse_url,
                             target_url,
                         )
+                        existing_owner = legacy_interceptors.get(session_id)
+                        if existing_owner is not None and existing_owner is not interceptor:
+                            raise ValueError("Upstream endpoint sessionId is already owned by another stream.")
                     except ValueError:
                         record_legacy_endpoint_denial(interceptor)
                         error_message = _jsonrpc_error(
@@ -1102,6 +1546,7 @@ def create_http_proxy_app(
                             "The upstream returned an invalid SSE message.",
                         )
                     inspected = await interceptor.handle_server_message(message)
+                    interceptor.pop_synthetic_upstream_error()
                     mirror_legacy_taint(interceptor, owned_sessions)
                     data = encode_message(inspected).decode("utf-8").rstrip("\n")
                 return _format_sse_event(event_name, data, metadata), False
@@ -1161,45 +1606,14 @@ def create_http_proxy_app(
         )
 
     async def post_legacy_message(request: Request) -> Response:
-        if not _has_json_content_type(request):
-            return JSONResponse(
-                _jsonrpc_error(
-                    None, -32600, "Unsupported Content-Type: expected application/json."
-                ),
-                status_code=415,
-            )
-        try:
-            raw_body = await _read_request_body(request, max_body_bytes)
-        except _PayloadTooLargeError:
-            return JSONResponse(
-                _jsonrpc_error(
-                    None, -32600, "Request payload exceeds the maximum allowed size."
-                ),
-                status_code=413,
-            )
-        request_id: object = None
-        try:
-            message = parse_json_strict(raw_body)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return JSONResponse(
-                _jsonrpc_error(None, -32700, "Parse error: expected a JSON-RPC message.")
-            )
-        if is_jsonrpc_batch(message):
-            return JSONResponse(
-                _jsonrpc_error(None, -32600, JSONRPC_BATCH_UNSUPPORTED_MESSAGE)
-            )
-        if not is_jsonrpc_message(message):
-            if isinstance(message, dict):
-                candidate_id = message.get("id")
-                if isinstance(candidate_id, (str, int)) and not isinstance(candidate_id, bool):
-                    request_id = candidate_id
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32600, "Invalid JSON-RPC 2.0 request.")
-            )
-        assert isinstance(message, dict)
+        session_id = request.query_params.get("sessionId")
+        if _is_wildcard_session_id(session_id):
+            return _wildcard_session_response()
+        message, error_response = await _parse_jsonrpc_post(request)
+        if error_response is not None or message is None:
+            return error_response or Response(status_code=400)
         request_id = message.get("id")
         purge_expired_sessions()
-        session_id = request.query_params.get("sessionId")
         endpoint = legacy_message_endpoints.get(session_id or "")
         interceptor = legacy_interceptors.get(session_id or "")
         if endpoint is None or interceptor is None:
@@ -1207,6 +1621,11 @@ def create_http_proxy_app(
                 _jsonrpc_error(request_id, -32004, "Unknown legacy SSE session."),
                 status_code=404,
             )
+        header_rejection = _header_canary_response(
+            request, interceptor, "sse/headers", request_id=request_id
+        )
+        if header_rejection is not None:
+            return header_rejection
         if session_id:
             legacy_last_seen[session_id] = next_access_stamp()
 
@@ -1230,128 +1649,22 @@ def create_http_proxy_app(
                 )
             return Response(status_code=202)
 
-        client: httpx.AsyncClient = request.app.state.upstream_client
-        upstream_start = time.perf_counter() if telemetry_enabled else None
-        try:
-            upstream_response = await client.send(
-                client.build_request(
-                    "POST",
-                    endpoint,
-                    headers=_forwarded_json_headers(request.headers),
-                    content=encode_message(forward).rstrip(b"\n"),
-                ),
-                stream=True,
-            )
-        except httpx.RequestError:
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32002, "The upstream MCP server is unavailable."),
-                status_code=502,
-            )
-
-        if 300 <= upstream_response.status_code < 400:
-            await upstream_response.aclose()
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(
-                    request_id,
-                    -32002,
-                    "The upstream MCP server returned a disallowed redirect.",
-                ),
-                status_code=502,
-            )
-
-        response_headers = _upstream_response_headers(upstream_response.headers)
-        content_type = (
-            upstream_response.headers.get("content-type", "")
-            .split(";", 1)[0]
-            .strip()
-            .lower()
-        )
-        if content_type == "text/event-stream":
-            return StreamingResponse(
-                _stream_sse(
-                    upstream_response,
-                    interceptor,
-                    request_id,
-                    max_event_bytes=max_body_bytes,
-                    on_inspected=mirror_this_legacy_session,
-                ),
-                status_code=upstream_response.status_code,
-                headers=response_headers,
-                media_type="text/event-stream",
-            )
-
-        try:
-            body = await _read_upstream_body(upstream_response, max_body_bytes)
-        except _PayloadTooLargeError:
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(
-                    request_id,
-                    -32603,
-                    "The upstream response exceeds the maximum allowed size.",
-                ),
-                status_code=502,
-            )
-        except httpx.RequestError:
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32002, "The upstream response was interrupted."),
-                status_code=502,
-            )
-        finally:
-            await upstream_response.aclose()
-        if not body:
-            return Response(
-                content=body,
-                status_code=upstream_response.status_code,
-                headers=response_headers,
-            )
-        if content_type != "application/json":
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32603, "The upstream returned an unsupported response."),
-                status_code=502,
-            )
-        try:
-            response_message = parse_json_strict(body)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32603, "The upstream returned invalid JSON."),
-                status_code=502,
-            )
-        if is_jsonrpc_batch(response_message):
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(
-                    request_id,
-                    -32603,
-                    "JSON-RPC batch responses are not supported by IntentGuard.",
-                ),
-                status_code=502,
-            )
-        if not is_jsonrpc_message(response_message):
-            _record_upstream_error(interceptor, message, upstream_start)
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32603, "The upstream returned an invalid JSON-RPC message."),
-                status_code=502,
-            )
-        assert isinstance(response_message, dict)
-        inspected = await interceptor.handle_server_message(response_message)
-        mirror_this_legacy_session()
-        return Response(
-            content=encode_message(inspected).rstrip(b"\n"),
-            status_code=upstream_response.status_code,
-            headers=response_headers,
-            media_type="application/json",
+        return await _forward_and_inspect_post(
+            request,
+            interceptor,
+            endpoint,
+            message,
+            forward,
+            request_id,
+            rollback_empty_2xx=False,
+            on_response_inspected=mirror_this_legacy_session,
         )
 
     app = Starlette(
         routes=[
             Route("/sse", get_legacy_sse, methods=["GET"]),
             Route("/messages", post_legacy_message, methods=["POST"]),
+            Route("/mcp", get_mcp, methods=["GET"]),
             Route("/mcp", post_mcp, methods=["POST"]),
             Route("/mcp", delete_mcp, methods=["DELETE"]),
         ],
@@ -1373,6 +1686,42 @@ def create_http_proxy_app(
     return app
 
 
+async def _stream_sse_frames(
+    response: httpx.Response,
+    interceptor: Interceptor,
+    fallback_id: object,
+    *,
+    max_event_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
+    on_inspected: Callable[[], None] | None = None,
+) -> AsyncIterator[bytes]:
+    async for event_name, data, metadata in _iter_sse_events(
+        response, max_event_bytes=max_event_bytes
+    ):
+        if data is None:
+            if event_name is not None or metadata:
+                yield _format_sse_event(event_name, None, metadata)
+            continue
+        if event_name is not None and event_name != "message":
+            yield _format_sse_event(event_name, data, metadata)
+            continue
+        try:
+            message = parse_json_strict(data)
+        except (json.JSONDecodeError, ValueError):
+            message = _jsonrpc_error(
+                fallback_id, -32603, "The upstream returned an invalid SSE event."
+            )
+        if not is_jsonrpc_message(message) or not isinstance(message, dict):
+            message = _jsonrpc_error(
+                fallback_id, -32603, "The upstream returned an invalid SSE message."
+            )
+        inspected = await interceptor.handle_server_message(message)
+        interceptor.pop_synthetic_upstream_error()
+        if on_inspected is not None:
+            on_inspected()
+        encoded = encode_message(inspected).decode("utf-8").rstrip("\n")
+        yield _format_sse_event(event_name, encoded, metadata)
+
+
 async def _stream_sse(
     response: httpx.Response,
     interceptor: Interceptor,
@@ -1381,50 +1730,14 @@ async def _stream_sse(
     max_event_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
     on_inspected: Callable[[], None] | None = None,
 ) -> AsyncIterator[bytes]:
-    metadata_lines: list[str] = []
-    data_lines: list[str] = []
-    event_bytes = 0
-
-    async def emit_event() -> bytes | None:
-        nonlocal metadata_lines, data_lines, event_bytes
-        event_bytes = 0
-        if not data_lines:
-            frame = "\n".join(metadata_lines) + "\n\n" if metadata_lines else None
-            metadata_lines = []
-            return frame.encode("utf-8") if frame else None
-        data = "\n".join(data_lines)
-        metadata = [line for line in metadata_lines if not line.startswith("data:")]
-        metadata_lines = []
-        data_lines = []
-        try:
-            message = parse_json_strict(data)
-        except (json.JSONDecodeError, ValueError):
-            message = _jsonrpc_error(fallback_id, -32603, "The upstream returned an invalid SSE event.")
-        if not is_jsonrpc_message(message) or not isinstance(message, dict):
-            message = _jsonrpc_error(fallback_id, -32603, "The upstream returned an invalid SSE message.")
-        inspected = await interceptor.handle_server_message(message)
-        if on_inspected is not None:
-            on_inspected()
-        encoded = encode_message(inspected).decode("utf-8").rstrip("\n")
-        return _format_sse_event(None, encoded, metadata)
-
     try:
-        async for line in response.aiter_lines():
-            if line == "":
-                frame = await emit_event()
-                if frame is not None:
-                    yield frame
-                continue
-            event_bytes += len(line.encode("utf-8")) + 1
-            if event_bytes > max_event_bytes:
-                raise _PayloadTooLargeError("Upstream SSE event exceeds maximum allowed size.")
-            if line.startswith("data:"):
-                value = line[5:]
-                data_lines.append(value[1:] if value.startswith(" ") else value)
-            else:
-                metadata_lines.append(line)
-        frame = await emit_event()
-        if frame is not None:
+        async for frame in _stream_sse_frames(
+            response,
+            interceptor,
+            fallback_id,
+            max_event_bytes=max_event_bytes,
+            on_inspected=on_inspected,
+        ):
             yield frame
     except _PayloadTooLargeError:
         message = _jsonrpc_error(
@@ -1433,20 +1746,32 @@ async def _stream_sse(
             "The upstream SSE event exceeds the maximum allowed size.",
         )
         encoded = encode_message(message).decode("utf-8").rstrip("\n")
-        yield f"data: {encoded}\n\n".encode("utf-8")
-    except httpx.RequestError:
+        yield f"data: {encoded}\n\n".encode()
+    except (httpx.RequestError, ValueError):
         message = _jsonrpc_error(
             fallback_id,
             -32002,
             "The upstream event stream was interrupted.",
         )
         encoded = encode_message(message).decode("utf-8").rstrip("\n")
-        yield f"data: {encoded}\n\n".encode("utf-8")
+        yield f"data: {encoded}\n\n".encode()
     finally:
         await response.aclose()
 
 
-def parse_listen_address(value: str) -> tuple[str, int]:
+def _is_loopback_bind_host(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_listen_address(
+    value: str, *, allow_non_loopback: bool = False
+) -> tuple[str, int]:
     parsed = urlsplit(f"//{value}")
     try:
         host = parsed.hostname
@@ -1455,6 +1780,11 @@ def parse_listen_address(value: str) -> tuple[str, int]:
         raise ValueError("--listen must be an address in HOST:PORT form.") from error
     if not host or port is None or not 0 < port < 65536 or parsed.path:
         raise ValueError("--listen must be an address in HOST:PORT form.")
+    if not allow_non_loopback and not _is_loopback_bind_host(host):
+        raise ValueError(
+            "--listen must bind to a loopback host (127.0.0.1, ::1, or localhost) "
+            "unless --allow-non-loopback is explicitly passed."
+        )
     return host, port
 
 

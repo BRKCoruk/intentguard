@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import math
 import os
@@ -328,13 +329,13 @@ def classify_reason_code(
         return "NO_ACCESS_PATH"
     if "protected by policy" in lowered or "protected path" in lowered:
         return "PROTECTED_PATH"
-    if "outside the workspace" in lowered or "workspace" in lowered and "escape" in lowered:
+    if "outside the workspace" in lowered or ("workspace" in lowered and "escape" in lowered):
         return "WORKSPACE_ESCAPE"
     if "sensitive file" in lowered:
         return "SENSITIVE_FILE_READ"
     if "untrusted-path" in lowered or "untrusted file" in lowered:
         return "UNTRUSTED_PATH"
-    if "allowed_domains" in lowered or "domain" in lowered and "allow" in lowered:
+    if "allowed_domains" in lowered or ("domain" in lowered and "allow" in lowered):
         return "DOMAIN_NOT_ALLOWED"
     if "external network access is blocked for tainted" in lowered or (
         "external network" in lowered and "tainted" in lowered
@@ -759,7 +760,7 @@ class OTelTelemetryRecorder:
                 tool_name, default="unknown"
             )
 
-        try:
+        with contextlib.suppress(Exception):
             start_kwargs: dict[str, object] = {"attributes": attributes}
             if start_time_ns is not None:
                 start_kwargs["start_time"] = start_time_ns
@@ -780,10 +781,8 @@ class OTelTelemetryRecorder:
                     span.end(end_time=end_time_ns)
                 else:
                     span.end()
-        except Exception:
-            pass
 
-        try:
+        with contextlib.suppress(Exception):
             if record_decision_metric:
                 self._decisions_counter.add(
                     1,
@@ -794,10 +793,8 @@ class OTelTelemetryRecorder:
                         "taint_state": safe_taint,
                     },
                 )
-        except Exception:
-            pass
 
-        try:
+        with contextlib.suppress(Exception):
             safe_duration = (
                 float(duration_ms)
                 if isinstance(duration_ms, (int, float))
@@ -813,8 +810,6 @@ class OTelTelemetryRecorder:
                     "transport": safe_transport,
                 },
             )
-        except Exception:
-            pass
 
     def record_canary_block(
         self,
@@ -828,7 +823,7 @@ class OTelTelemetryRecorder:
         safe_transport = _bounded_enum(transport, _VALID_TRANSPORTS, "unknown")
         metric_server = self._bounded_server_label(server)
         safe_taint = _bounded_enum(taint_state, _VALID_TAINT_STATES, "SECRET_TAINT")
-        try:
+        with contextlib.suppress(Exception):
             self._canary_blocks_counter.add(
                 1,
                 {
@@ -837,8 +832,6 @@ class OTelTelemetryRecorder:
                     "taint_state": safe_taint,
                 },
             )
-        except Exception:
-            pass
 
     def record_hitl_decision(
         self,
@@ -852,7 +845,7 @@ class OTelTelemetryRecorder:
         safe_decision = _bounded_enum(decision, _VALID_HITL_DECISIONS, "DENY")
         safe_transport = _bounded_enum(transport, _VALID_TRANSPORTS, "unknown")
         safe_source = _bounded_enum(source, _VALID_HITL_SOURCES, "interceptor")
-        try:
+        with contextlib.suppress(Exception):
             self._hitl_decisions_counter.add(
                 1,
                 {
@@ -861,8 +854,6 @@ class OTelTelemetryRecorder:
                     "source": safe_source,
                 },
             )
-        except Exception:
-            pass
 
     def record_session_reset(
         self,
@@ -874,7 +865,7 @@ class OTelTelemetryRecorder:
             return
         safe_actor = _bounded_enum(actor, _VALID_RESET_ACTORS, "dashboard")
         safe_scope = "all" if reset_all else "session"
-        try:
+        with contextlib.suppress(Exception):
             self._session_resets_counter.add(
                 1,
                 {
@@ -882,8 +873,6 @@ class OTelTelemetryRecorder:
                     "scope": safe_scope,
                 },
             )
-        except Exception:
-            pass
 
     def shutdown(self) -> None:
         with self._shutdown_lock:
@@ -897,26 +886,18 @@ class OTelTelemetryRecorder:
                 continue
             force_flush = getattr(provider, "force_flush", None)
             if callable(force_flush):
-                try:
-                    force_flush(timeout_millis=timeout_ms)
-                except TypeError:
+                with contextlib.suppress(Exception):
                     try:
+                        force_flush(timeout_millis=timeout_ms)
+                    except TypeError:
                         force_flush()
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
             shutdown_fn = getattr(provider, "shutdown", None)
             if callable(shutdown_fn):
-                try:
-                    shutdown_fn(timeout_millis=timeout_ms)
-                except TypeError:
+                with contextlib.suppress(Exception):
                     try:
+                        shutdown_fn(timeout_millis=timeout_ms)
+                    except TypeError:
                         shutdown_fn()
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
 
 
 def create_telemetry_recorder(

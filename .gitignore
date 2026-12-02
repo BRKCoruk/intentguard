@@ -16,7 +16,9 @@ ENV/
 *.db
 *.sqlite*
 dashboard.token
+dashboard.proxy.token
 canary.salt
+audit.hmac.key
 .DS_Store
 Thumbs.db
 AGENTS.md

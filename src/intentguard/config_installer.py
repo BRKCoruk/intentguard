@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
-import shutil
+import os
+import shlex
+import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -11,7 +15,6 @@ from urllib.parse import urlsplit
 
 from intentguard.engine.policy_engine import BUILTIN_PROFILES
 from intentguard.sandbox import SANDBOX_MODES, SandboxConfig
-
 
 _SERVER_COLLECTIONS = ("mcpServers", "servers")
 
@@ -30,6 +33,7 @@ def install_config(
     sandbox_no_network: bool = False,
     sandbox_ro: Sequence[str | Path] | None = None,
     sandbox_rw: Sequence[str | Path] | None = None,
+    workspace: str | Path | None = None,
 ) -> int:
     """Wrap stdio servers and route remote HTTP servers through local proxies."""
     path = Path(config_path)
@@ -57,9 +61,14 @@ def install_config(
         raise ValueError("The proxy starting port must be between 1 and 65535.")
     if dashboard_port is not None and not 0 < dashboard_port < 65536:
         raise ValueError("The dashboard port must be between 1 and 65535.")
+    if path.is_symlink():
+        raise ValueError(f"Configuration path must not be a symlink: {path}")
     content = path.read_text(encoding="utf-8")
     config = _load_object(content, path)
+    original_config = copy.deepcopy(config)
     backup_path = Path(f"{path}.bak")
+    if backup_path.is_symlink():
+        raise ValueError(f"Backup configuration path must not be a symlink: {backup_path}")
     backup_config = (
         _load_object(backup_path.read_text(encoding="utf-8"), backup_path)
         if backup_path.exists()
@@ -86,6 +95,7 @@ def install_config(
         used_ports.add(dashboard_port)
     next_port = proxy_port
     changed = 0
+    skipped_wrapped: list[str] = []
     for collection_name, servers in _server_collections(config):
         for server_name, entry in servers.items():
             if not isinstance(entry, dict):
@@ -98,9 +108,12 @@ def install_config(
                     raise ValueError(f"Server '{server_name}' has an invalid command.")
                 old_args = _string_arguments(entry.get("args", []), server_name)
                 if _is_wrapped(command, old_args):
+                    skipped_wrapped.append(server_name)
                     continue
 
                 wrapper_args = ["wrap", "--server-name", server_name]
+                if workspace is not None:
+                    wrapper_args.extend(["--workspace", str(workspace)])
                 if dashboard_port is not None:
                     wrapper_args.extend(["--dashboard", str(dashboard_port)])
                 if policy_path is not None:
@@ -151,6 +164,9 @@ def install_config(
                                 original_endpoint[1],
                                 dashboard_port=dashboard_port,
                                 profile=profile,
+                                server_name=server_name,
+                                intentguard_bin=intentguard_bin,
+                                workspace=workspace,
                             )
                         )
                 continue
@@ -177,14 +193,31 @@ def install_config(
                         hostname,
                         dashboard_port=dashboard_port,
                         profile=profile,
+                        server_name=server_name,
+                        intentguard_bin=intentguard_bin,
+                        workspace=workspace,
                     )
                 )
             changed += 1
 
     if changed:
-        if not backup_path.exists():
-            shutil.copy2(path, backup_path)
+        if backup_config is not None:
+            for collection_name, orig_servers in _server_collections(original_config):
+                target_bucket = backup_config.setdefault(collection_name, {})
+                if isinstance(target_bucket, dict):
+                    for srv_name, srv_entry in orig_servers.items():
+                        if srv_name not in target_bucket:
+                            target_bucket[srv_name] = srv_entry
+            _write_config(backup_path, backup_config)
+        else:
+            _write_config(backup_path, original_config)
         _write_config(path, config)
+    elif skipped_wrapped:
+        sys.stderr.write(
+            "IntentGuard install notice: already-wrapped servers were left unchanged: "
+            + ", ".join(skipped_wrapped)
+            + ". Run 'intentguard uninstall' first to re-wrap with updated flags.\n"
+        )
     return changed
 
 
@@ -326,7 +359,7 @@ def _remote_endpoint(url: str) -> tuple[str, str] | None:
     try:
         parsed = urlsplit(url)
         hostname = parsed.hostname
-        parsed.port
+        _ = parsed.port
     except ValueError as error:
         raise ValueError("A remote MCP URL is invalid.") from error
     if (
@@ -360,6 +393,12 @@ def _local_proxy_url(url: str) -> tuple[int, str] | None:
     return port, parsed.path
 
 
+def _shell_arg(value: str) -> str:
+    if not any(ch in value for ch in '"$`\\!\n\r\x00'):
+        return f'"{value}"'
+    return shlex.quote(value)
+
+
 def _proxy_command(
     target_url: str,
     port: int,
@@ -369,27 +408,57 @@ def _proxy_command(
     *,
     dashboard_port: int | None = None,
     profile: str | None = None,
+    server_name: str | None = None,
+    intentguard_bin: str = "intentguard",
+    workspace: str | Path | None = None,
 ) -> str:
-    quoted_target = '"' + target_url.replace('"', '\\"') + '"'
-    command = (
-        f"intentguard proxy --target {quoted_target} "
-        f"--listen 127.0.0.1:{port}"
-    )
+    parts = [
+        shlex.quote(intentguard_bin),
+        "proxy",
+        "--target",
+        _shell_arg(target_url),
+        "--listen",
+        f"127.0.0.1:{port}",
+    ]
+    if workspace is not None:
+        parts.extend(["--workspace", _shell_arg(str(workspace))])
+    if server_name is not None:
+        parts.extend(["--server-name", shlex.quote(server_name)])
     if allowed_host is not None:
-        command += f" --allowed-upstream {allowed_host}"
+        parts.extend(["--allowed-upstream", shlex.quote(allowed_host)])
     if dashboard_port is not None:
-        command += f" --dashboard {dashboard_port}"
+        parts.extend(["--dashboard", str(dashboard_port)])
     if policy_path is not None:
-        command += f' --policy "{policy_path}"'
+        parts.extend(["--policy", _shell_arg(str(policy_path))])
     elif profile is not None:
-        command += f" --profile {profile}"
+        parts.extend(["--profile", shlex.quote(profile)])
     if database_path is not None:
-        command += f' --db "{database_path}"'
-    return command
+        parts.extend(["--db", _shell_arg(str(database_path))])
+    return " ".join(parts)
 
 
 def _write_config(path: Path, config: dict[str, Any]) -> None:
-    path.write_text(
-        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked configuration path: {path}")
+    payload = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=os.fspath(path.parent)
     )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+load_config_object = _load_object
+server_collections = _server_collections
+string_arguments = _string_arguments
+is_wrapped = _is_wrapped
+remote_endpoint = _remote_endpoint
+local_proxy_url = _local_proxy_url

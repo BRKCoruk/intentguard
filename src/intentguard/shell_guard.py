@@ -8,13 +8,23 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from intentguard.engine.shell_ast import (
+    _SHELL_CLOSING_KEYWORDS,
     INTERPRETER_OPTIONS_WITH_VALUES,
+    advance_stage_prefix,
     analyze_shell,
+    expand_command_tokens,
     extract_env_split_payload,
+    find_wrapped_binary_index,
     is_env_assignment,
     is_redirect_token,
     is_variable_command_token,
     normalize_shell_newlines,
+)
+from intentguard.engine.shell_ast import (
+    expand_braces as expand_braces,
+)
+from intentguard.engine.shell_ast import (
+    extract_flat_brace_branches as extract_flat_brace_branches,
 )
 
 _CHAIN_OPERATORS = {"|", "|&", "||", "&&", ";", ";;", ";&", ";;&", "&"}
@@ -183,6 +193,7 @@ _SCRIPT_SUFFIXES = (
 _COMMAND_WRAPPERS = {
     "builtin",
     "command",
+    "coproc",
     "doas",
     "env",
     "exec",
@@ -284,10 +295,12 @@ _FIND_EXEC_OPTIONS = {"-exec", "-execdir", "-ok", "-okdir"}
 _AWK_BINARIES = {"awk", "gawk", "mawk", "nawk"}
 _AWK_SYSTEM_RE = re.compile(r"\bsystem\s*\(", re.IGNORECASE)
 _EMBEDDED_PROTECTED_QUOTED_RE = re.compile(
-    r"""(["'])([^"']*(?:\.intentguard|policies|dashboard\.token|audit\.sqlite3)[^"']*)\1"""
+    r"""(["'])([^"']*(?:\.intentguard|policies|dashboard\.token|audit\.sqlite3)[^"']*)\1""",
+    re.IGNORECASE,
 )
 _EMBEDDED_PROTECTED_PATH_RE = re.compile(
-    r"""(?:[A-Za-z]:[/\\]|~[/\\]|/)?(?:[A-Za-z0-9_.*?-]+[/\\])*(?:\.intentguard|policies)(?:[/\\][A-Za-z0-9_.*?-]+)*|(?:[A-Za-z]:[/\\]|~[/\\]|/)?(?:[A-Za-z0-9_.*?-]+[/\\])*(?:dashboard\.token|audit\.sqlite3[A-Za-z0-9_.*?-]*)"""
+    r"""(?:[A-Za-z]:[/\\]|~[/\\]|/)?(?:[A-Za-z0-9_.*?-]+[/\\])*(?:\.intentguard|policies)(?:[/\\][A-Za-z0-9_.*?-]+)*|(?:[A-Za-z]:[/\\]|~[/\\]|/)?(?:[A-Za-z0-9_.*?-]+[/\\])*(?:dashboard\.token|audit\.sqlite3[A-Za-z0-9_.*?-]*)""",
+    re.IGNORECASE,
 )
 _WINDOWS_DRIVE_QUOTED_RE = re.compile(
     r"""(["'])([A-Za-z]:\\[^"']+)\1"""
@@ -347,6 +360,7 @@ _DANGEROUS_ENV_VARS = {
     "DYLD_LIBRARY_PATH",
     "BASH_ENV",
     "ENV",
+    "PROMPT_COMMAND",
     "PATH",
     "IFS",
     "CDPATH",
@@ -381,6 +395,29 @@ _DANGEROUS_ENV_PREFIXES = (
     "RUBY",
 )
 _DANGEROUS_ENV_SUFFIXES = ("_PRELOAD", "_PAGER", "_OPTIONS")
+_CODE_EXEC_ENV_VARS = {
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "IFS",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PHPRC",
+}
 _FALLBACK_TOKEN = re.compile(r"""(?:'[^']*'|"[^"]*"|\\.|[^\s])+""")
 
 
@@ -419,187 +456,16 @@ class ShellCommandAnalysis:
     dynamic_paths: tuple[str, ...] = ()
     executed_paths: tuple[str, ...] = ()
     stages: tuple[ShellStage, ...] = ()
+    dangerous_env_overrides: tuple[str, ...] = ()
 
 
-def expand_braces(pattern: str, max_expansions: int = 200) -> tuple[list[str], bool]:
-    """Explicitly expand shell {a,b} and {1..N} brace expressions up to max_expansions."""
-    if max_expansions < 1:
-        return [pattern], True
-    if "{" not in pattern or "}" not in pattern:
-        return [pattern], False
-
-    queue: list[str] = [pattern]
-    expanded: list[str] = []
-    truncated = False
-
-    while queue:
-        current = queue.pop(0)
-        match = _find_expandable_brace(current, max_expansions)
-        if match is None:
-            expanded.append(current)
-            if len(expanded) >= max_expansions:
-                if queue:
-                    truncated = True
-                break
-            continue
-        start, end, alternatives, item_truncated = match
-        if item_truncated:
-            truncated = True
-        prefix = current[:start]
-        suffix = current[end + 1 :]
-        for alt in alternatives:
-            candidate = f"{prefix}{alt}{suffix}"
-            queue.insert(0, candidate)
-            if len(expanded) + len(queue) > max_expansions * 2:
-                truncated = True
-                break
-        if truncated and len(expanded) + len(queue) >= max_expansions:
-            # Drain remaining into expanded up to max_expansions.
-            while queue and len(expanded) < max_expansions:
-                expanded.append(queue.pop(0))
-            break
-
-    # Preserve insertion order for nested expansions while staying within limit.
-    if len(expanded) > max_expansions:
-        expanded = expanded[:max_expansions]
-        truncated = True
-    return expanded or [pattern], truncated
-
-
-def extract_flat_brace_branches(pattern: str) -> list[str]:
-    """Extract non-combinatorial branch paths when brace expansion is truncated."""
-    if "{" not in pattern or "}" not in pattern:
-        return [pattern]
-    results: list[str] = []
-    # Find outermost top-level brace groups and check each comma branch independently.
-    index = 0
-    length = len(pattern)
-    while index < length:
-        if pattern[index] == "\\":
-            index += 2
-            continue
-        if pattern[index] != "{":
-            index += 1
-            continue
-        depth = 1
-        cursor = index + 1
-        comma_positions: list[int] = []
-        while cursor < length and depth > 0:
-            c = pattern[cursor]
-            if c == "\\":
-                cursor += 2
-                continue
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            elif c == "," and depth == 1:
-                comma_positions.append(cursor)
-            cursor += 1
-        if depth == 0 and comma_positions:
-            prefix = pattern[:index]
-            suffix = pattern[cursor + 1 :]
-            prev = index + 1
-            for comma in [*comma_positions, cursor]:
-                alt = pattern[prev:comma]
-                candidate = f"{prefix}{alt}{suffix}"
-                if "{" in alt and "}" in alt:
-                    results.extend(extract_flat_brace_branches(candidate))
-                elif candidate not in results:
-                    results.append(candidate)
-                prev = comma + 1
-            break
-        index += 1
-    return results or [pattern]
-
-
-def _find_expandable_brace(
-    text: str, max_expansions: int
-) -> tuple[int, int, list[str], bool] | None:
-    index = 0
-    length = len(text)
-    while index < length:
-        ch = text[index]
-        if ch == "\\":
-            index += 2
-            continue
-        if ch != "{":
-            index += 1
-            continue
-        depth = 1
-        cursor = index + 1
-        comma_positions: list[int] = []
-        while cursor < length and depth > 0:
-            c = text[cursor]
-            if c == "\\":
-                cursor += 2
-                continue
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            elif c == "," and depth == 1:
-                comma_positions.append(cursor)
-            cursor += 1
-        if depth != 0:
-            index += 1
-            continue
-        if comma_positions:
-            parts: list[str] = []
-            prev = index + 1
-            for comma in comma_positions:
-                parts.append(text[prev:comma])
-                prev = comma + 1
-            parts.append(text[prev:cursor])
-            # Reverse so queue.insert(0, ...) preserves left-to-right order.
-            return index, cursor, list(reversed(parts)), False
-        inner = text[index + 1 : cursor]
-        range_items = _expand_brace_range(inner, max_expansions)
-        if range_items is not None:
-            items, range_truncated = range_items
-            return index, cursor, list(reversed(items)), range_truncated
-        # Non-expandable braces like `{}` or `{word}` stay literal.
-        index = cursor + 1
-    return None
-
-
-def _expand_brace_range(
-    inner: str, max_expansions: int
-) -> tuple[list[str], bool] | None:
-    match = _BRACE_RANGE_RE.fullmatch(inner)
-    if match is None:
-        return None
-    if match.group(1) is not None and match.group(2) is not None:
-        raw_start, raw_end = match.group(1), match.group(2)
-        start_num, end_num = int(raw_start), int(raw_end)
-        step = 1 if start_num <= end_num else -1
-        width = 0
-        if (raw_start.startswith("0") and len(raw_start) > 1) or (
-            raw_end.startswith("0") and len(raw_end) > 1
-        ):
-            width = max(len(raw_start), len(raw_end))
-        items: list[str] = []
-        truncated = False
-        for value in range(start_num, end_num + step, step):
-            if len(items) >= max_expansions:
-                truncated = True
-                break
-            if width:
-                items.append(f"{value:0{width}d}")
-            else:
-                items.append(str(value))
-        return items, truncated
-    start_char, end_char = match.group(3), match.group(4)
-    start_ord, end_ord = ord(start_char), ord(end_char)
-    step = 1 if start_ord <= end_ord else -1
-    items = [chr(code) for code in range(start_ord, end_ord + step, step)]
-    if len(items) > max_expansions:
-        return items[:max_expansions], True
-    return items, False
+def _is_code_exec_env_var(name: str) -> bool:
+    upper = name.upper()
+    return (
+        upper in _CODE_EXEC_ENV_VARS
+        or upper.startswith(("LD_", "DYLD_"))
+        or upper.endswith("_PRELOAD")
+    )
 
 
 def analyze_command(
@@ -626,6 +492,7 @@ def analyze_command(
     dynamic_paths: list[str] = []
     executed_paths: list[str] = []
     high_risk_constructs: list[str] = []
+    dangerous_env_overrides: list[str] = []
     stages: list[ShellStage] = []
 
     def _add_unique(target: list[str], item: str) -> None:
@@ -651,19 +518,35 @@ def analyze_command(
 
     command_positions: set[int] = set()
     stage_bounds: dict[int, int] = {}
+    in_case = False
 
     for start, end in stage_ranges:
-        cmd_idx = start
-        stage_assignments: list[str] = []
-        while cmd_idx < end and (
-            is_env_assignment(tokens[cmd_idx]) or tokens[cmd_idx] in {"{", "("}
+        if start < end and tokens[start] == "case":
+            in_case = True
+        cmd_idx = advance_stage_prefix(tokens, start, end, in_case=in_case)
+        stage_has_esac = any(tok == "esac" for tok in tokens[start:end])
+        if stage_has_esac:
+            in_case = False
+        if start < end and tokens[start] == "case" and cmd_idx >= end:
+            continue
+        stage_assignments = [
+            tokens[idx]
+            for idx in range(start, min(cmd_idx, end))
+            if is_env_assignment(tokens[idx])
+        ]
+        if (
+            cmd_idx >= end
+            or tokens[cmd_idx] in {"}", ")"}
+            or tokens[cmd_idx] in _SHELL_CLOSING_KEYWORDS
         ):
-            if is_env_assignment(tokens[cmd_idx]):
-                stage_assignments.append(tokens[cmd_idx])
-            cmd_idx += 1
-        if cmd_idx >= end or tokens[cmd_idx] in {"}", ")"}:
-            if tokens[start:end] in {("}",), (")",)}:
+            if tokens[start:end] in {("}",), (")",)} or (
+                end - start == 1 and tokens[start] in _SHELL_CLOSING_KEYWORDS
+            ):
                 continue
+            for assignment in stage_assignments:
+                env_name = assignment.split("=", 1)[0].upper()
+                if _is_code_exec_env_var(env_name):
+                    _add_unique(dangerous_env_overrides, env_name)
             stages.append(
                 ShellStage(
                     tokens=tokens[start:end],
@@ -678,64 +561,106 @@ def analyze_command(
             continue
 
         raw_cmd = tokens[cmd_idx]
-        binary = _binary_name(raw_cmd)
+        expanded_raw_cmds, _ = expand_command_tokens(raw_cmd)
+        expanded_binaries = [
+            name for cand in expanded_raw_cmds if (name := _binary_name(cand))
+        ]
+        binary = expanded_binaries[0] if expanded_binaries else ""
+        is_path_qualified = any(
+            _is_path_qualified_command(cand) for cand in expanded_raw_cmds
+        )
+        command_positions.add(cmd_idx)
+        stage_bounds[cmd_idx] = end
+        for cand_bin in expanded_binaries:
+            _add_unique(binaries, cand_bin)
+        if binary in {"export", "declare", "typeset", "local", "readonly"}:
+            stage_assignments.extend(
+                arg for arg in tokens[cmd_idx + 1 : end] if is_env_assignment(arg)
+            )
+        if any(cand_bin in _COMMAND_WRAPPERS for cand_bin in expanded_binaries):
+            wrapped_start = cmd_idx + 1
+            wrapped_by_list = [
+                cand_bin for cand_bin in expanded_binaries if cand_bin in _COMMAND_WRAPPERS
+            ]
+            wrapped_by = wrapped_by_list[0]
+            while wrapped_by in _COMMAND_WRAPPERS and wrapped_start < end:
+                wrapped_index = _wrapped_binary_index(
+                    tokens, wrapped_start, end, wrapped_by
+                )
+                if wrapped_index is None:
+                    if wrapped_by == "env":
+                        stage_assignments.extend(
+                            tok for tok in tokens[wrapped_start:end] if is_env_assignment(tok)
+                        )
+                    break
+                if wrapped_by == "env":
+                    stage_assignments.extend(
+                        tok
+                        for tok in tokens[wrapped_start:wrapped_index]
+                        if is_env_assignment(tok)
+                    )
+                wrapped_tok = tokens[wrapped_index]
+                wrapped_cands, _ = expand_command_tokens(wrapped_tok)
+                wrapped_bins = [
+                    name for cand in wrapped_cands if (name := _binary_name(cand))
+                ]
+                for wbin in wrapped_bins:
+                    _add_unique(binaries, wbin)
+                command_positions.add(wrapped_index)
+                stage_bounds[wrapped_index] = end
+                next_wrapper = next(
+                    (wbin for wbin in wrapped_bins if wbin in _COMMAND_WRAPPERS),
+                    "",
+                )
+                wrapped_by = next_wrapper
+                wrapped_start = wrapped_index + 1
+
+        for assignment in stage_assignments:
+            env_name = assignment.split("=", 1)[0].upper()
+            if _is_code_exec_env_var(env_name):
+                _add_unique(dangerous_env_overrides, env_name)
+
         stages.append(
             ShellStage(
                 tokens=tokens[start:end],
                 binary=binary or None,
                 raw_command=raw_cmd,
-                is_path_qualified=_is_path_qualified_command(raw_cmd),
+                is_path_qualified=is_path_qualified,
                 args=tokens[cmd_idx + 1 : end],
                 has_assignment_only=False,
                 env_assignments=tuple(stage_assignments),
             )
         )
-        command_positions.add(cmd_idx)
-        stage_bounds[cmd_idx] = end
-        if binary:
-            _add_unique(binaries, binary)
-            if binary in _COMMAND_WRAPPERS:
-                wrapped_start = cmd_idx + 1
-                wrapped_by = binary
-                while wrapped_by in _COMMAND_WRAPPERS and wrapped_start < end:
-                    wrapped_index = _wrapped_binary_index(
-                        tokens, wrapped_start, end, wrapped_by
-                    )
-                    if wrapped_index is None:
-                        break
-                    wrapped_tok = tokens[wrapped_index]
-                    wrapped = _binary_name(wrapped_tok)
-                    if wrapped:
-                        _add_unique(binaries, wrapped)
-                    command_positions.add(wrapped_index)
-                    stage_bounds[wrapped_index] = end
-                    wrapped_by = wrapped
-                    wrapped_start = wrapped_index + 1
 
     # Detect high-risk constructs and extract find -exec targets.
     for cmd_idx in sorted(command_positions):
-        cmd_bin = _binary_name(tokens[cmd_idx])
+        cmd_bins = [
+            name
+            for cand in expand_command_tokens(tokens[cmd_idx])[0]
+            if (name := _binary_name(cand))
+        ]
         end = stage_bounds.get(cmd_idx, len(tokens))
         stage_args = tokens[cmd_idx + 1 : end]
-        if cmd_bin == "xargs":
+        if "xargs" in cmd_bins:
             _add_unique(high_risk_constructs, "xargs")
-        if cmd_bin == "rg" and not _check_rg_allowlist(stage_args, allow_symlink_flags=True).allowed:
+        if "rg" in cmd_bins and not _check_rg_allowlist(stage_args, allow_symlink_flags=True).allowed:
             _add_unique(high_risk_constructs, "rg --pre")
-        if cmd_bin == "sort" and not _check_sort_allowlist(stage_args).allowed:
+        if "sort" in cmd_bins and not _check_sort_allowlist(stage_args).allowed:
             _add_unique(high_risk_constructs, "sort --compress")
-        if cmd_bin in _AWK_BINARIES and any(
+        if any(b in _AWK_BINARIES for b in cmd_bins) and any(
             _AWK_SYSTEM_RE.search(arg) for arg in stage_args
         ):
             _add_unique(high_risk_constructs, "awk system()")
-        if cmd_bin == "find":
+        if "find" in cmd_bins:
             for arg_offset, arg in enumerate(stage_args):
                 if arg.lower() in _FIND_EXEC_OPTIONS:
                     _add_unique(high_risk_constructs, "find -exec")
                     if arg_offset + 1 < len(stage_args):
-                        exec_target = _binary_name(stage_args[arg_offset + 1])
-                        if exec_target:
-                            _add_unique(binaries, exec_target)
                         exec_raw = stage_args[arg_offset + 1]
+                        for exec_cand in expand_command_tokens(exec_raw)[0]:
+                            exec_target = _binary_name(exec_cand)
+                            if exec_target:
+                                _add_unique(binaries, exec_target)
                         if _is_path_qualified_command(exec_raw):
                             norm = _normalize_path_argument(exec_raw)
                             _add_unique(executed_paths, norm)
@@ -745,7 +670,10 @@ def analyze_command(
     path_command_positions = {
         index
         for index in command_positions
-        if _binary_name(tokens[index]) in _PATH_COMMANDS
+        if any(
+            _binary_name(cand) in _PATH_COMMANDS
+            for cand in expand_command_tokens(tokens[index])[0]
+        )
     }
     active_command = -1
     index = 0
@@ -768,7 +696,7 @@ def analyze_command(
         if token == "$" and index + 1 < len(tokens) and tokens[index + 1].startswith("("):
             is_path_ctx = active_command in path_command_positions
             if is_path_ctx:
-                expr, end_idx = _collect_paren_expr(tokens, index)
+                expr, _ = _collect_paren_expr(tokens, index)
                 _add_unique(dynamic_paths, expr)
             index += 1
             continue
@@ -813,12 +741,16 @@ def analyze_command(
 
     # Extract target file arguments for grep/rg without flagging the search pattern.
     for cmd_idx in sorted(command_positions):
-        cmd_bin = _binary_name(tokens[cmd_idx])
+        cmd_bins = [
+            name
+            for cand in expand_command_tokens(tokens[cmd_idx])[0]
+            if (name := _binary_name(cand))
+        ]
         end = stage_bounds.get(cmd_idx, len(tokens))
-        if cmd_bin in {"grep", "egrep", "fgrep", "rg"}:
+        if any(b in {"grep", "egrep", "fgrep", "rg"} for b in cmd_bins):
             for gpath in _extract_grep_paths(tokens, cmd_idx, end):
                 _add_unique(paths, gpath)
-        if cmd_bin in _SCRIPT_INTERPRETERS or cmd_bin in _SHELLS:
+        if any(b in _SCRIPT_INTERPRETERS or b in _SHELLS for b in cmd_bins):
             for arg in tokens[cmd_idx + 1 : end]:
                 for _, quoted_match in _EMBEDDED_PROTECTED_QUOTED_RE.findall(arg):
                     _add_unique(paths, quoted_match)
@@ -849,6 +781,8 @@ def analyze_command(
         _add_unique(dynamic_paths, dpath)
     for epath in nested.executed_paths:
         _add_unique(executed_paths, epath)
+    for env_var in nested.dangerous_env_overrides:
+        _add_unique(dangerous_env_overrides, env_var)
 
     has_chaining = has_chaining or nested.has_chaining or parse_error is not None or nested.parse_error is not None
     has_variable_command = syntax.has_variable_command or nested.has_variable_command
@@ -880,6 +814,7 @@ def analyze_command(
         dynamic_paths=tuple(dynamic_paths),
         executed_paths=tuple(executed_paths),
         stages=tuple(stages),
+        dangerous_env_overrides=tuple(dangerous_env_overrides),
     )
 
 
@@ -1232,12 +1167,10 @@ def is_secret_taint_risky(command: str, analysis: ShellCommandAnalysis) -> bool:
             )
             if git_check.hard_deny:
                 return True
-        if stage.binary == "find":
-            if not _check_find_allowlist(stage.args).allowed:
-                return True
-        if stage.binary == "uniq":
-            if _check_uniq_allowlist(stage.args).hard_deny:
-                return True
+        if stage.binary == "find" and not _check_find_allowlist(stage.args).allowed:
+            return True
+        if stage.binary == "uniq" and _check_uniq_allowlist(stage.args).hard_deny:
+            return True
 
     tokens = list(analyze_shell(command).tokens)
     if not tokens:
@@ -1248,9 +1181,12 @@ def is_secret_taint_risky(command: str, analysis: ShellCommandAnalysis) -> bool:
 
     for index, token in enumerate(tokens):
         executable = _binary_name(token)
-        if executable in _SHELLS and executable in analysis.binaries:
-            if _extract_shell_script_arg(tokens, index) is not None:
-                return True
+        if (
+            executable in _SHELLS
+            and executable in analysis.binaries
+            and _extract_shell_script_arg(tokens, index) is not None
+        ):
+            return True
         if executable not in _SCRIPT_INTERPRETERS or executable not in analysis.binaries:
             continue
         inline_flags = _INTERPRETER_INLINE_FLAGS.get(executable, set())
@@ -1301,11 +1237,7 @@ def is_secret_source_command(command: str) -> bool:
         stages.append((start, len(tokens)))
 
     for stage_start, stage_end in stages:
-        index = stage_start
-        while index < stage_end and (
-            is_env_assignment(tokens[index]) or tokens[index] == "{"
-        ):
-            index += 1
+        index = advance_stage_prefix(tokens, stage_start, stage_end)
         while index < stage_end and _binary_name(tokens[index]) in _COMMAND_WRAPPERS:
             wrapper = _binary_name(tokens[index])
             if wrapper == "env":
@@ -1476,16 +1408,14 @@ def _is_path_argument(token: str) -> bool:
 def _is_single_path_argument(candidate: str, raw_token: str = "") -> bool:
     normalized = candidate.replace("\\", "/").lower()
     basename = normalized.rsplit("/", 1)[-1]
-    if (
+    return (
         raw_token.strip("\"'").startswith("@")
         or normalized.startswith((".", "/", "~", "$"))
         or bool(re.match(r"^[a-z]:/", normalized))
         or "/" in normalized
         or basename in _SENSITIVE_BASENAMES
         or any(basename.endswith(suffix) for suffix in _PATH_SUFFIXES)
-    ):
-        return True
-    return False
+    )
 
 
 def _collect_paren_expr(tokens: tuple[str, ...], start_idx: int) -> tuple[str, int]:
@@ -1620,6 +1550,7 @@ def _nested_shell_analysis(
     constructs: list[str] = []
     dynamic_paths: list[str] = []
     executed_paths: list[str] = []
+    dangerous_env_overrides: list[str] = []
     has_chaining = False
     has_variable_command = False
     has_eval = False
@@ -1629,10 +1560,15 @@ def _nested_shell_analysis(
 
     for index, token in enumerate(tokens):
         nested_cmd: str | None = None
-        exe = _binary_name(token)
-        if exe == "env":
+        expanded_exes = [
+            name
+            for cand in expand_command_tokens(token)[0]
+            if (name := _binary_name(cand))
+        ]
+        if "env" in expanded_exes:
             nested_cmd = extract_env_split_payload(tokens, index)
-        elif exe in _SHELLS:
+        elif any(exe in _SHELLS for exe in expanded_exes):
+            exe = next(exe for exe in expanded_exes if exe in _SHELLS)
             shell_value_opts = _SHELL_OPTIONS_WITH_VALUES.get(exe, set())
             skip_next = False
             cursor = index + 1
@@ -1713,6 +1649,9 @@ def _nested_shell_analysis(
         for epath in nested.executed_paths:
             if epath not in executed_paths:
                 executed_paths.append(epath)
+        for env_var in nested.dangerous_env_overrides:
+            if env_var not in dangerous_env_overrides:
+                dangerous_env_overrides.append(env_var)
         has_chaining = has_chaining or nested.has_chaining
         has_variable_command = has_variable_command or nested.has_variable_command
         has_eval = has_eval or nested.has_eval
@@ -1737,38 +1676,13 @@ def _nested_shell_analysis(
         has_subshell=has_subshell,
         dynamic_paths=tuple(dynamic_paths),
         executed_paths=tuple(executed_paths),
+        dangerous_env_overrides=tuple(dangerous_env_overrides),
     )
 
 
 def _wrapped_binary_index(
     tokens: tuple[str, ...], start: int, end: int, wrapper: str
 ) -> int | None:
-    skip_next = False
-    skipped_timeout_duration = False
-    for index in range(start, end):
-        token = tokens[index]
-        if skip_next:
-            skip_next = False
-            continue
-        if token in _CHAIN_OPERATORS:
-            return None
-        if is_redirect_token(token):
-            skip_next = True
-            continue
-        if wrapper == "env" and (
-            token.startswith("--split-string=")
-            or (token.startswith("-") and not token.startswith("--") and "S" in token[1:])
-        ):
-            if token.startswith("-") and not token.startswith("--") and token.endswith("S"):
-                skip_next = True
-            continue
-        if token in _WRAPPER_OPTIONS_WITH_VALUES.get(wrapper, set()):
-            skip_next = True
-            continue
-        if wrapper == "timeout" and not token.startswith("-") and not skipped_timeout_duration:
-            skipped_timeout_duration = True
-            continue
-        if token.startswith("-") or is_env_assignment(token):
-            continue
-        return index
-    return None
+    return find_wrapped_binary_index(
+        tokens, start, end, wrapper, stop_on_operators=_CHAIN_OPERATORS
+    )

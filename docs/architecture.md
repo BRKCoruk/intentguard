@@ -58,9 +58,10 @@ Implemented in `src/intentguard/proxy/mcp_stdio.py`:
 
 ### 2. Streamable HTTP Proxy (`intentguard proxy`)
 
-Implemented in `src/intentguard/proxy/http_streamable.py` (`POST /mcp` and `DELETE /mcp`):
+Implemented in `src/intentguard/proxy/http_streamable.py` (`POST /mcp`, `GET /mcp`, and `DELETE /mcp`):
 
-- Listens on `127.0.0.1:8766` by default (`--listen HOST:PORT`) and enforces loopback-only `Host` and `Origin` headers via middleware (`is_allowed_host_header` + `_is_allowed_proxy_origin`: `http://127.0.0.1` or `http://localhost`, optional valid port; rejects foreign or `"null"` origins with HTTP `403`).
+- Listens strictly on loopback (`127.0.0.1:8766` by default; non-loopback addresses in `--listen HOST:PORT` fail closed unless `--allow-non-loopback` is passed) and enforces loopback-only `Host` and `Origin` headers via middleware (`is_allowed_host_header` + `_is_allowed_proxy_origin`: `http://127.0.0.1` or `http://localhost`, optional valid port; rejects foreign or `"null"` origins with HTTP `403`, and rejects wildcard `*` session IDs with `400`).
+- Isolates per-session `CanaryStore` instances via `PolicyEngine.fork_for_session()`, strips hop-by-hop and unallowlisted custom headers (scanning forwarded headers for canaries), and inspects `GET /mcp` SSE streams with first-frame validation (`502` on oversized frames) and `DELETE /mcp` payloads (evicting local sessions only on upstream `2xx`/`404`).
 - Enforces `Content-Type: application/json` on `POST /mcp` (returning HTTP `415` / JSON-RPC `-32600` otherwise) to block CORS simple-request CSRF attempts.
 - Validates the `--target` upstream URL as HTTP(S) without embedded credentials, fragments, ASCII control characters, backslashes, or trailing-dot IP literals (`127.0.0.1.`), keeps TLS certificate verification enabled (`verify=True`), disables implicit proxy environment variables (`trust_env=False` on `httpx.AsyncClient` so `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` cannot divert traffic), and rejects upstream `3xx` redirects fail-closed (`502` / `-32002`).
 - Supports repeatable `--allowed-upstream HOST` patterns (including globs such as `*.example.com` and normalized bracketed/unbracketed IPv6 literals such as `[::1]` / `::1`) to restrict which upstream hostnames the proxy may connect to.
@@ -93,7 +94,7 @@ Beyond `tools/call` and `resources/read`, `Interceptor` inspects parameters and 
 | Client → Server | `tools/list` | Scans `params` for canaries (`DENY` on match); tracks `request_id` in `pending_tool_lists` so the matching server response populates `tool_pinning`. |
 | Client → Server | `prompts/get`, `completion/complete`, `resources/subscribe`, `resources/unsubscribe` | Synchronizes shared taint and scans `params` for outbound canaries. `resources/subscribe` on `file://` URIs also enforces `no_access_paths`. |
 | Client → Server | `notifications/*` (and any other method with `params`) | Scans `params` for outbound canaries; matching notifications or requests without a JSON-RPC `id` are dropped silently while escalating the session to `SECRET_TAINT` and recording a `DENY` audit event. |
-| Server → Client | `sampling/createMessage`, `elicitation/create`, `roots/list` | Server-initiated requests are tracked in an isolated `server_pending` map (separate from client-initiated `pending`) to prevent JSON-RPC request ID collisions. When the client replies with `result` or `error`, `Interceptor` scans both payload and `id` for outbound canaries. |
+| Server → Client | `sampling/createMessage`, `elicitation/create`, `roots/list`, `notifications/*` | Server-initiated requests are tracked in an isolated `server_pending` map. `sampling/createMessage` is blocked fail-closed under `UNTRUSTED_INPUT` / `SECRET_TAINT` or `includeContext: "allServers"`; `notifications/*` run `secret_scanner` + canary checks and `notifications/tools/list_changed` invalidates cached `_tool_annotations`; client responses (e.g. `elicitation/create`) run outbound canary and `secret_scanner` checks. |
 
 ## Fail-Closed JSON-RPC 2.0 Batch Rejection (`-32600`)
 

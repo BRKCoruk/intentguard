@@ -128,12 +128,11 @@ async def _make_legacy_clients(
 
 
 async def _run_with_app(app, upstream_client, scenario) -> None:
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://127.0.0.1",
-        ) as client:
-            await scenario(client)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        await scenario(client)
     await upstream_client.aclose()
 
 
@@ -465,16 +464,18 @@ def test_http_and_stdio_interceptors_share_cross_server_taint(tmp_path: Path) ->
 
 
 def test_http_proxy_rejects_unlisted_upstream_host(tmp_path: Path) -> None:
-    with AuditDB(tmp_path / "audit.sqlite3") as database:
-        with pytest.raises(ValueError, match="not in --allowed-upstream"):
-            create_http_proxy_app(
-                _engine(tmp_path),
-                tmp_path,
-                database,
-                ProvenanceTracker(tmp_path, database),
-                "https://not-allowed.example/mcp",
-                allowed_upstream=["allowed.example"],
-            )
+    with (
+        AuditDB(tmp_path / "audit.sqlite3") as database,
+        pytest.raises(ValueError, match="not in --allowed-upstream"),
+    ):
+        create_http_proxy_app(
+            _engine(tmp_path),
+            tmp_path,
+            database,
+            ProvenanceTracker(tmp_path, database),
+            "https://not-allowed.example/mcp",
+            allowed_upstream=["allowed.example"],
+        )
 
 
 def test_http_proxy_rejects_dns_rebinding_host_header(tmp_path: Path) -> None:
@@ -491,26 +492,25 @@ def test_http_proxy_rejects_dns_rebinding_host_header(tmp_path: Path) -> None:
             _, app, upstream_client = await _make_clients(
                 tmp_path, database, upstream
             )
-            async with app.router.lifespan_context(app):
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
-                    base_url="http://127.0.0.1",
-                ) as client:
-                    rejected = await client.post(
-                        "/mcp",
-                        headers={"Host": "attacker.example"},
-                        json=_rpc_call("calculate"),
-                    )
-                    malformed = await client.post(
-                        "/mcp",
-                        headers={"Host": "127.0.0.1:8766/attacker"},
-                        json=_rpc_call("calculate"),
-                    )
-                    accepted = await client.post(
-                        "/mcp",
-                        headers={"Host": "localhost:8766"},
-                        json=_rpc_call("calculate"),
-                    )
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1",
+            ) as client:
+                rejected = await client.post(
+                    "/mcp",
+                    headers={"Host": "attacker.example"},
+                    json=_rpc_call("calculate"),
+                )
+                malformed = await client.post(
+                    "/mcp",
+                    headers={"Host": "127.0.0.1:8766/attacker"},
+                    json=_rpc_call("calculate"),
+                )
+                accepted = await client.post(
+                    "/mcp",
+                    headers={"Host": "localhost:8766"},
+                    json=_rpc_call("calculate"),
+                )
             await upstream_client.aclose()
 
         assert rejected.status_code == 403
@@ -646,7 +646,6 @@ def test_legacy_post_messages_allows_denies_and_uses_hitl(tmp_path: Path) -> Non
 
         async def upstream_messages(request):
             message = await request.json()
-            session_id = request.query_params.get("sessionId")
             forwarded.append(
                 (request.method, message, request.headers.get("authorization"))
             )
@@ -1006,7 +1005,7 @@ def test_legacy_sse_broken_and_disconnected_streams_clean_only_their_session(
         async def __aiter__(self):
             yield (
                 f"event: endpoint\ndata: /messages?sessionId={self.session_id}\n\n"
-            ).encode("utf-8")
+            ).encode()
             if self.session_id == "broken-session":
                 raise httpx.ReadError("upstream stream interrupted")
             if self.session_id == "dropped-session":
@@ -1095,9 +1094,8 @@ def test_legacy_sse_broken_and_disconnected_streams_clean_only_their_session(
                     return {"type": "http.disconnect"}
 
                 async def send(event):
-                    if event.get("type") == "http.response.body":
-                        if b"event: endpoint" in event.get("body", b""):
-                            endpoint_seen.set()
+                    if event.get("type") == "http.response.body" and b"event: endpoint" in event.get("body", b""):
+                        endpoint_seen.set()
 
                 scope = {
                     "type": "http",
@@ -1335,7 +1333,7 @@ def test_http_proxy_preserves_secret_taint_across_lru_eviction_for_upstream_assi
         with AuditDB(tmp_path / "audit.sqlite3") as database:
             engine = _engine(tmp_path)
             engine.config.cross_server_taint.enabled = False
-            _, app, upstream_client = await _make_clients(
+            _, _app, upstream_client = await _make_clients(
                 tmp_path, database, upstream, engine=engine, approval=ApproveOnce()
             )
             app_limited = create_http_proxy_app(
@@ -1405,18 +1403,17 @@ def test_http_proxy_preserves_secret_taint_across_lru_eviction_for_upstream_assi
 def test_http_proxy_rejects_invalid_session_ttl_and_max_sessions(
     tmp_path: Path, ttl: object, max_sess: object
 ) -> None:
-    with AuditDB(tmp_path / "audit.sqlite3") as database:
-        with pytest.raises(ValueError):
-            create_http_proxy_app(
-                _engine(tmp_path),
-                tmp_path,
-                database,
-                ProvenanceTracker(tmp_path, database),
-                "http://upstream.test/mcp",
-                allowed_upstream=["upstream.test"],
-                session_ttl_seconds=ttl,  # type: ignore[arg-type]
-                max_sessions=max_sess,  # type: ignore[arg-type]
-            )
+    with AuditDB(tmp_path / "audit.sqlite3") as database, pytest.raises(ValueError):
+        create_http_proxy_app(
+            _engine(tmp_path),
+            tmp_path,
+            database,
+            ProvenanceTracker(tmp_path, database),
+            "http://upstream.test/mcp",
+            allowed_upstream=["upstream.test"],
+            session_ttl_seconds=ttl,  # type: ignore[arg-type]
+            max_sessions=max_sess,  # type: ignore[arg-type]
+        )
 
 
 def test_legacy_sse_default_event_frames_without_event_header_are_inspected(

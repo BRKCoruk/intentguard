@@ -955,6 +955,9 @@ def test_prepare_windows_appcontainer_spec_and_cleanup(
 def test_live_appcontainer_sandbox_enforces_workspace_self_protection_and_no_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import socket as host_socket
+    import subprocess
+
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "notes.txt").write_text("safe windows workspace", encoding="utf-8")
@@ -966,6 +969,11 @@ def test_live_appcontainer_sandbox_enforces_workspace_self_protection_and_no_net
     outside_secret = tmp_path / "outside_secret.txt"
     outside_secret.write_text("WINDOWS_SECRET", encoding="utf-8")
     monkeypatch.setenv("INTENTGUARD_DASHBOARD_TOKEN", "secret-windows")
+
+    host_tcp = host_socket.socket(host_socket.AF_INET, host_socket.SOCK_STREAM)
+    host_tcp.bind(("127.0.0.1", 0))
+    host_tcp.listen(1)
+    host_port = host_tcp.getsockname()[1]
 
     child_script = f"""
 import json, os, socket, sys
@@ -987,43 +995,74 @@ for key, path in (
         results[key] = False
     except OSError:
         results[key] = True
+
+loopback_blocked = False
+loopback_err = "connected"
 try:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(1.0)
-    sock.connect(("1.1.1.1", 53))
-    sock.send(b"probe")
-    results["net_blocked"] = False
-except OSError:
-    results["net_blocked"] = True
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(("127.0.0.1", {host_port}))
+except OSError as exc:
+    loopback_blocked = True
+    loopback_err = f"{{type(exc).__name__}}({{getattr(exc, 'winerror', exc.errno)}}): {{exc}}"
+
+ext_blocked = False
+ext_err = "connected"
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2.0)
+        sock.connect(("1.1.1.1", 53))
+except OSError as exc:
+    ext_blocked = True
+    ext_err = f"{{type(exc).__name__}}({{getattr(exc, 'winerror', exc.errno)}}): {{exc}}"
+
+results["net_blocked"] = loopback_blocked and ext_blocked
+results["_loopback_err"] = loopback_err
+results["_ext_err"] = ext_err
 print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flush=True)
 """
 
-    with AuditDB(db_path) as database:
-        engine = PolicyEngine(workspace, policy_path=policy_file, audit_db_path=db_path)
-        client_output = io.BytesIO()
-        diagnostics = io.BytesIO()
-        rc = asyncio.run(
-            run_stdio_proxy(
-                [sys.executable, "-u", "-c", child_script],
-                engine,
-                str(workspace),
-                database,
-                ProvenanceTracker(workspace, database),
-                "live-appcontainer-scope",
-                stdin_stream=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
-                stdout_stream=client_output,
-                stderr_stream=diagnostics,
-                sandbox_config=SandboxConfig(mode="strict", no_network=True),
+    try:
+        with AuditDB(db_path) as database:
+            engine = PolicyEngine(workspace, policy_path=policy_file, audit_db_path=db_path)
+            client_output = io.BytesIO()
+            diagnostics = io.BytesIO()
+            rc = asyncio.run(
+                run_stdio_proxy(
+                    [sys.executable, "-u", "-c", child_script],
+                    engine,
+                    str(workspace),
+                    database,
+                    ProvenanceTracker(workspace, database),
+                    "live-appcontainer-scope",
+                    stdin_stream=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+                    stdout_stream=client_output,
+                    stderr_stream=diagnostics,
+                    sandbox_config=SandboxConfig(mode="strict", no_network=True),
+                )
             )
-        )
-        assert rc == 0, diagnostics.getvalue().decode("utf-8", errors="replace")
-        res = json.loads(client_output.getvalue().decode("utf-8").splitlines()[0])["result"]
-        assert res == {
-            "ws_read": "safe windows workspace",
-            "ws_write": "ok",
-            "env_ig_token": None,
-            "db_blocked": True,
-            "policy_blocked": True,
-            "outside_blocked": True,
-            "net_blocked": True,
-        }
+            assert rc == 0, diagnostics.getvalue().decode("utf-8", errors="replace")
+            res = json.loads(client_output.getvalue().decode("utf-8").splitlines()[0])["result"]
+            net_diag = {
+                "loopback_err": res.pop("_loopback_err", None),
+                "ext_err": res.pop("_ext_err", None),
+            }
+            if not res.get("net_blocked"):
+                sc_out = subprocess.run(
+                    ["sc.exe", "query", "MpsSvc"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                net_diag["mpssvc"] = (sc_out.stdout or sc_out.stderr).strip()
+            assert res == {
+                "ws_read": "safe windows workspace",
+                "ws_write": "ok",
+                "env_ig_token": None,
+                "db_blocked": True,
+                "policy_blocked": True,
+                "outside_blocked": True,
+                "net_blocked": True,
+            }, net_diag
+    finally:
+        host_tcp.close()

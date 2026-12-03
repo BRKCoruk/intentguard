@@ -154,6 +154,27 @@ def test_doctor_sandbox_checks_across_platforms() -> None:
     assert win_ok.status == "PASS"
     assert win_ok.details["backend"] == "appcontainer"
 
+    win_fw_ok = _check_sandbox(
+        platform_override="win32",
+        appcontainer_probe=lambda: (True, ""),
+        firewall_probe=lambda: (True, ""),
+    )
+    assert win_fw_ok.status == "PASS"
+    assert win_fw_ok.details["backend"] == "appcontainer"
+    assert win_fw_ok.details["firewall_running"] is True
+
+    win_fw_stopped = _check_sandbox(
+        platform_override="win32",
+        appcontainer_probe=lambda: (True, ""),
+        firewall_probe=lambda: (False, "MpsSvc service state is 1 (not running)."),
+    )
+    assert win_fw_stopped.status == "WARN"
+    assert win_fw_stopped.details["backend"] == "appcontainer"
+    assert win_fw_stopped.details["available"] is True
+    assert win_fw_stopped.details["firewall_running"] is False
+    assert "mpssvc" in win_fw_stopped.summary.lower()
+    assert any("--sandbox-no-network" in warning for warning in win_fw_stopped.warnings)
+
     win_fail = _check_sandbox(
         platform_override="win32",
         appcontainer_probe=lambda: (False, "access denied"),

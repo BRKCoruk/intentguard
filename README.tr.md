@@ -18,7 +18,7 @@ IntentGuard (`intentguard-mcp`), `stdio`, Streamable HTTP (`/mcp`) ve Legacy HTT
 - **Temizlenemeyen `SECRET_TAINT` ve çok katmanlı canary motoru:** Sıfır genişlikli Unicode karakterlerini temizler, zincirleme kodlamaları açar (sınırlı BFS: Base64, Base32, Hex, ROT13, URL, reverse), 8 KB halka tamponla parçalı sızdırmayı yakalar, yapısal sır dosyalarını ayrıştırır ve yanıtları `secret_scanner` ile tarar.
 - **Token/aşama tabanlı `shell_guard`, `tool_guard` ve TOFU şema sabitleme:** Brace/glob/`$HOME` genişletir, yorumlayıcı bayrakları ve kirli artifact yürütmesini denetler, `SECRET_TAINT` kabuk allowlist'i uygular, MCP `annotations` (`openWorldHint`, `destructiveHint`) ipuçlarını değerlendirir ve araç şemalarını rug-pull değişimlerine karşı sabitler.
 - **Öz-koruma ve loopback Web HITL:** Politikalar, audit DB, `dashboard.token` ve `canary.salt` dosyalarına tüm ajan erişimlerini engeller (`no_access_paths`); `127.0.0.1` üzerinde `request_hash` bağlı onay paneli sunar.
-- **Çapraz sunucu taint ve SIEM uyumlu denetim:** Sarmalanan sunucular arasında taint kaynağını ve tuzlanmış HMAC-SHA256 `shared_canaries` özetlerini paylaşır, SHA-256 hash zincirli SQLite kaydı tutar, maskelenmiş JSON/CSV dışa aktarır ve SIEM için `--audit-jsonl` akışı yazar.
+- **Çapraz sunucu taint, HMAC-SHA256 zincirli denetim ve isteğe bağlı OS sandbox:** Sarmalanan sunucular arasında taint kaynağını ve tuzlanmış HMAC-SHA256 `shared_canaries` özetlerini paylaşır; anahtarlı HMAC-SHA256 hash zincirli SQLite kaydı (`audit.hmac.key`) tutar, maskelenmiş JSON/CSV dışa aktarır, `--audit-jsonl` SIEM akışı yazar ve `--sandbox auto|strict` ile Linux (`bubblewrap`), macOS (`sandbox-exec`) ve Windows (`AppContainer` + Job Object) izolasyonu ekler.
 
 ## Hızlı Başlangıç
 
@@ -117,16 +117,18 @@ intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 -
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
 
-# Sunucu başlatmadan ortam tanılama, politika veya strict profil doğrulama ve kuru çalıştırma karar analizi
+# Sunucu başlatmadan ortam tanılama, politika/strict profil doğrulama, kuru çalıştırma ve çevrimdışı replay
 intentguard doctor --strict --db .intentguard/audit.sqlite3
 intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
+intentguard policy replay --profile strict --baseline-profile default --db .intentguard/audit.sqlite3
 
 # Taint kilidinden yalnızca insan onayıyla denetimli sıfırlama (hash zincirli SESSION_RESET)
 intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 
-# Tek başına dashboard çalıştırma ve denetim kayıtlarını listeleme, doğrulama, dışa aktarma, SIEM JSONL / isteğe bağlı OTel telemetri
-intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
+# Tek başına dashboard (isteğe bağlı masaüstü bildirimiyle) ve denetim kayıtlarını listeleme, doğrulama, dışa aktarma, SIEM JSONL / OTel
+intentguard dashboard --port 8765 --notify --audit-jsonl .intentguard/siem.jsonl
+intentguard wrap --dashboard 8765 --notify -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --otel --otel-endpoint http://127.0.0.1:4318 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
 intentguard audit verify --db .intentguard/audit.sqlite3
@@ -176,15 +178,15 @@ Ayrıntılı teknik referans belgeleri (İngilizce):
 
 | Kılavuz | İçerik |
 |---|---|
-| [Architecture & Transport Layer](docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, genişletilmiş MCP metot kapsamı, `-32600` batch reddi, sentetik `-32001` upstream hataları ve TTL/LRU sınırlı oturumlar. |
+| [Architecture & Transport Layer](docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, genişletilmiş MCP metot kapsamı, `-32600` batch reddi, sentetik `-32001` upstream hataları, TTL/LRU sınırlı oturumlar ve Linux `bwrap` / macOS Seatbelt / Windows `AppContainer` OS sandbox'ları. |
 | [Threat Model & Guards](docs/threat-model-and-guards.md) | Çok katmanlı canary ve BFS gizleme motoru, 8 KB halka tampon, yapısal sır ayrıştırıcılar, `secret_scanner`, çapraz sunucu HMAC-SHA256 `shared_canaries`, `shell_guard` ve TOFU şema sabitleme. |
-| [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve MCP `annotations` önceliği, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain`. |
-| [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `doctor`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma, `--audit-jsonl` SIEM sink'i ve isteğe bağlı `--otel` OpenTelemetry izleme/metrikleri. |
+| [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve MCP `annotations` önceliği, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain` / `replay`. |
+| [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `--notify` masaüstü bildirimleri, `install`/`uninstall`, `doctor`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma, `--audit-jsonl` SIEM sink'i ve isteğe bağlı `--otel` OpenTelemetry izleme/metrikleri. |
 | [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 37 saldırı / 15 zararsız kontrol içeren red-team tespit matrisi. |
 
 ## Güvenlik Kapsamı
 
-IntentGuard birincil olarak bir **uygulama katmanı MCP güvenlik vekilidir** ve isteğe bağlı `--sandbox auto|strict` ile işletim sistemi düzeyinde alt süreç izolasyonu ekler (Linux `bubblewrap` ve macOS `sandbox-exec`; bkz. [docs/architecture.md](docs/architecture.md)). `--sandbox off` (varsayılan) modunda veya Windows gibi desteklenmeyen platformlarda MCP sunucu süreçlerinin işletim sistemi yetkilerini kaldırmaz ve MCP protokolü dışındaki yan kanalları engelleyemez. MCP sunucularını en az ayrıcalıkla çalıştırın ve politikaları araç şemalarınıza göre gözden geçirin.
+IntentGuard birincil olarak bir **uygulama katmanı MCP güvenlik vekilidir** ve isteğe bağlı `--sandbox auto|strict` ile işletim sistemi düzeyinde alt süreç izolasyonu ekler (Linux `bubblewrap`, macOS `sandbox-exec` Seatbelt ve Windows `AppContainer` + Job Object; bkz. [docs/architecture.md](docs/architecture.md)). `--sandbox off` (varsayılan) modunda veya desteklenmeyen diğer platformlarda MCP sunucu süreçlerinin işletim sistemi yetkilerini kaldırmaz ve MCP protokolü dışındaki yan kanalları engelleyemez. MCP sunucularını en az ayrıcalıkla çalıştırın ve politikaları araç şemalarınıza göre gözden geçirin.
 
 Desteklenen sürümler ve sorumlu zafiyet bildirimi için [`SECURITY.md`](SECURITY.md) dosyasına bakın.
 

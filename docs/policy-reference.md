@@ -6,7 +6,7 @@
 
 By default, IntentGuard loads the packaged policy from [`src/intentguard/policies/default_policy.yaml`](../src/intentguard/policies/default_policy.yaml). A file in the working directory is **not** auto-selected; to use a custom policy, pass `--policy PATH` explicitly.
 
-IntentGuard also ships two built-in policy profiles selectable via `--profile {default,strict}` on `wrap`, `proxy`, `install`, `policy check`, and `policy explain` (mutually exclusive with `--policy`):
+IntentGuard also ships two built-in policy profiles selectable via `--profile {default,strict}` on `wrap`, `proxy`, `install`, `doctor`, `policy check`, `policy explain`, and `policy replay` (mutually exclusive with `--policy`):
 
 | Setting | `default` (`default_policy.yaml`) | `strict` (`strict_policy.yaml`) | Effect |
 |---|---|---|---|
@@ -150,7 +150,7 @@ per_server_overrides:
       secret_taint_allowed_tools: []
 ```
 
-## Policy CLI: `policy check` & `policy explain`
+## Policy CLI: `policy check`, `policy explain` & `policy replay`
 
 Validate YAML syntax, strict `extra="forbid"` schema compliance, and policy hygiene warnings before starting any server:
 
@@ -185,3 +185,18 @@ Supported `intentguard policy explain` flags:
 - `--server-name NAME` (for `per_server_overrides` lookup)
 - `--annotations JSON` (JSON object of MCP tool annotations)
 - `--json` (machine-readable output including `matched_rule` and `metadata`)
+
+Replay recorded `approval_events` from a SQLite `AuditDB` (strictly read-only `?mode=ro`) or a JSONL trace offline against a candidate policy, optionally comparing decisions against a baseline policy (`newly_blocked`, `newly_allowed`):
+
+```console
+intentguard policy replay --profile strict --baseline-profile default --db .intentguard/audit.sqlite3
+intentguard policy replay --policy path/to/candidate.yaml --input trace.jsonl --limit 500 --json
+```
+
+Supported `intentguard policy replay` flags:
+- `--policy PATH` or `--profile {default,strict}` (candidate policy; mutually exclusive)
+- `--baseline-policy PATH` or `--baseline-profile {default,strict}` (optional comparison baseline; mutually exclusive)
+- `--db PATH` or `--input PATH` (read-only SQLite `AuditDB` vs JSONL request trace; mutually exclusive, defaults to `<workspace>/.intentguard/audit.sqlite3`)
+- `--workspace PATH` (workspace root used for canonical policy evaluation; defaults to current working directory)
+- `--limit N` (maximum number of events to replay, default `200`)
+- `--json` (structured report with counts, `newly_blocked`, `newly_allowed`, and per-event decision diffs)

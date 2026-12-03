@@ -153,10 +153,10 @@ See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/
 
 | Guide | Covers |
 |---|---|
-| [Architecture & Transport Layer](https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, extended MCP method coverage, `-32600` batch rejection, synthetic `-32001` upstream errors, and TTL/LRU bounded sessions. |
+| [Architecture & Transport Layer](https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, extended MCP method coverage, `-32600` batch rejection, synthetic `-32001` upstream errors, TTL/LRU bounded sessions, and Linux `bwrap` / macOS Seatbelt / Windows `AppContainer` OS sandboxes. |
 | [Threat Model & Guards](https://github.com/BRKCoruk/intentguard/blob/main/docs/threat-model-and-guards.md) | Multi-layer canary & BFS obfuscation engine, 8 KB ring buffer, structured secret parsers, `secret_scanner`, cross-server HMAC-SHA256 `shared_canaries`, `shell_guard`, and TOFU schema pinning. |
-| [Policy Reference](https://github.com/BRKCoruk/intentguard/blob/main/docs/policy-reference.md) | Strict `extra="forbid"` schema, `no_access_paths` vs `protected_paths`, `tool_guard` & MCP `annotations` precedence, `allowed_domains`, monotonic `per_server_overrides`, and `policy check` / `explain`. |
-| [Operations, HITL & SIEM](https://github.com/BRKCoruk/intentguard/blob/main/docs/operations-and-siem.md) | Loopback dashboard hardening (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `install`/`uninstall`, `doctor`, `audit verify`, redacted CSV/JSON export, `--audit-jsonl` SIEM sink, and optional `--otel` OpenTelemetry tracing/metrics. |
+| [Policy Reference](https://github.com/BRKCoruk/intentguard/blob/main/docs/policy-reference.md) | Strict `extra="forbid"` schema, `no_access_paths` vs `protected_paths`, `tool_guard` & MCP `annotations` precedence, `allowed_domains`, monotonic `per_server_overrides`, and `policy check` / `explain` / `replay`. |
+| [Operations, HITL & SIEM](https://github.com/BRKCoruk/intentguard/blob/main/docs/operations-and-siem.md) | Loopback dashboard hardening (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `--notify` desktop notifications, `install`/`uninstall`, `doctor`, `audit verify`, redacted CSV/JSON export, `--audit-jsonl` SIEM sink, and optional `--otel` OpenTelemetry tracing/metrics. |
 | [Benchmarks & Security Evaluation](https://github.com/BRKCoruk/intentguard/blob/main/docs/benchmarks.md) | Reproducible zero-network latency benchmarks (`p50`/`p95`/`p99`) and the 37-attack / 15-benign red-team detection matrix. |
 
 ## Security Scope

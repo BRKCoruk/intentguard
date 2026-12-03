@@ -31,6 +31,7 @@ from intentguard.sandbox import (
 from intentguard.sandbox_windows import (
     collect_windows_runtime_ro_paths,
     probe_appcontainer_available,
+    probe_windows_firewall_service,
 )
 from intentguard.storage.audit_db import AuditDB
 
@@ -1066,3 +1067,12 @@ print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flus
             }, net_diag
     finally:
         host_tcp.close()
+
+
+def test_probe_windows_firewall_service_behavior() -> None:
+    ok, detail = probe_windows_firewall_service()
+    assert isinstance(ok, bool)
+    assert isinstance(detail, str)
+    if sys.platform != "win32":
+        assert ok is False
+        assert "windows" in detail.lower() or "mpssvc" in detail.lower()

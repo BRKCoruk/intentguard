@@ -4,7 +4,11 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-03
+
 ### Added
+- **Windows firewall readiness check in `doctor` (`src/intentguard/sandbox_windows.py`, `src/intentguard/doctor.py`):** Added read-only `probe_windows_firewall_service()` (`MpsSvc` check via Win32 SCM) so `intentguard doctor` warns on Windows when `AppContainer` is usable but Windows Defender Firewall (`MpsSvc`) is stopped (which `--sandbox-no-network` relies on).
+- **Documentation synchronization (`README.tr.md`, `docs/architecture.md`, `docs/operations-and-siem.md`, `docs/policy-reference.md`):** Documented Windows `AppContainer` + Job Object sandboxing, `MpsSvc` `doctor` diagnostics, opt-in `--notify` desktop alerts, and offline `intentguard policy replay` across the Turkish README and modular reference guides.
 - **Extensionless sensitive pattern support (`noext:<glob>`):** Added explicit `noext:<glob>` matching in `canonicalizer.py` and `PolicyEngine._is_sensitive_shell_path()` so extensionless secret files (`my_secret_file`, `db_password`, `api_token`) are caught everywhere without false positives on source code (`*.py`, `*.ts`, `*.md`).
 - **Keyed HMAC-SHA256 audit log chaining (`src/intentguard/storage/audit_db.py`, `src/intentguard/runtime_paths.py`):** New file-backed audit databases authenticate `audit_logs` hash chains with a `0o600` user-private `audit.hmac.key` (`chain_mode = 'hmac-sha256'`) while preserving verification compatibility with legacy `sha256` rows.
 - **CLI & diagnostics ergonomics (`src/intentguard/cli.py`, `src/intentguard/config_installer.py`, `src/intentguard/policy_cli.py`, `src/intentguard/doctor.py`):** Added `--version`/`-V`, `--workspace` across `wrap`/`install`/`proxy`/`dashboard`, `wrap` listing in `intentguard --help`, `--allow-non-loopback` opt-in for `proxy`, full multi-path evaluation without double YAML loading in `policy explain`, and `doctor` checks for legacy audit rows, `.bak` backup consistency, and unrecognized `serverUrl`/`sseUrl` client config keys.

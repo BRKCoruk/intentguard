@@ -46,7 +46,10 @@ from intentguard.sandbox import (
     probe_bwrap_available,
     probe_seatbelt_available,
 )
-from intentguard.sandbox_windows import probe_appcontainer_available
+from intentguard.sandbox_windows import (
+    probe_appcontainer_available,
+    probe_windows_firewall_service,
+)
 from intentguard.storage.audit_db import AuditDB
 from intentguard.telemetry import (
     TelemetryConfigError,
@@ -101,6 +104,7 @@ def _check_sandbox(
     bwrap_probe: Callable[[str], tuple[bool, str]] | None = None,
     seatbelt_probe: Callable[[str], tuple[bool, str]] | None = None,
     appcontainer_probe: Callable[[], tuple[bool, str]] | None = None,
+    firewall_probe: Callable[[], tuple[bool, str]] | None = None,
 ) -> DoctorCheck:
     active_platform = platform_override or sys.platform
     which_fn = which or shutil.which
@@ -175,12 +179,34 @@ def _check_sandbox(
         ac_probe_fn = appcontainer_probe or probe_appcontainer_available
         ok, detail = ac_probe_fn()
         if ok:
+            details: dict[str, object] = {
+                "platform": active_platform,
+                "backend": "appcontainer",
+                "available": True,
+            }
+            if platform_override is None or firewall_probe is not None:
+                fw_probe_fn = firewall_probe or probe_windows_firewall_service
+                fw_ok, fw_detail = fw_probe_fn()
+                details["firewall_running"] = fw_ok
+                if not fw_ok:
+                    warn_msg = (
+                        "Windows AppContainer is available, but Windows Defender Firewall "
+                        f"(MpsSvc) is not running ({fw_detail}); --sandbox-no-network relies on MpsSvc."
+                    )
+                    return DoctorCheck(
+                        id="sandbox",
+                        name="OS Sandbox Readiness",
+                        status="WARN",
+                        summary=warn_msg,
+                        details=details,
+                        warnings=[warn_msg],
+                    )
             return DoctorCheck(
                 id="sandbox",
                 name="OS Sandbox Readiness",
                 status="PASS",
                 summary="Windows AppContainer process sandboxing is available.",
-                details={"platform": active_platform, "backend": "appcontainer", "available": True},
+                details=details,
             )
         reason = (
             f"Windows AppContainer probe failed ({detail})."

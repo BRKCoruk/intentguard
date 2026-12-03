@@ -29,6 +29,9 @@ Implemented in `src/intentguard/hitl/dashboard.py` with the UI template packaged
   - High-risk approvals require a two-step confirmation; legacy `approve` values safely map to `Approve Once`; `Approve & Declassify` is locked in both UI and backend under `SECRET_TAINT`.
   - The Audit History tab filters by decision (including `SECRET_DETECTED`) and server name, and exports JSON/CSV via authenticated `Blob` downloads (`X-IntentGuard-Token` header; tokens are never placed in URL query strings).
   - Defaults to English (`<html lang="en">` and English `build_decision_brief()` summaries) with an `EN`/`TR` toggle in the top bar persisted in `localStorage` (`intentguard.dashboard.lang`); `/api/approvals` includes `decision_brief_i18n` for live switching.
+- **Opt-in desktop HITL notifications (`--notify` / `INTENTGUARD_NOTIFY=1`):**
+  - Implemented in `src/intentguard/hitl/notifier.py` and wired into `intentguard dashboard`, `wrap`, and `proxy`.
+  - Dispatches non-blocking background notifications (`notify-send` on Linux, `osascript` on macOS, PowerShell Toast/NotifyIcon fallback on Windows) whenever `DashboardHub` queues a new `ASK_USER` approval, summarizing only the server name, tool name, and risk badge without exposing `dashboard.token`, CSRF tokens, or raw tool arguments.
 
 ## Multi-Process Dashboard Sharing (`--dashboard` vs `--dashboard-connect`)
 
@@ -62,7 +65,7 @@ intentguard install --config path/to/mcp.json --profile strict --sandbox strict 
 intentguard uninstall --config path/to/mcp.json
 ```
 
-All `install` flags: `--config PATH` (required), `--policy PATH` or `--profile {default,strict}` (mutually exclusive), `--db PATH`, `--intentguard-bin BIN` (default `intentguard`), `--proxy-port PORT` (default `8766`), `--dashboard [PORT]`, `--sandbox {off,auto,strict}`, `--sandbox-no-network`, `--sandbox-ro PATH` (repeatable), `--sandbox-rw PATH` (repeatable). When `--sandbox` is active (`auto` or `strict`), startup emits `SANDBOX_ACTIVE` or `SANDBOX_FALLBACK` to the audit log / SIEM sink and advertises the active backend (`bwrap`, `seatbelt`, or `off`) in the dashboard `session` event.
+All `install` flags: `--config PATH` (required), `--policy PATH` or `--profile {default,strict}` (mutually exclusive), `--db PATH`, `--workspace PATH`, `--intentguard-bin BIN` (default `intentguard`), `--proxy-port PORT` (default `8766`), `--dashboard [PORT]`, `--sandbox {off,auto,strict}`, `--sandbox-no-network`, `--sandbox-ro PATH` (repeatable), `--sandbox-rw PATH` (repeatable). When `--sandbox` is active (`auto` or `strict`), startup emits `SANDBOX_ACTIVE` or `SANDBOX_FALLBACK` to the audit log / SIEM sink and advertises the active backend (`bwrap`, `seatbelt`, `appcontainer`, or `off`) in the dashboard `session` event.
 
 ## Human-Only Session Taint Reset (`session reset` & Dashboard)
 
@@ -162,7 +165,7 @@ intentguard dashboard --port 8765 --otel
   - `intentguard.transport`: `stdio`, `http`, or `sse`
   - `intentguard.decision`: `ALLOW`, `DENY`, `ALLOW_ONCE`, `DECLASSIFIED`, `APPROVE_REPIN`, `DENIED`, `TOOL_SCHEMA_DRIFT`, `TOOL_SCHEMA_DRIFT_DENIED`, `SECRET_DETECTED`, or `ERROR`
   - `intentguard.taint_state`: `CLEAN`, `UNTRUSTED_INPUT`, or `SECRET_TAINT`
-  - `intentguard.sandbox`: active OS sandbox backend (`off`, `bwrap`, `seatbelt`)
+  - `intentguard.sandbox`: active OS sandbox backend (`off`, `bwrap`, `seatbelt`, `appcontainer`)
   - `intentguard.reason_code`: bounded static reason classification (e.g., `POLICY_ALLOW`, `CANARY_DETECTED`, `NO_ACCESS_PATH`, `TAINTED_EXTERNAL_NETWORK`, `SHELL_GUARD_DENY`, `UPSTREAM_ERROR`)
   - `intentguard.schema_drift`: boolean indicating TOFU schema drift
 - **Metrics:**
@@ -195,7 +198,7 @@ intentguard doctor --strict
   - `--strict`: exits `1` on `WARN` as well as `FAIL` (default exits `1` only on `FAIL`).
 - **Checks performed:**
   1. **Runtime & Version:** Python `>=3.11`, IntentGuard version, OS platform.
-  2. **OS Sandbox Readiness:** Probes `bwrap` + user namespaces (Linux) or `sandbox-exec` (macOS); reports a clear platform limitation `WARN` on Windows.
+  2. **OS Sandbox Readiness:** Probes `bwrap` + user namespaces (Linux), `sandbox-exec` (macOS), or `AppContainer` profile creation + `MpsSvc` firewall status (Windows, warning when `MpsSvc` is stopped because `--sandbox-no-network` depends on it).
   3. **Policy Validation & Hygiene:** Strict Pydantic validation and `collect_policy_warnings()`.
   4. **Audit DB & Hash Chain:** Symlink rejection, POSIX permissions, `WAL` mode, and `AuditDB.verify_chain()` (`PASS` if not initialized yet).
   5. **OpenTelemetry (`[otel]`):** Checks `[otel]` package availability via `importlib.util.find_spec` and validates `OTEL_EXPORTER_OTLP_*` endpoints if set (redacting any userinfo/query/fragment in output).

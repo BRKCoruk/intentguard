@@ -61,6 +61,10 @@ _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _INFINITE = 0xFFFFFFFF
 
+_SC_MANAGER_CONNECT = 0x0001
+_SERVICE_QUERY_STATUS = 0x0004
+_SERVICE_RUNNING = 0x0004
+
 _CAPABILITY_INTERNET_CLIENT = "S-1-15-3-1"
 _CAPABILITY_PRIVATE_NETWORK = "S-1-15-3-3"
 
@@ -144,6 +148,92 @@ def probe_appcontainer_available() -> tuple[bool, str]:
         if sid.value:
             advapi32.FreeSid(sid.value)
         userenv.DeleteAppContainerProfile(profile_name)
+
+
+class _ServiceStatus(ctypes.Structure):
+    _fields_ = [
+        ("dwServiceType", ctypes.c_uint32),
+        ("dwCurrentState", ctypes.c_uint32),
+        ("dwControlsAccepted", ctypes.c_uint32),
+        ("dwWin32ExitCode", ctypes.c_uint32),
+        ("dwServiceSpecificExitCode", ctypes.c_uint32),
+        ("dwCheckPoint", ctypes.c_uint32),
+        ("dwWaitHint", ctypes.c_uint32),
+    ]
+
+
+def probe_windows_firewall_service() -> tuple[bool, str]:
+    """Check read-only whether Windows Defender Firewall (MpsSvc) is running."""
+    if sys.platform != "win32":
+        return (
+            False,
+            "Windows Defender Firewall (MpsSvc) check is only available on Windows.",
+        )
+
+    try:
+        win_dll_cls = vars(ctypes)["WinDLL"]
+        advapi32 = win_dll_cls("advapi32", use_last_error=True)
+        advapi32.OpenSCManagerW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        ]
+        advapi32.OpenSCManagerW.restype = ctypes.c_void_p
+        advapi32.OpenServiceW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        ]
+        advapi32.OpenServiceW.restype = ctypes.c_void_p
+        advapi32.QueryServiceStatus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_ServiceStatus),
+        ]
+        advapi32.QueryServiceStatus.restype = ctypes.c_int
+        advapi32.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+        advapi32.CloseServiceHandle.restype = ctypes.c_int
+    except OSError as error:
+        return False, str(error)
+
+    scm_handle: int | None = None
+    svc_handle: int | None = None
+    try:
+        raw_scm = advapi32.OpenSCManagerW(None, None, _SC_MANAGER_CONNECT)
+        if not raw_scm:
+            return False, f"OpenSCManagerW failed (Win32 error {_win32_last_error()})."
+        scm_handle = int(raw_scm)
+
+        raw_svc = advapi32.OpenServiceW(
+            ctypes.c_void_p(scm_handle), "MpsSvc", _SERVICE_QUERY_STATUS
+        )
+        if not raw_svc:
+            return (
+                False,
+                f"OpenServiceW('MpsSvc') failed (Win32 error {_win32_last_error()}).",
+            )
+        svc_handle = int(raw_svc)
+
+        status = _ServiceStatus()
+        if not advapi32.QueryServiceStatus(
+            ctypes.c_void_p(svc_handle), ctypes.byref(status)
+        ):
+            return (
+                False,
+                f"QueryServiceStatus('MpsSvc') failed (Win32 error {_win32_last_error()}).",
+            )
+        if int(status.dwCurrentState) != _SERVICE_RUNNING:
+            return (
+                False,
+                f"MpsSvc service state is {int(status.dwCurrentState)} (not running).",
+            )
+        return True, ""
+    except OSError as error:
+        return False, str(error)
+    finally:
+        if svc_handle is not None:
+            advapi32.CloseServiceHandle(ctypes.c_void_p(svc_handle))
+        if scm_handle is not None:
+            advapi32.CloseServiceHandle(ctypes.c_void_p(scm_handle))
 
 
 def _load_win32_libs() -> tuple[Any, Any, Any]:

@@ -6,8 +6,8 @@ Only the following release series receive active security fixes:
 
 | Version | Status |
 |---|---|
-| `0.8.x` | Supported |
-| `< 0.8.0` | Unsupported |
+| `0.9.x` | Supported |
+| `< 0.9.0` | Unsupported |
 
 ## Reporting a Vulnerability
 

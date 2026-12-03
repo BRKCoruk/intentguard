@@ -350,3 +350,26 @@ def test_audit_db_indexes_streaming_and_dashboard_readonly_ux(tmp_path: Path) ->
     assert "scheduleRefresh" in html
     assert "approveDeclassify" in html
     assert "data-approval-id" in html
+
+
+def test_tty_prompt_windows_non_tty_stderr_fails_closed_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import intentguard.hitl.tty_prompt as tty_prompt_mod
+
+    err_buf = io.StringIO()
+    monkeypatch.setattr("sys.stderr", err_buf)
+    monkeypatch.setattr(tty_prompt_mod.os, "name", "nt")
+
+    def forbid_open(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("CONIN$ must not be opened when stderr is not a TTY")
+
+    monkeypatch.setattr(tty_prompt_mod.Path, "open", forbid_open)
+
+    approved = asyncio.run(
+        TtyPrompt(timeout_seconds=1.0).confirm(
+            "sensitive read", "win-scope", TaintStateMachine()
+        )
+    )
+    assert approved is False
+    assert "No interactive terminal is available" in err_buf.getvalue()

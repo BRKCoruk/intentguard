@@ -14,6 +14,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -48,19 +49,28 @@ def _clean_workspace_dir(prefix: str) -> Iterator[Path]:
         candidates.append(Path(xdg))
     candidates.append(Path.home() / ".local" / "share")
     candidates.append(Path(__file__).resolve().parents[1])
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
     for base in candidates:
         try:
             base.mkdir(parents=True, exist_ok=True)
             resolved = os.path.realpath(os.fspath(base)).replace("\\", "/").lower() + "/"
             if any(part in resolved for part in excluded):
                 continue
-            with tempfile.TemporaryDirectory(prefix=prefix, dir=base) as tempdir:
-                yield Path(tempdir)
-            return
+            temp_dir = tempfile.TemporaryDirectory(prefix=prefix, dir=base)
+            break
         except OSError:
             continue
-    with tempfile.TemporaryDirectory(prefix=prefix) as tempdir:
+    if temp_dir is None:
+        temp_dir = tempfile.TemporaryDirectory(prefix=prefix)
+    with temp_dir as tempdir:
         yield Path(tempdir)
+
+
+def _detached_subprocess_kwargs() -> dict[str, Any]:
+    """Detach child processes from any interactive terminal across OSes."""
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {"start_new_session": True}
 
 
 def _free_loopback_port() -> int:
@@ -355,6 +365,7 @@ async def test_e2e_stdio_default_benign_dev_and_env_deny_audit_doctor() -> None:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_detached_subprocess_kwargs(),
         )
         try:
             init_resp = await _rpc_exchange(
@@ -473,6 +484,7 @@ async def test_e2e_stdio_strict_secret_canary_and_schema_drift_block() -> None:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_detached_subprocess_kwargs(),
         )
         try:
             await _rpc_exchange(
@@ -597,6 +609,7 @@ async def test_e2e_stdio_live_bwrap_sandbox_auto() -> None:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_detached_subprocess_kwargs(),
         )
         try:
             await _rpc_exchange(

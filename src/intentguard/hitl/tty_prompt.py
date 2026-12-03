@@ -32,8 +32,12 @@ class TtyPrompt:
 
     def _open_console(self) -> tuple[TextIO, TextIO]:
         if os.name == "nt":
+            if not getattr(sys.stderr, "isatty", lambda: False)():
+                raise OSError("No interactive console attached on Windows.")
             input_stream = Path("CONIN$").open(encoding="utf-8")  # noqa: SIM115
             try:
+                if not input_stream.isatty():
+                    raise OSError("Windows console input is not interactive.")
                 output_stream = Path("CONOUT$").open("w", encoding="utf-8")  # noqa: SIM115
             except OSError:
                 input_stream.close()

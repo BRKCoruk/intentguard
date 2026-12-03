@@ -16,7 +16,12 @@ from intentguard.doctor import run_doctor
 from intentguard.engine.policy_engine import BUILTIN_PROFILES, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardServer, acquire_dashboard
-from intentguard.policy_cli import run_policy_check, run_policy_explain
+from intentguard.hitl.notifier import notify_env_enabled
+from intentguard.policy_cli import (
+    run_policy_check,
+    run_policy_explain,
+    run_policy_replay,
+)
 from intentguard.proxy.http_streamable import (
     create_http_proxy_app,
     parse_listen_address,
@@ -41,6 +46,7 @@ class _RunWrapKwargs(TypedDict, total=False):
     jsonl_sink_path: Path | None
     sandbox_config: SandboxConfig | None
     telemetry_config: TelemetryConfig | None
+    notify: bool
 
 
 def _open_readonly_audit_db(database_path: Path) -> AuditDB:
@@ -173,6 +179,7 @@ async def _run_wrap(
     profile: str | None = None,
     sandbox_config: SandboxConfig | None = None,
     telemetry_config: TelemetryConfig | None = None,
+    notify: bool = False,
 ) -> int:
     if policy_path is not None and profile is not None:
         raise ValueError("--policy and --profile cannot be used together.")
@@ -193,6 +200,8 @@ async def _run_wrap(
             }
             if telemetry.enabled:
                 acquire_kwargs["telemetry"] = telemetry
+            if notify:
+                acquire_kwargs["notify"] = True
             dashboard_conn = await acquire_dashboard(
                 database_path,
                 target_dashboard_port,
@@ -257,6 +266,7 @@ async def _run_http_proxy(
     jsonl_sink_path: Path | None = None,
     profile: str | None = None,
     telemetry_config: TelemetryConfig | None = None,
+    notify: bool = False,
 ) -> None:
     if policy_path is not None and profile is not None:
         raise ValueError("--policy and --profile cannot be used together.")
@@ -277,6 +287,8 @@ async def _run_http_proxy(
             }
             if telemetry.enabled:
                 acquire_kwargs["telemetry"] = telemetry
+            if notify:
+                acquire_kwargs["notify"] = True
             dashboard_conn = await acquire_dashboard(
                 database_path,
                 target_dashboard_port,
@@ -428,6 +440,12 @@ def main(argv: list[str] | None = None) -> int:
             metavar="URL",
             help="Optional OTLP HTTP collector URL (e.g. http://127.0.0.1:4318).",
         )
+        wrap_parser.add_argument(
+            "--notify",
+            action="store_true",
+            default=False,
+            help="Emit local desktop notifications when a dashboard HITL approval is queued.",
+        )
         try:
             separator = arguments.index("--")
         except ValueError:
@@ -484,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["sandbox_config"] = sandbox_cfg
             if telemetry_cfg.enabled:
                 run_kwargs["telemetry_config"] = telemetry_cfg
+            if wrap_options.notify or notify_env_enabled():
+                run_kwargs["notify"] = True
             return asyncio.run(
                 _run_wrap(
                     target,
@@ -722,6 +742,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="URL",
         help="Optional OTLP HTTP collector URL (e.g. http://127.0.0.1:4318).",
     )
+    proxy_parser.add_argument(
+        "--notify",
+        action="store_true",
+        default=False,
+        help="Emit local desktop notifications when a dashboard HITL approval is queued.",
+    )
     dashboard_parser = subparsers.add_parser(
         "dashboard", help="Run the local security monitoring dashboard."
     )
@@ -754,6 +780,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="URL",
         help="Optional OTLP HTTP collector URL (e.g. http://127.0.0.1:4318).",
+    )
+    dashboard_parser.add_argument(
+        "--notify",
+        action="store_true",
+        default=False,
+        help="Emit local desktop notifications when a dashboard HITL approval is queued.",
     )
     policy_parser = subparsers.add_parser(
         "policy", help="Validate policy YAML files and explain dry-run decisions."
@@ -829,6 +861,67 @@ def main(argv: list[str] | None = None) -> int:
         help="JSON object of MCP tool annotations.",
     )
     policy_explain_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    policy_replay_parser = policy_actions.add_parser(
+        "replay",
+        help="Replay recorded approval events or a JSONL trace offline against a candidate policy.",
+    )
+    policy_replay_source = policy_replay_parser.add_mutually_exclusive_group()
+    policy_replay_source.add_argument(
+        "--policy",
+        type=Path,
+        help="Candidate policy YAML file to evaluate (defaults to packaged policy).",
+    )
+    policy_replay_source.add_argument(
+        "--profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Candidate built-in policy profile (default or strict).",
+    )
+    policy_replay_baseline = policy_replay_parser.add_mutually_exclusive_group()
+    policy_replay_baseline.add_argument(
+        "--baseline-policy",
+        type=Path,
+        default=None,
+        help="Optional baseline policy YAML to compare against.",
+    )
+    policy_replay_baseline.add_argument(
+        "--baseline-profile",
+        choices=list(BUILTIN_PROFILES),
+        default=None,
+        help="Optional baseline built-in profile (default or strict).",
+    )
+    policy_replay_input = policy_replay_parser.add_mutually_exclusive_group()
+    policy_replay_input.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="SQLite audit database path to replay approval events from read-only.",
+    )
+    policy_replay_input.add_argument(
+        "--input",
+        dest="input_path",
+        type=Path,
+        default=None,
+        help="JSONL trace file of historical MCP tool requests to replay.",
+    )
+    policy_replay_parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Workspace root directory (defaults to current working directory).",
+    )
+    policy_replay_parser.add_argument(
+        "--limit",
+        type=int,
+        default=200,
+        help="Maximum number of events to replay (default: 200).",
+    )
+    policy_replay_parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -938,6 +1031,24 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.subcommand == "policy":
         if parsed.policy_action == "check":
             return run_policy_check(parsed.policy, profile=parsed.profile)
+        if parsed.policy_action == "replay":
+            replay_ws = (
+                parsed.workspace if parsed.workspace is not None else Path.cwd()
+            )
+            replay_db = parsed.db
+            if replay_db is None and parsed.input_path is None:
+                replay_db = replay_ws / ".intentguard" / "audit.sqlite3"
+            return run_policy_replay(
+                workspace=replay_ws,
+                policy_path=parsed.policy,
+                profile=parsed.profile,
+                baseline_policy_path=parsed.baseline_policy,
+                baseline_profile=parsed.baseline_profile,
+                database_path=replay_db,
+                input_path=parsed.input_path,
+                limit=parsed.limit,
+                as_json=parsed.as_json,
+            )
         return run_policy_explain(
             policy_path=parsed.policy,
             profile=parsed.profile,
@@ -1034,6 +1145,8 @@ def main(argv: list[str] | None = None) -> int:
             }
             if telemetry_cfg.enabled:
                 proxy_run_kwargs["telemetry_config"] = telemetry_cfg
+            if parsed.notify or notify_env_enabled():
+                proxy_run_kwargs["notify"] = True
             proxy_workspace = (
                 parsed.workspace if parsed.workspace is not None else Path.cwd()
             )
@@ -1080,6 +1193,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if telemetry.enabled:
             dashboard_kwargs["telemetry"] = telemetry
+        if parsed.notify or notify_env_enabled():
+            dashboard_kwargs["notify"] = True
         asyncio.run(
             DashboardServer(
                 dash_db,

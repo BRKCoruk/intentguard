@@ -2180,6 +2180,22 @@ class AuditDB:
         ).fetchone()
         return row is not None
 
+    def recent_approval_events(self, limit: int = 200) -> list[dict[str, object]]:
+        """Return most recent recorded HITL approval events ordered newest-first."""
+        if limit < 1 or limit > 10000:
+            raise ValueError("limit must be between 1 and 10000.")
+        rows = self._connection.execute(
+            """
+            SELECT approval_id, session_id, tool_name, arguments_json,
+                   taint_state, reason, decision, created_at, server_name, transport
+            FROM approval_events
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def close(self) -> None:
         self._connection.close()
 

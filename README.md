@@ -94,16 +94,18 @@ intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 -
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
 
-# Validate policies (or built-in strict profile), diagnose environment, and dry-run decisions
+# Validate policies (or built-in strict profile), diagnose environment, dry-run, and offline-replay decisions
 intentguard doctor --strict --db .intentguard/audit.sqlite3
 intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
+intentguard policy replay --profile strict --baseline-profile default --db .intentguard/audit.sqlite3
 
 # Human-only explicit recovery from taint lockouts (logged as hash-chained SESSION_RESET)
 intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 
-# Run standalone dashboard or inspect/verify/export/stream audit logs & optional OTel telemetry
-intentguard dashboard --port 8765 --audit-jsonl .intentguard/siem.jsonl
+# Run standalone dashboard (with optional desktop notifications) or inspect/verify/export/stream audit logs & OTel telemetry
+intentguard dashboard --port 8765 --notify --audit-jsonl .intentguard/siem.jsonl
+intentguard wrap --dashboard 8765 --notify -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard wrap --otel --otel-endpoint http://127.0.0.1:4318 -- npx -y @modelcontextprotocol/server-filesystem .
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
 intentguard audit verify --db .intentguard/audit.sqlite3
@@ -159,7 +161,7 @@ See [docs/benchmarks.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/
 
 ## Security Scope
 
-IntentGuard is primarily an **application-layer MCP security proxy**, complemented by optional OS-level child sandboxing via `--sandbox auto|strict` (Linux `bubblewrap` and macOS `sandbox-exec`; see [docs/architecture.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md)). When `--sandbox off` (default) is used—or on unsupported hosts such as Windows—IntentGuard does not remove OS privileges from MCP server processes or intercept out-of-band side channels outside MCP. Run MCP servers with least privilege and review policies against your tool schemas.
+IntentGuard is primarily an **application-layer MCP security proxy**, complemented by optional OS-level child sandboxing via `--sandbox auto|strict` (Linux `bubblewrap`, macOS `sandbox-exec` Seatbelt, and Windows `AppContainer` + Job Object; see [docs/architecture.md](https://github.com/BRKCoruk/intentguard/blob/main/docs/architecture.md)). When `--sandbox off` (default) is used—or on other unsupported hosts—IntentGuard does not remove OS privileges from MCP server processes or intercept out-of-band side channels outside MCP. Run MCP servers with least privilege and review policies against your tool schemas.
 
 For supported versions and responsible vulnerability disclosure, see [SECURITY.md](https://github.com/BRKCoruk/intentguard/blob/main/SECURITY.md).
 

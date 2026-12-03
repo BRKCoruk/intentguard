@@ -42,7 +42,11 @@ from intentguard.policy_cli import (
     collect_policy_warnings,
     load_policy_config,
 )
-from intentguard.sandbox import probe_bwrap_available, probe_seatbelt_available
+from intentguard.sandbox import (
+    probe_bwrap_available,
+    probe_seatbelt_available,
+)
+from intentguard.sandbox_windows import probe_appcontainer_available
 from intentguard.storage.audit_db import AuditDB
 from intentguard.telemetry import (
     TelemetryConfigError,
@@ -96,6 +100,7 @@ def _check_sandbox(
     which: Callable[[str], str | None] | None = None,
     bwrap_probe: Callable[[str], tuple[bool, str]] | None = None,
     seatbelt_probe: Callable[[str], tuple[bool, str]] | None = None,
+    appcontainer_probe: Callable[[], tuple[bool, str]] | None = None,
 ) -> DoctorCheck:
     active_platform = platform_override or sys.platform
     which_fn = which or shutil.which
@@ -163,6 +168,31 @@ def _check_sandbox(
             status="WARN",
             summary=reason,
             details={"platform": active_platform, "backend": "seatbelt", "available": False},
+            warnings=[reason],
+        )
+
+    if active_platform == "win32":
+        ac_probe_fn = appcontainer_probe or probe_appcontainer_available
+        ok, detail = ac_probe_fn()
+        if ok:
+            return DoctorCheck(
+                id="sandbox",
+                name="OS Sandbox Readiness",
+                status="PASS",
+                summary="Windows AppContainer process sandboxing is available.",
+                details={"platform": active_platform, "backend": "appcontainer", "available": True},
+            )
+        reason = (
+            f"Windows AppContainer probe failed ({detail})."
+            if detail
+            else "Windows AppContainer probe failed."
+        )
+        return DoctorCheck(
+            id="sandbox",
+            name="OS Sandbox Readiness",
+            status="WARN",
+            summary=reason,
+            details={"platform": active_platform, "backend": "appcontainer", "available": False},
             warnings=[reason],
         )
 

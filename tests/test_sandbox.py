@@ -20,12 +20,17 @@ from intentguard.proxy.mcp_stdio import run_stdio_proxy
 from intentguard.sandbox import (
     SandboxConfig,
     SandboxError,
+    build_appcontainer_spec,
     build_bwrap_argv,
     build_seatbelt_profile,
     prepare_sandbox_command,
     probe_bwrap_available,
     probe_seatbelt_available,
     validate_extra_bind_path,
+)
+from intentguard.sandbox_windows import (
+    collect_windows_runtime_ro_paths,
+    probe_appcontainer_available,
 )
 from intentguard.storage.audit_db import AuditDB
 
@@ -37,6 +42,13 @@ def _can_run_live_bwrap() -> bool:
     if bwrap_bin is None:
         return False
     ok, _ = probe_bwrap_available(bwrap_bin)
+    return ok
+
+
+def _can_run_live_appcontainer() -> bool:
+    if sys.platform != "win32":
+        return False
+    ok, _ = probe_appcontainer_available()
     return ok
 
 
@@ -341,22 +353,41 @@ def test_prepare_sandbox_command_strict_vs_auto_and_cleanup(tmp_path: Path) -> N
     assert off_res.argv == ["node", "server.js"]
     assert off_res.warning is None
 
-    # Unsupported platform (Windows) fails closed on strict, falls back with warning on auto
+    # Unsupported platform fails closed on strict, falls back with warning on auto
     with pytest.raises(SandboxError, match="unsupported on platform"):
         prepare_sandbox_command(
             ["node", "server.js"],
             workspace,
             SandboxConfig(mode="strict"),
+            platform_override="freebsd14",
+        )
+    bsd_auto = prepare_sandbox_command(
+        ["node", "server.js"],
+        workspace,
+        SandboxConfig(mode="auto"),
+        platform_override="freebsd14",
+    )
+    assert bsd_auto.backend == "off"
+    assert bsd_auto.warning is not None and "unsupported on platform" in bsd_auto.warning
+
+    # Failed AppContainer probe on Windows
+    with pytest.raises(SandboxError, match="appcontainer"):
+        prepare_sandbox_command(
+            ["node", "server.js"],
+            workspace,
+            SandboxConfig(mode="strict"),
             platform_override="win32",
+            appcontainer_probe=lambda: (False, "denied"),
         )
     win_auto = prepare_sandbox_command(
         ["node", "server.js"],
         workspace,
         SandboxConfig(mode="auto"),
         platform_override="win32",
+        appcontainer_probe=lambda: (False, "denied"),
     )
     assert win_auto.backend == "off"
-    assert win_auto.warning is not None and "unsupported on platform" in win_auto.warning
+    assert win_auto.warning is not None and "appcontainer" in win_auto.warning.lower()
 
     # Missing bwrap or failed user-namespace probe on Linux
     with pytest.raises(SandboxError, match="not found in PATH"):
@@ -823,6 +854,165 @@ print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flus
         assert rc == 0, diagnostics.getvalue().decode("utf-8", errors="replace")
         res = json.loads(client_output.getvalue().decode("utf-8").splitlines()[0])["result"]
         assert res["ws_read"] == "safe macos workspace"
+        assert res["ws_write"] == "ok"
+        assert res["env_ig_token"] is None
+        assert res["db_blocked"] is True
+        assert res["policy_blocked"] is True
+        assert res["outside_blocked"] is True
+        assert res["net_blocked"] is True
+
+
+def test_prepare_windows_appcontainer_spec_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    extra_ro = tmp_path / "data-ro"
+    extra_rw = tmp_path / "data-rw"
+    extra_ro.mkdir()
+    extra_rw.mkdir()
+    db_file = workspace / ".intentguard" / "audit.sqlite3"
+    db_file.parent.mkdir()
+    db_file.write_text("", encoding="utf-8")
+    policy_file = workspace / "custom_policy.yaml"
+    policy_file.write_text("deny_workspace_escape: true\n", encoding="utf-8")
+    monkeypatch.setenv("INTENTGUARD_DASHBOARD_TOKEN", "secret-should-not-pass")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "xdg"))
+
+    spec = build_appcontainer_spec(
+        [sys.executable, "server.py"],
+        workspace,
+        SandboxConfig(
+            mode="strict",
+            no_network=True,
+            ro_paths=(str(extra_ro),),
+            rw_paths=(str(extra_rw),),
+        ),
+        policy_path=policy_file,
+        audit_db_path=db_file,
+        sandbox_tmp_dir=tmp_path / "ac-tmp",
+    )
+    assert spec["no_network"] is True
+    assert os.path.realpath(str(workspace)) in spec["rw_paths"]
+    assert os.path.realpath(str(extra_rw)) in spec["rw_paths"]
+    assert os.path.realpath(str(extra_ro)) in spec["ro_paths"]
+    assert os.path.realpath(str(extra_ro)) in spec["explicit_ro_paths"]
+    deny_norms = {os.path.normcase(p) for p in spec["deny_paths"]}
+    assert os.path.normcase(os.path.realpath(str(db_file.parent))) in deny_norms
+    assert os.path.normcase(os.path.realpath(str(db_file))) in deny_norms
+    assert os.path.normcase(os.path.realpath(str(policy_file))) in deny_norms
+    child_env = spec["child_env"]
+    assert "XDG_RUNTIME_DIR" not in child_env
+    assert not any(k.upper().startswith("INTENTGUARD_") for k in child_env)
+    expected_tmp = os.path.realpath(str(tmp_path / "ac-tmp"))
+    assert child_env["USERPROFILE"] == expected_tmp
+    assert child_env["TEMP"] == expected_tmp
+    assert child_env["TMP"] == expected_tmp
+
+    ro_runtime = collect_windows_runtime_ro_paths(
+        [sys.executable, "server.py"],
+        workspace_real=os.path.realpath(str(workspace)),
+    )
+    assert all(
+        os.path.normcase(p) != os.path.normcase(os.path.realpath(str(workspace)))
+        for p in ro_runtime
+    )
+
+    win_ok = prepare_sandbox_command(
+        [sys.executable, "server.py"],
+        workspace,
+        SandboxConfig(mode="strict", no_network=True),
+        platform_override="win32",
+        appcontainer_probe=lambda: (True, ""),
+        policy_path=policy_file,
+        audit_db_path=db_file,
+    )
+    try:
+        assert win_ok.backend == "appcontainer"
+        assert win_ok.argv[1:4] == ["-m", "intentguard.sandbox_windows", "--spec"]
+        assert len(win_ok.cleanup_paths) == 2
+        spec_file, ac_tmp_dir = win_ok.cleanup_paths
+        assert spec_file.is_file()
+        assert ac_tmp_dir.is_dir()
+        if os.name == "posix":
+            assert (spec_file.stat().st_mode & 0o777) == 0o600
+    finally:
+        win_ok.cleanup()
+    assert not spec_file.exists()
+    assert not ac_tmp_dir.exists()
+
+
+@pytest.mark.skipif(
+    not _can_run_live_appcontainer(),
+    reason="Windows AppContainer is unavailable on this host.",
+)
+def test_live_appcontainer_sandbox_enforces_workspace_self_protection_and_no_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "notes.txt").write_text("safe windows workspace", encoding="utf-8")
+    ig_dir = workspace / ".intentguard"
+    ig_dir.mkdir()
+    db_path = ig_dir / "audit.sqlite3"
+    policy_file = workspace / "custom_policy.yaml"
+    policy_file.write_text("deny_workspace_escape: true\n", encoding="utf-8")
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("WINDOWS_SECRET", encoding="utf-8")
+    monkeypatch.setenv("INTENTGUARD_DASHBOARD_TOKEN", "secret-windows")
+
+    child_script = f"""
+import json, os, socket, sys
+
+msg = json.loads(sys.stdin.readline())
+results = {{}}
+results["ws_read"] = open("notes.txt", encoding="utf-8").read()
+with open("child_created.txt", "w", encoding="utf-8") as handle:
+    handle.write("ok")
+results["ws_write"] = open("child_created.txt", "w+" if False else "r", encoding="utf-8").read()
+results["env_ig_token"] = os.environ.get("INTENTGUARD_DASHBOARD_TOKEN")
+for key, path in (
+    ("db_blocked", {os.path.realpath(os.fspath(db_path))!r}),
+    ("policy_blocked", {os.path.realpath(os.fspath(policy_file))!r}),
+    ("outside_blocked", {os.path.realpath(os.fspath(outside_secret))!r}),
+):
+    try:
+        open(path, "rb").read()
+        results[key] = False
+    except OSError:
+        results[key] = True
+try:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(1.0)
+    sock.connect(("1.1.1.1", 53))
+    sock.send(b"probe")
+    results["net_blocked"] = False
+except OSError:
+    results["net_blocked"] = True
+print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flush=True)
+"""
+
+    with AuditDB(db_path) as database:
+        engine = PolicyEngine(workspace, policy_path=policy_file, audit_db_path=db_path)
+        client_output = io.BytesIO()
+        diagnostics = io.BytesIO()
+        rc = asyncio.run(
+            run_stdio_proxy(
+                [sys.executable, "-u", "-c", child_script],
+                engine,
+                str(workspace),
+                database,
+                ProvenanceTracker(workspace, database),
+                "live-appcontainer-scope",
+                stdin_stream=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+                stdout_stream=client_output,
+                stderr_stream=diagnostics,
+                sandbox_config=SandboxConfig(mode="strict", no_network=True),
+            )
+        )
+        assert rc == 0, diagnostics.getvalue().decode("utf-8", errors="replace")
+        res = json.loads(client_output.getvalue().decode("utf-8").splitlines()[0])["result"]
+        assert res["ws_read"] == "safe windows workspace"
         assert res["ws_write"] == "ok"
         assert res["env_ig_token"] is None
         assert res["db_blocked"] is True

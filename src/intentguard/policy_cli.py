@@ -21,6 +21,8 @@ from intentguard.engine.policy_engine import (
     resolve_policy_path,
 )
 from intentguard.engine.state import TaintState
+from intentguard.proxy.mcp_helpers import operation_for_tool
+from intentguard.storage.audit_db import AuditDB
 
 _OVERLY_BROAD_SENSITIVE_PATTERNS = frozenset(
     {
@@ -215,11 +217,18 @@ def run_policy_check(
     return 0
 
 
-def explain_policy_decision(
+_MAX_REPLAY_EVENTS = 10000
+_SEVERITY_RANK = {
+    Decision.ALLOW.value: 0,
+    Decision.ASK_USER.value: 1,
+    Decision.DENY.value: 2,
+}
+
+
+def _evaluate_engine_request(
+    engine: PolicyEngine,
     *,
-    workspace: Path,
-    policy_path: Path | None,
-    profile: str | None = None,
+    scope: str,
     tool_name: str,
     action: str = "tool_call",
     args: dict[str, Any] | None = None,
@@ -229,10 +238,7 @@ def explain_policy_decision(
     server_name: str | None = None,
     annotations: dict[str, Any] | None = None,
 ) -> dict[str, object]:
-    """Evaluate a dry-run policy request without starting servers or writing to AuditDB."""
-    config, _ = load_policy_config(policy_path, profile=profile)
-    engine = PolicyEngine(workspace, config=config)
-    scope = "policy-explain"
+    """Evaluate one simulated request against an existing PolicyEngine instance."""
     try:
         taint_state = TaintState[state]
     except KeyError as error:
@@ -240,11 +246,11 @@ def explain_policy_decision(
 
     if taint_state == TaintState.UNTRUSTED_INPUT:
         engine.state.mark_untrusted(
-            scope, "Simulated UNTRUSTED_INPUT state for dry-run policy explain."
+            scope, "Simulated UNTRUSTED_INPUT state for dry-run policy evaluation."
         )
     elif taint_state == TaintState.SECRET_TAINT:
         engine.state.mark_secret(
-            scope, "Simulated SECRET_TAINT state for dry-run policy explain."
+            scope, "Simulated SECRET_TAINT state for dry-run policy evaluation."
         )
 
     extracted_paths: list[str] = []
@@ -313,6 +319,37 @@ def explain_policy_decision(
     return result
 
 
+def explain_policy_decision(
+    *,
+    workspace: Path,
+    policy_path: Path | None,
+    profile: str | None = None,
+    tool_name: str,
+    action: str = "tool_call",
+    args: dict[str, Any] | None = None,
+    path: str | None = None,
+    command: str | None = None,
+    state: str = "CLEAN",
+    server_name: str | None = None,
+    annotations: dict[str, Any] | None = None,
+) -> dict[str, object]:
+    """Evaluate a dry-run policy request without starting servers or writing to AuditDB."""
+    config, _ = load_policy_config(policy_path, profile=profile)
+    engine = PolicyEngine(workspace, config=config)
+    return _evaluate_engine_request(
+        engine,
+        scope="policy-explain",
+        tool_name=tool_name,
+        action=action,
+        args=args,
+        path=path,
+        command=command,
+        state=state,
+        server_name=server_name,
+        annotations=annotations,
+    )
+
+
 def _parse_json_object(raw: str | None, flag_name: str) -> dict[str, Any] | None:
     if raw is None:
         return None
@@ -378,4 +415,264 @@ def run_policy_explain(
         print(f"Rule: {result['matched_rule']}")
     if result["metadata"] is not None:
         print(f"Metadata: {json.dumps(result['metadata'], ensure_ascii=False)}")
+    return 0
+
+
+def _normalize_baseline_decision(raw: object) -> str:
+    text = str(raw or "").strip().upper()
+    if text in {"ALLOW", "ALLOW_ONCE", "DECLASSIFIED"}:
+        return Decision.ALLOW.value
+    if text in {"DENY", "DENIED", "TOOL_SCHEMA_DRIFT_DENIED"}:
+        return Decision.DENY.value
+    return Decision.ASK_USER.value
+
+
+def _load_replay_events_from_db(
+    database_path: Path, *, limit: int
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    with AuditDB(database_path, read_only=True) as database:
+        for row in database.recent_approval_events(limit=limit):
+            raw_args = row.get("arguments_json")
+            parsed_args: dict[str, Any] = {}
+            if isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                except json.JSONDecodeError:
+                    parsed_args = {}
+            tool_name = str(row.get("tool_name") or "tool")
+            events.append(
+                {
+                    "tool_name": tool_name,
+                    "action": operation_for_tool(tool_name, parsed_args),
+                    "args": parsed_args,
+                    "path": None,
+                    "command": None,
+                    "state": str(row.get("taint_state") or "CLEAN"),
+                    "server_name": (
+                        str(row["server_name"])
+                        if row.get("server_name") is not None
+                        else None
+                    ),
+                    "annotations": None,
+                    "decision": row.get("decision"),
+                }
+            )
+    return events
+
+
+def _load_replay_events_from_jsonl(
+    input_path: Path, *, limit: int
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    with input_path.open("r", encoding="utf-8") as handle:
+        for lineno, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                loaded = json.loads(stripped)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid JSON in {input_path} line {lineno}: {error}"
+                ) from error
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"Replay trace entry in {input_path} line {lineno} must be a JSON object."
+                )
+            tool_name = str(loaded.get("tool") or loaded.get("tool_name") or "")
+            if not tool_name:
+                raise ValueError(
+                    f"Replay trace entry in {input_path} line {lineno} is missing tool/tool_name."
+                )
+            raw_args = loaded.get("args", loaded.get("arguments"))
+            parsed_args = raw_args if isinstance(raw_args, dict) else {}
+            raw_command = loaded.get("command")
+            command = str(raw_command) if raw_command is not None else None
+            raw_action = loaded.get("action")
+            action = (
+                str(raw_action)
+                if raw_action is not None
+                else ("shell" if command is not None else operation_for_tool(tool_name, parsed_args))
+            )
+            raw_path = loaded.get("path")
+            path = str(raw_path) if raw_path is not None else None
+            raw_annotations = loaded.get("annotations")
+            annotations = raw_annotations if isinstance(raw_annotations, dict) else None
+            raw_server = loaded.get("server_name")
+            events.append(
+                {
+                    "tool_name": tool_name,
+                    "action": action,
+                    "args": parsed_args,
+                    "path": path,
+                    "command": command,
+                    "state": str(loaded.get("state") or loaded.get("taint_state") or "CLEAN"),
+                    "server_name": str(raw_server) if raw_server is not None else None,
+                    "annotations": annotations,
+                    "decision": loaded.get("decision"),
+                }
+            )
+            if len(events) >= _MAX_REPLAY_EVENTS:
+                break
+    return events[-limit:]
+
+
+def replay_policy(
+    *,
+    workspace: Path,
+    policy_path: Path | None = None,
+    profile: str | None = None,
+    baseline_policy_path: Path | None = None,
+    baseline_profile: str | None = None,
+    database_path: Path | None = None,
+    input_path: Path | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Simulate a candidate policy offline against AuditDB approval events or a JSONL trace."""
+    if limit < 1 or limit > _MAX_REPLAY_EVENTS:
+        raise ValueError(f"limit must be between 1 and {_MAX_REPLAY_EVENTS}.")
+    if database_path is None and input_path is None:
+        raise ValueError("Provide either --db or --input for policy replay.")
+
+    candidate_config, resolved_candidate = load_policy_config(
+        policy_path, profile=profile
+    )
+    candidate_engine = PolicyEngine(workspace, config=candidate_config)
+
+    baseline_engine: PolicyEngine | None = None
+    baseline_source = "recorded"
+    if baseline_policy_path is not None or baseline_profile is not None:
+        baseline_config, resolved_baseline = load_policy_config(
+            baseline_policy_path, profile=baseline_profile
+        )
+        baseline_engine = PolicyEngine(workspace, config=baseline_config)
+        baseline_source = str(resolved_baseline)
+
+    if input_path is not None:
+        events = _load_replay_events_from_jsonl(input_path, limit=limit)
+    elif database_path is not None:
+        events = _load_replay_events_from_db(database_path, limit=limit)
+    else:
+        raise ValueError("Provide either --db or --input for policy replay.")
+
+    unchanged = 0
+    newly_blocked = 0
+    newly_allowed = 0
+    diffs: list[dict[str, object]] = []
+
+    for idx, event in enumerate(events):
+        cand_res = _evaluate_engine_request(
+            candidate_engine,
+            scope=f"policy-replay-{idx}",
+            tool_name=str(event["tool_name"]),
+            action=str(event["action"]),
+            args=event["args"],
+            path=event["path"],
+            command=event["command"],
+            state=str(event["state"]),
+            server_name=event["server_name"],
+            annotations=event["annotations"],
+        )
+        cand_decision = str(cand_res["decision"])
+
+        if baseline_engine is not None:
+            base_res = _evaluate_engine_request(
+                baseline_engine,
+                scope=f"policy-replay-base-{idx}",
+                tool_name=str(event["tool_name"]),
+                action=str(event["action"]),
+                args=event["args"],
+                path=event["path"],
+                command=event["command"],
+                state=str(event["state"]),
+                server_name=event["server_name"],
+                annotations=event["annotations"],
+            )
+            base_decision = str(base_res["decision"])
+        else:
+            base_decision = _normalize_baseline_decision(event.get("decision"))
+
+        cand_rank = _SEVERITY_RANK[cand_decision]
+        base_rank = _SEVERITY_RANK[base_decision]
+        if cand_rank == base_rank:
+            unchanged += 1
+            continue
+        if cand_rank > base_rank:
+            newly_blocked += 1
+        else:
+            newly_allowed += 1
+        diffs.append(
+            {
+                "tool_name": event["tool_name"],
+                "taint_state": event["state"],
+                "baseline_decision": base_decision,
+                "candidate_decision": cand_decision,
+                "candidate_reason": cand_res["reason"],
+                "server_name": event["server_name"],
+            }
+        )
+
+    return {
+        "policy_path": str(resolved_candidate),
+        "baseline_source": baseline_source,
+        "total": len(events),
+        "unchanged": unchanged,
+        "newly_blocked": newly_blocked,
+        "newly_allowed": newly_allowed,
+        "diffs": diffs,
+    }
+
+
+def run_policy_replay(
+    *,
+    workspace: Path,
+    policy_path: Path | None = None,
+    profile: str | None = None,
+    baseline_policy_path: Path | None = None,
+    baseline_profile: str | None = None,
+    database_path: Path | None = None,
+    input_path: Path | None = None,
+    limit: int = 200,
+    as_json: bool = False,
+) -> int:
+    """Execute `intentguard policy replay` strictly read-only."""
+    try:
+        report = replay_policy(
+            workspace=workspace,
+            policy_path=policy_path,
+            profile=profile,
+            baseline_policy_path=baseline_policy_path,
+            baseline_profile=baseline_profile,
+            database_path=database_path,
+            input_path=input_path,
+            limit=limit,
+        )
+    except ValidationError as error:
+        print(_format_validation_error(error), file=sys.stderr)
+        return 1
+    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as error:
+        print(f"Policy replay failed: {error}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Policy: {report['policy_path']}")
+    print(f"Baseline: {report['baseline_source']}")
+    print(
+        f"Replayed {report['total']} event(s): "
+        f"unchanged={report['unchanged']}, "
+        f"newly_blocked={report['newly_blocked']}, "
+        f"newly_allowed={report['newly_allowed']}"
+    )
+    for item in report["diffs"][:50]:
+        server_note = f" server={item['server_name']}" if item.get("server_name") else ""
+        print(
+            f"  - {item['tool_name']} [{item['taint_state']}{server_note}]: "
+            f"{item['baseline_decision']} -> {item['candidate_decision']} ({item['candidate_reason']})"
+        )
     return 0

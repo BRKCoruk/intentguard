@@ -45,6 +45,7 @@ from intentguard.hitl.decision_brief import (
     _is_external_host,  # noqa: F401
     build_decision_brief,
 )
+from intentguard.hitl.notifier import DesktopNotifier
 from intentguard.runtime_paths import (
     dashboard_proxy_token_path,
     dashboard_token_path,
@@ -225,6 +226,7 @@ class DashboardHub:
         *,
         jsonl_sink_path: str | Path | None = None,
         telemetry: TelemetryRecorder | None = None,
+        notify: bool = False,
     ) -> None:
         self.database_path = Path(database_path)
         self.jsonl_sink_path = (
@@ -245,6 +247,8 @@ class DashboardHub:
             telemetry if telemetry is not None else NOOP_TELEMETRY
         )
         self._telemetry_enabled: bool = bool(self.telemetry.enabled)
+        self.notifier = DesktopNotifier(enabled=notify)
+        self._notify_tasks: set[asyncio.Task[object]] = set()
         if str(self.database_path) != ":memory:" and not self.database_path.is_symlink():
             with AuditDB(
                 self.database_path, jsonl_sink_path=self.jsonl_sink_path
@@ -481,6 +485,23 @@ class DashboardHub:
             if item["approval_id"] == submission.approval_id
         )
         await self.publish_event({"type": "approval_requested", **enriched})
+        if self.notifier.enabled:
+            brief = enriched.get("decision_brief")
+            risk_level = (
+                str(brief.get("risk_level") or "MEDIUM")
+                if isinstance(brief, dict)
+                else "MEDIUM"
+            )
+            notify_task: asyncio.Task[object] = asyncio.create_task(
+                self.notifier.notify_approval(
+                    tool_name=submission.tool_name,
+                    risk_level=risk_level,
+                    reason=submission.reason,
+                    dashboard_url=f"http://127.0.0.1:{self.port}",
+                )
+            )
+            self._notify_tasks.add(notify_task)
+            notify_task.add_done_callback(self._notify_tasks.discard)
         return True
 
     async def resolve_approval(
@@ -1105,6 +1126,7 @@ class DashboardServer:
         *,
         jsonl_sink_path: str | Path | None = None,
         telemetry: TelemetryRecorder | None = None,
+        notify: bool = False,
     ) -> None:
         if not 0 < port < 65536:
             raise ValueError("Dashboard port must be between 1 and 65535.")
@@ -1116,6 +1138,7 @@ class DashboardServer:
             port,
             jsonl_sink_path=jsonl_sink_path,
             telemetry=telemetry,
+            notify=notify,
         )
         config = uvicorn.Config(
             create_dashboard_app(self.hub),
@@ -1313,6 +1336,7 @@ async def acquire_dashboard(
     record_audit: bool = False,
     jsonl_sink_path: str | Path | None = None,
     telemetry: TelemetryRecorder | None = None,
+    notify: bool = False,
 ) -> DashboardConnection:
     """Acquire an owned dashboard server on 127.0.0.1 or attach to a verified existing one."""
     if not 0 < port < 65536:
@@ -1339,6 +1363,7 @@ async def acquire_dashboard(
         token_path=token_path,
         jsonl_sink_path=jsonl_sink_path,
         telemetry=telemetry,
+        notify=notify,
     )
     try:
         await server.start()

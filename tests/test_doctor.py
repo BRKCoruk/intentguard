@@ -147,9 +147,23 @@ def test_doctor_sandbox_checks_across_platforms() -> None:
     )
     assert mac_missing.status == "WARN"
 
-    win = _check_sandbox(platform_override="win32")
-    assert win.status == "WARN"
-    assert "unsupported" in win.summary.lower()
+    win_ok = _check_sandbox(
+        platform_override="win32",
+        appcontainer_probe=lambda: (True, ""),
+    )
+    assert win_ok.status == "PASS"
+    assert win_ok.details["backend"] == "appcontainer"
+
+    win_fail = _check_sandbox(
+        platform_override="win32",
+        appcontainer_probe=lambda: (False, "access denied"),
+    )
+    assert win_fail.status == "WARN"
+    assert "access denied" in win_fail.summary.lower()
+
+    unsupported = _check_sandbox(platform_override="freebsd14")
+    assert unsupported.status == "WARN"
+    assert "unsupported" in unsupported.summary.lower()
 
 
 def test_doctor_policy_profiles_and_validation_failures(

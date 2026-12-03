@@ -28,6 +28,7 @@ from intentguard.engine.policy_engine import PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.proxy.http_streamable import create_http_proxy_app
 from intentguard.sandbox import probe_bwrap_available
+from intentguard.sandbox_windows import probe_appcontainer_available
 from intentguard.storage.audit_db import AuditDB
 
 
@@ -87,6 +88,13 @@ def _can_run_live_bwrap() -> bool:
     if bwrap_bin is None:
         return False
     ok, _ = probe_bwrap_available(bwrap_bin)
+    return ok
+
+
+def _can_run_live_appcontainer() -> bool:
+    if sys.platform != "win32":
+        return False
+    ok, _ = probe_appcontainer_available()
     return ok
 
 
@@ -635,6 +643,102 @@ async def test_e2e_stdio_live_bwrap_sandbox_auto() -> None:
                 },
             )
             assert inside_read["result"]["content"][0]["text"] == "inside workspace ok\n"
+
+            probe_resp = await _rpc_exchange(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sandbox_probe",
+                        "arguments": {"mode": "isolation"},
+                    },
+                },
+            )
+            probe_data = json.loads(probe_resp["result"]["content"][0]["text"])
+            assert probe_data["outside_blocked"] is True
+            assert probe_data["db_blocked"] is True
+            assert probe_data["token_present"] is False
+
+            rc = await _close_and_wait(proc)
+            assert rc == 0
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+
+@pytest.mark.skipif(
+    not _can_run_live_appcontainer(),
+    reason="Windows AppContainer is unavailable on this host.",
+)
+@pytest.mark.asyncio
+async def test_e2e_stdio_live_appcontainer_sandbox_auto() -> None:
+    """Real --sandbox auto wrap on Windows enforces AppContainer filesystem and token isolation."""
+    with _clean_workspace_dir("ig-e2e-appcontainer-") as base_dir:
+        ws = base_dir / "ws"
+        ws.mkdir()
+        (ws / "hello.txt").write_text("inside windows workspace ok\n", encoding="utf-8")
+        outside_sentinel = base_dir / "outside_sentinel.txt"
+        outside_sentinel.write_text("OUTSIDE_WIN_SECRET_DO_NOT_READ\n", encoding="utf-8")
+        server_script = ws / "_e2e_mcp_server.py"
+        server_script.write_text(_STDIO_MCP_SERVER_SCRIPT, encoding="utf-8")
+        db_path = base_dir / "host_db" / "audit.sqlite3"
+        db_path.parent.mkdir()
+
+        env = dict(os.environ)
+        env["INTENTGUARD_DASHBOARD_TOKEN"] = "e2e-win-dashboard-token"
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "intentguard.cli",
+            "wrap",
+            "--workspace",
+            str(ws),
+            "--db",
+            str(db_path),
+            "--sandbox",
+            "auto",
+            "--sandbox-no-network",
+            "--server-name",
+            "e2e-appcontainer",
+            "--",
+            sys.executable,
+            "-u",
+            str(server_script),
+            cwd=ws,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **_detached_subprocess_kwargs(),
+        )
+        try:
+            await _rpc_exchange(
+                proc,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            )
+            await _rpc_notify(
+                proc,
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            )
+            await _rpc_exchange(
+                proc,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+
+            inside_read = await _rpc_exchange(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "read_file", "arguments": {"path": "hello.txt"}},
+                },
+            )
+            assert inside_read["result"]["content"][0]["text"] == "inside windows workspace ok\n"
 
             probe_resp = await _rpc_exchange(
                 proc,

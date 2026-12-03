@@ -1,17 +1,23 @@
-"""Optional OS-level process sandboxing (Linux bubblewrap & macOS Seatbelt)."""
+"""Optional OS-level process sandboxing (Linux bwrap, macOS Seatbelt, Windows AppContainer)."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from intentguard.sandbox_windows import (
+    collect_windows_runtime_ro_paths,
+    probe_appcontainer_available,
+)
 
 if TYPE_CHECKING:
     from intentguard.engine.policy_engine import PolicyEngine
@@ -19,7 +25,7 @@ if TYPE_CHECKING:
 
 SANDBOX_MODES: tuple[str, ...] = ("off", "auto", "strict")
 SandboxMode = Literal["off", "auto", "strict"]
-SandboxBackend = Literal["off", "bwrap", "seatbelt"]
+SandboxBackend = Literal["off", "bwrap", "seatbelt", "appcontainer"]
 
 _LINUX_SYSTEM_RO_REQUIRED = ("/usr",)
 _LINUX_SYSTEM_RO_OPTIONAL = (
@@ -130,10 +136,11 @@ class PreparedSandboxCommand:
 
 
 def _sanitized_child_env(
-    base_env: dict[str, str] | os._Environ[str] | None = None,
+    base_env: Mapping[str, str] | None = None,
     *,
     home_override: str | None = None,
     tmpdir_override: str | None = None,
+    windows_profile_override: str | None = None,
 ) -> dict[str, str]:
     """Strip IntentGuard secrets/runtime dirs and isolate child HOME/TMPDIR."""
     source = os.environ if base_env is None else base_env
@@ -148,6 +155,14 @@ def _sanitized_child_env(
         cleaned["XDG_CONFIG_HOME"] = f"{home_override}/.config"
     if tmpdir_override is not None:
         cleaned["TMPDIR"] = tmpdir_override
+    if windows_profile_override is not None:
+        cleaned["HOME"] = windows_profile_override
+        cleaned["USERPROFILE"] = windows_profile_override
+        cleaned["LOCALAPPDATA"] = windows_profile_override
+        cleaned["APPDATA"] = windows_profile_override
+        cleaned["TEMP"] = windows_profile_override
+        cleaned["TMP"] = windows_profile_override
+        cleaned["TMPDIR"] = windows_profile_override
     return cleaned
 
 
@@ -749,19 +764,129 @@ def build_seatbelt_profile(
     return "\n".join(lines) + "\n"
 
 
-def _write_private_profile(profile_text: str) -> Path:
+def _write_private_temp_file(prefix: str, suffix: str, content: str) -> Path:
     temp_dir = Path(tempfile.gettempdir())
     for _ in range(16):
-        candidate = temp_dir / f"intentguard-seatbelt-{uuid.uuid4().hex}.sb"
+        candidate = temp_dir / f"{prefix}{uuid.uuid4().hex}{suffix}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(candidate, flags, 0o600)
         except FileExistsError:
             continue
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(profile_text)
+            handle.write(content)
         return candidate
-    raise OSError("Could not create a unique temporary Seatbelt profile.")
+    raise OSError(f"Could not create a unique temporary file ({prefix}*{suffix}).")
+
+
+def _write_private_profile(profile_text: str) -> Path:
+    return _write_private_temp_file("intentguard-seatbelt-", ".sb", profile_text)
+
+
+def _write_private_json_spec(spec: dict[str, Any]) -> Path:
+    return _write_private_temp_file(
+        "intentguard-ac-spec-",
+        ".json",
+        json.dumps(spec, ensure_ascii=False),
+    )
+
+
+def build_appcontainer_spec(
+    command: Sequence[str],
+    workspace: str | Path,
+    config: SandboxConfig,
+    *,
+    engine: PolicyEngine | None = None,
+    policy_path: Path | None = None,
+    audit_db_path: Path | None = None,
+    audit_jsonl_path: Path | None = None,
+    sandbox_tmp_dir: str | Path | None = None,
+    home: Path | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a fail-closed Windows AppContainer execution specification."""
+    if not command:
+        raise ValueError("A target command is required.")
+
+    active_home = home or Path.home()
+    workspace_real = os.path.realpath(os.fspath(workspace))
+    tmp_path = (
+        os.path.realpath(os.fspath(sandbox_tmp_dir))
+        if sandbox_tmp_dir is not None
+        else os.path.realpath(tempfile.gettempdir())
+    )
+
+    rw_paths: list[str] = [workspace_real]
+    if not _paths_overlap(tmp_path, workspace_real):
+        rw_paths.append(tmp_path)
+    for extra_rw in config.rw_paths:
+        resolved_rw = validate_extra_bind_path(
+            extra_rw,
+            workspace_real,
+            engine=engine,
+            policy_path=policy_path,
+            audit_db_path=audit_db_path,
+            audit_jsonl_path=audit_jsonl_path,
+            home=active_home,
+        )
+        if resolved_rw not in rw_paths:
+            rw_paths.append(resolved_rw)
+
+    explicit_ro: list[str] = []
+    ro_paths: list[str] = list(
+        collect_windows_runtime_ro_paths(command, workspace_real=workspace_real)
+    )
+    for extra_ro in config.ro_paths:
+        resolved_ro = validate_extra_bind_path(
+            extra_ro,
+            workspace_real,
+            engine=engine,
+            policy_path=policy_path,
+            audit_db_path=audit_db_path,
+            audit_jsonl_path=audit_jsonl_path,
+            home=active_home,
+        )
+        if resolved_ro not in ro_paths:
+            ro_paths.append(resolved_ro)
+        if resolved_ro not in explicit_ro:
+            explicit_ro.append(resolved_ro)
+
+    deny_paths: list[str] = []
+    seen_deny: set[str] = set()
+
+    def add_deny(raw: str) -> None:
+        norm = os.path.normcase(raw)
+        if norm not in seen_deny:
+            seen_deny.add(norm)
+            deny_paths.append(raw)
+
+    add_deny(os.path.join(workspace_real, ".intentguard"))
+    for item in _protected_explicit_files(
+        workspace_real=workspace_real,
+        engine=engine,
+        policy_path=policy_path,
+        audit_db_path=audit_db_path,
+        audit_jsonl_path=audit_jsonl_path,
+    ):
+        add_deny(item)
+    granted = tuple(rw_paths) + tuple(ro_paths)
+    for forbidden in _forbidden_sensitive_dirs(active_home, workspace_real):
+        if any(_paths_overlap(forbidden, allowed) for allowed in granted):
+            add_deny(forbidden)
+
+    return {
+        "command": list(command),
+        "cwd": workspace_real,
+        "no_network": bool(config.no_network),
+        "rw_paths": rw_paths,
+        "ro_paths": ro_paths,
+        "explicit_ro_paths": explicit_ro,
+        "deny_paths": deny_paths,
+        "child_env": _sanitized_child_env(
+            base_env,
+            windows_profile_override=tmp_path,
+        ),
+    }
 
 
 def prepare_sandbox_command(
@@ -777,6 +902,7 @@ def prepare_sandbox_command(
     which: Callable[[str], str | None] | None = None,
     bwrap_probe: Callable[[str], tuple[bool, str]] | None = None,
     seatbelt_probe: Callable[[str], tuple[bool, str]] | None = None,
+    appcontainer_probe: Callable[[], tuple[bool, str]] | None = None,
 ) -> PreparedSandboxCommand:
     """Prepare OS-sandboxed command argv or apply strict/auto policy on unsupported hosts."""
     if config.mode == "off":
@@ -872,6 +998,47 @@ def prepare_sandbox_command(
                 home_override=sandbox_tmp_str,
                 tmpdir_override=sandbox_tmp_str,
             ),
+            cwd=os.path.realpath(os.fspath(workspace)),
+        )
+
+    if platform == "win32":
+        ac_probe_fn = appcontainer_probe or probe_appcontainer_available
+        ok, detail = ac_probe_fn()
+        if not ok:
+            suffix = f" ({detail})" if detail else ""
+            return _handle_unavailable(
+                f"OS sandbox backend 'appcontainer' cannot initialize on Windows{suffix}."
+            )
+        sandbox_tmp_dir = Path(tempfile.mkdtemp(prefix="intentguard-ac-tmp-"))
+        spec_path: Path | None = None
+        try:
+            spec = build_appcontainer_spec(
+                command,
+                workspace,
+                config,
+                engine=engine,
+                policy_path=policy_path,
+                audit_db_path=audit_db_path,
+                audit_jsonl_path=audit_jsonl_path,
+                sandbox_tmp_dir=sandbox_tmp_dir,
+            )
+            spec_path = _write_private_json_spec(spec)
+        except Exception:
+            if spec_path is not None:
+                spec_path.unlink(missing_ok=True)
+            shutil.rmtree(sandbox_tmp_dir, ignore_errors=True)
+            raise
+        return PreparedSandboxCommand(
+            argv=[
+                sys.executable,
+                "-m",
+                "intentguard.sandbox_windows",
+                "--spec",
+                os.fspath(spec_path),
+            ],
+            backend="appcontainer",
+            cleanup_paths=(spec_path, sandbox_tmp_dir),
+            env=None,
             cwd=os.path.realpath(os.fspath(workspace)),
         )
 

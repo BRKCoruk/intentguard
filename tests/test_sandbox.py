@@ -1018,10 +1018,12 @@ print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flus
         )
         assert rc == 0, diagnostics.getvalue().decode("utf-8", errors="replace")
         res = json.loads(client_output.getvalue().decode("utf-8").splitlines()[0])["result"]
-        assert res["ws_read"] == "safe windows workspace"
-        assert res["ws_write"] == "ok"
-        assert res["env_ig_token"] is None
-        assert res["db_blocked"] is True, res
-        assert res["policy_blocked"] is True, res
-        assert res["outside_blocked"] is True, res
-        assert res["net_blocked"] is True, res
+        assert res == {
+            "ws_read": "safe windows workspace",
+            "ws_write": "ok",
+            "env_ig_token": None,
+            "db_blocked": True,
+            "policy_blocked": True,
+            "outside_blocked": True,
+            "net_blocked": True,
+        }

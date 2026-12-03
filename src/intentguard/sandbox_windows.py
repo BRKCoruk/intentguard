@@ -18,6 +18,9 @@ _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 # Win32 constants
 _SE_FILE_OBJECT = 1
 _DACL_SECURITY_INFORMATION = 0x00000004
+_UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_SE_DACL_PROTECTED = 0x1000
 _GRANT_ACCESS = 1
 _DENY_ACCESS = 3
 _REVOKE_ACCESS = 4
@@ -32,6 +35,9 @@ _ACL_SIZE_INFORMATION_CLASS = 2
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _ACCESS_DENIED_ACE_TYPE = 1
 _MAXDWORD = 0xFFFFFFFF
+
+_SID_ALL_APPLICATION_PACKAGES = "S-1-15-2-1"
+_SID_ALL_RESTRICTED_APPLICATION_PACKAGES = "S-1-15-2-2"
 
 _FILE_GENERIC_READ_EXECUTE = 0x001200A9
 _FILE_ALL_ACCESS = 0x001F01FF
@@ -248,6 +254,13 @@ def _load_win32_libs() -> tuple[Any, Any, Any]:
 
     advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     advapi32.EqualSid.restype = ctypes.c_int
+
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.GetSecurityDescriptorControl.restype = ctypes.c_int
 
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
@@ -479,6 +492,165 @@ def _set_sid_acl(
             kernel32.LocalFree(p_sd.value)
 
 
+def _build_acl_from_ace_bytes(
+    advapi32: Any,
+    aces: list[bytes],
+    *,
+    extra_bytes: int = 0,
+) -> tuple[ctypes.Array[ctypes.c_byte], ctypes.c_void_p] | None:
+    """Allocate and initialize an ACL buffer containing the supplied raw ACE blobs."""
+    raw_acl_size = 8 + sum(len(ace) for ace in aces) + extra_bytes + 64
+    new_acl_size = (raw_acl_size + 3) & ~3
+    acl_buf = (ctypes.c_byte * new_acl_size)()
+    acl_ptr = ctypes.cast(acl_buf, ctypes.c_void_p)
+    if not advapi32.InitializeAcl(acl_ptr, new_acl_size, _ACL_REVISION):
+        return None
+    for ace_blob in aces:
+        ace_buf = ctypes.create_string_buffer(ace_blob, len(ace_blob))
+        if not advapi32.AddAce(
+            acl_ptr,
+            _ACL_REVISION,
+            _MAXDWORD,
+            ctypes.cast(ace_buf, ctypes.c_void_p),
+            len(ace_blob),
+        ):
+            return None
+    return acl_buf, acl_ptr
+
+
+def _protect_deny_path_acl(
+    advapi32: Any,
+    kernel32: Any,
+    path_str: str,
+    appcontainer_sid_ptr: int,
+    blocked_sids: tuple[int, ...],
+) -> tuple[int, bool, list[bytes]]:
+    """Break DACL inheritance on path_str and strip AppContainer ACEs.
+
+    Returns `(win32_error, was_protected, original_explicit_aces)` so the caller
+    can restore the exact pre-existing protection flag and explicit ACEs on exit.
+    """
+    p_old_dacl = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+    try:
+        err = advapi32.GetNamedSecurityInfoW(
+            path_str,
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            ctypes.byref(p_old_dacl),
+            None,
+            ctypes.byref(p_sd),
+        )
+        if err != 0:
+            return int(err), False, []
+
+        control = ctypes.c_uint16(0)
+        revision = ctypes.c_uint32(0)
+        if not advapi32.GetSecurityDescriptorControl(
+            p_sd.value, ctypes.byref(control), ctypes.byref(revision)
+        ):
+            return _win32_last_error(), False, []
+        was_protected = bool(control.value & _SE_DACL_PROTECTED)
+
+        original_explicit_aces: list[bytes] = []
+        kept_denies: list[bytes] = []
+        kept_others: list[bytes] = []
+        if p_old_dacl.value:
+            acl_info = _AclSizeInformation()
+            if not advapi32.GetAclInformation(
+                p_old_dacl.value,
+                ctypes.byref(acl_info),
+                ctypes.sizeof(acl_info),
+                _ACL_SIZE_INFORMATION_CLASS,
+            ):
+                return _win32_last_error(), was_protected, []
+
+            for idx in range(acl_info.AceCount):
+                ace_ptr = ctypes.c_void_p()
+                if not advapi32.GetAce(p_old_dacl.value, idx, ctypes.byref(ace_ptr)):
+                    return _win32_last_error(), was_protected, []
+                ace_val = int(ace_ptr.value or 0)
+                header = _AceHeader.from_address(ace_val)
+                raw = bytearray(ctypes.string_at(ace_val, int(header.AceSize)))
+                is_appcontainer_ace = header.AceType in {
+                    _ACCESS_ALLOWED_ACE_TYPE,
+                    _ACCESS_DENIED_ACE_TYPE,
+                } and bool(advapi32.EqualSid(ace_val + 8, appcontainer_sid_ptr))
+                if not (header.AceFlags & _INHERITED_ACE) and not is_appcontainer_ace:
+                    original_explicit_aces.append(bytes(raw))
+
+                if header.AceType in {
+                    _ACCESS_ALLOWED_ACE_TYPE,
+                    _ACCESS_DENIED_ACE_TYPE,
+                } and any(
+                    advapi32.EqualSid(ace_val + 8, bsid) for bsid in blocked_sids
+                ):
+                    continue
+
+                raw[1] &= ~_INHERITED_ACE
+                if header.AceType == _ACCESS_DENIED_ACE_TYPE:
+                    kept_denies.append(bytes(raw))
+                else:
+                    kept_others.append(bytes(raw))
+
+        built = _build_acl_from_ace_bytes(advapi32, kept_denies + kept_others)
+        if built is None:
+            return _win32_last_error(), was_protected, original_explicit_aces
+        _acl_buf, acl_ptr = built
+
+        err = advapi32.SetNamedSecurityInfoW(
+            path_str,
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            acl_ptr,
+            None,
+        )
+        return int(err), was_protected, original_explicit_aces
+    finally:
+        if p_sd.value:
+            kernel32.LocalFree(p_sd.value)
+
+
+def _restore_deny_path_acl(
+    advapi32: Any,
+    path_str: str,
+    *,
+    was_protected: bool,
+    original_explicit_aces: list[bytes],
+) -> int:
+    """Restore original DACL inheritance and explicit ACEs on a protected deny_path."""
+    denies = [
+        ace for ace in original_explicit_aces if ace[0] == _ACCESS_DENIED_ACE_TYPE
+    ]
+    others = [
+        ace for ace in original_explicit_aces if ace[0] != _ACCESS_DENIED_ACE_TYPE
+    ]
+    built = _build_acl_from_ace_bytes(advapi32, denies + others)
+    if built is None:
+        return _win32_last_error()
+    _acl_buf, acl_ptr = built
+    sec_info = _DACL_SECURITY_INFORMATION | (
+        _PROTECTED_DACL_SECURITY_INFORMATION
+        if was_protected
+        else _UNPROTECTED_DACL_SECURITY_INFORMATION
+    )
+    return int(
+        advapi32.SetNamedSecurityInfoW(
+            path_str,
+            _SE_FILE_OBJECT,
+            sec_info,
+            None,
+            None,
+            acl_ptr,
+            None,
+        )
+    )
+
+
 def _create_unicode_env_block(env_map: dict[str, str]) -> ctypes.Array[ctypes.c_wchar]:
     entries = [f"{k}={v}" for k, v in sorted(env_map.items()) if "=" not in k]
     block = "\0".join(entries) + "\0\0"
@@ -599,6 +771,7 @@ def run_appcontainer_spec(spec_path: Path) -> int:
     appcontainer_sid = ctypes.c_void_p()
     capability_sids: list[int] = []
     acl_touched_paths: list[str] = []
+    deny_restores: list[tuple[str, bool, list[bytes]]] = []
     job_handle: int | None = None
     attr_list_initialized = False
     attr_list_buf: ctypes.Array[ctypes.c_byte] | None = None
@@ -654,22 +827,38 @@ def run_appcontainer_spec(spec_path: Path) -> int:
                     f"Failed to grant AppContainer RO ACL on {path_str!r} (Win32 error {err})."
                 )
 
+        blocked_sids: list[int] = [sid_val]
+        for well_known_sid in (
+            _SID_ALL_APPLICATION_PACKAGES,
+            _SID_ALL_RESTRICTED_APPLICATION_PACKAGES,
+        ):
+            wk_ptr = ctypes.c_void_p()
+            if not advapi32.ConvertStringSidToSidW(
+                well_known_sid, ctypes.byref(wk_ptr)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            wk_val = int(wk_ptr.value)
+            capability_sids.append(wk_val)
+            blocked_sids.append(wk_val)
+
+        seen_deny_paths: set[str] = set()
         for path_str in deny_paths:
-            if not os.path.exists(path_str):
+            norm = os.path.normcase(path_str)
+            if norm in seen_deny_paths or not os.path.exists(path_str):
                 continue
-            err = _set_sid_acl(
+            seen_deny_paths.add(norm)
+            err, was_protected, original_explicit_aces = _protect_deny_path_acl(
                 advapi32,
                 kernel32,
                 path_str,
                 sid_val,
-                access_mode=_DENY_ACCESS,
-                permissions=_FILE_ALL_ACCESS,
+                tuple(blocked_sids),
             )
             if err != 0:
                 raise OSError(
-                    f"Failed to apply AppContainer DENY ACL on {path_str!r} (Win32 error {err})."
+                    f"Failed to protect AppContainer DENY ACL on {path_str!r} (Win32 error {err})."
                 )
-            acl_touched_paths.append(path_str)
+            deny_restores.append((path_str, was_protected, original_explicit_aces))
 
         sec_caps = _SecurityCapabilities()
         sec_caps.AppContainerSid = sid_val
@@ -823,6 +1012,16 @@ def run_appcontainer_spec(spec_path: Path) -> int:
                         sid_val,
                         access_mode=_REVOKE_ACCESS,
                         permissions=0,
+                    )
+            for path_str, was_protected, original_explicit_aces in reversed(
+                deny_restores
+            ):
+                if os.path.exists(path_str):
+                    _restore_deny_path_acl(
+                        advapi32,
+                        path_str,
+                        was_protected=was_protected,
+                        original_explicit_aces=original_explicit_aces,
                     )
             advapi32.FreeSid(sid_val)
         for cap_sid in capability_sids:

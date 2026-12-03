@@ -300,9 +300,11 @@ def _check_audit_db(database_path: Path) -> DoctorCheck:
             warnings=warnings,
         )
 
-    if int(chain["legacy_rows"]) > 0:
+    legacy_rows_obj = chain["legacy_rows"]
+    legacy_rows = legacy_rows_obj if isinstance(legacy_rows_obj, int) else int(str(legacy_rows_obj))
+    if legacy_rows > 0:
         warnings.append(
-            f"Audit database contains {chain['legacy_rows']} legacy row(s) without hash-chain protection."
+            f"Audit database contains {legacy_rows} legacy row(s) without hash-chain protection."
         )
 
     status: DoctorStatus = "WARN" if warnings else "PASS"

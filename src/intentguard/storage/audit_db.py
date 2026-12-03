@@ -688,7 +688,7 @@ class AuditDB:
                 """,
                 (target_session, actor, safe_reason, committed_ts, row_id),
             )
-            reset_id = int(reset_cursor.lastrowid)
+            reset_id = int(reset_cursor.lastrowid or 0)
             self._connection.execute(
                 """
                 INSERT INTO tool_activity
@@ -1922,7 +1922,7 @@ class AuditDB:
                     prev_hash,
                 ),
             )
-            row_id = int(cursor.lastrowid)
+            row_id = int(cursor.lastrowid or 0)
             event_payload = {
                 "id": row_id,
                 "prev_hash": prev_hash,
@@ -2166,7 +2166,7 @@ class AuditDB:
         )
         self._connection.commit()
         return ProvenanceRecord(
-            int(cursor.lastrowid), timestamp, path, sha256, classification, session_id
+            int(cursor.lastrowid or 0), timestamp, path, sha256, classification, session_id
         )
 
     def has_provenance(self, path: str, sha256: str, classification: str = "untrusted") -> bool:

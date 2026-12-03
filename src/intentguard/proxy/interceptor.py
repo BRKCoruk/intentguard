@@ -2,26 +2,19 @@
 
 from __future__ import annotations
 
-import base64
 import contextlib
-import contextvars
-import fnmatch
 import hmac
-import json
 import os
 import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
-from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
-from intentguard.engine.canary import SecretMatch
 from intentguard.engine.canonicalizer import (
+    PathResolution,
     canonicalize_path,
-    extract_paths_from_arguments,
     is_sensitive_path,
     matches_path_patterns,
 )
@@ -32,16 +25,31 @@ from intentguard.engine.policy_engine import (
     expand_user_path,
 )
 from intentguard.engine.provenance import ProvenanceTracker
-from intentguard.engine.state import TaintState, TaintStateMachine
+from intentguard.engine.state import TaintState
 from intentguard.hitl.dashboard import ApprovalResult, DashboardUnavailable
 from intentguard.hitl.tty_prompt import TtyPrompt
-from intentguard.shell_guard import analyze_command, is_secret_source_command
+from intentguard.proxy import mcp_helpers
+from intentguard.proxy.mcp_helpers import (
+    _ACTIVE_INTERCEPT_TRACE,
+    ApprovalPrompt,
+    DashboardApprovalRequester,
+    PendingServerRequest,
+    PendingToolCall,
+    _InterceptTelemetryState,
+)
+from intentguard.proxy.mcp_helpers import (
+    STANDARD_ENVELOPE_KEYS as _STANDARD_ENVELOPE_KEYS,  # noqa: F401
+)
+from intentguard.proxy.mcp_helpers import (
+    STANDARD_TOOL_PARAM_KEYS as _STANDARD_TOOL_PARAM_KEYS,  # noqa: F401
+)
+from intentguard.proxy.resource_mixin import _ResourceInterceptionMixin
+from intentguard.proxy.response_mixin import _ResponseInterceptionMixin
 from intentguard.storage.audit_db import (
     AuditDB,
     AuditRecord,
     ToolPinRecord,
     approval_request_digest,
-    canonical_tool_schema,
     server_id_for_command,
     server_name_for_command,
 )
@@ -52,61 +60,7 @@ from intentguard.telemetry import (
 )
 
 
-@dataclass
-class _InterceptTelemetryState:
-    method: str = "unknown"
-    tool_name: str | None = None
-    decision: str = "ALLOW"
-    taint_state: str = "CLEAN"
-    reason_code: str = "POLICY_ALLOW"
-    schema_drift: bool = False
-    record_decision_metric: bool = True
-
-
-_ACTIVE_INTERCEPT_TRACE: contextvars.ContextVar[_InterceptTelemetryState | None] = (
-    contextvars.ContextVar("intentguard_active_intercept_trace", default=None)
-)
-
-
-class ApprovalPrompt(Protocol):
-    async def confirm(
-        self, reason: str, scope: str, state: TaintStateMachine
-    ) -> bool | str: ...
-
-
-class DashboardApprovalRequester(Protocol):
-    timeout_sec: int
-
-    async def request_approval(
-        self, payload: dict[str, object]
-    ) -> ApprovalResult | bool | str: ...
-
-
-@dataclass(frozen=True)
-class PendingToolCall:
-    kind: str
-    tool_name: str
-    arguments: dict[str, object]
-    operation: str
-    path: str | None
-    state_at_request: TaintState
-    resource_uri: str | None = None
-    paths: tuple[str, ...] = ()
-    decision: str = "ALLOW"
-    reason: str = ""
-    open_world: bool = False
-
-
-@dataclass(frozen=True)
-class PendingServerRequest:
-    method: str
-
-
-_STANDARD_ENVELOPE_KEYS = frozenset({"jsonrpc", "id", "method", "params"})
-_STANDARD_TOOL_PARAM_KEYS = frozenset({"name", "arguments"})
-
-
-class Interceptor:
+class Interceptor(_ResourceInterceptionMixin, _ResponseInterceptionMixin):
     def __init__(
         self,
         engine: PolicyEngine,
@@ -913,7 +867,7 @@ class Interceptor:
         tool_name: str,
         arguments: dict[str, object],
         paths: tuple[str, ...],
-        resolve_once: Callable[[str], object],
+        resolve_once: Callable[[str], PathResolution],
         file_read_tool: bool,
         operation: str,
         path: str | None,
@@ -978,18 +932,13 @@ class Interceptor:
                 else path
             )
         )
-        command = (
-            next(
-                (
-                    arguments[key]
-                    for key in effective_config.shell_guard.command_keys
-                    if isinstance(arguments.get(key), str)
-                ),
-                None,
-            )
-            if self.engine._is_shell_tool(tool_name, effective_config)
-            else None
-        )
+        command: str | None = None
+        if self.engine._is_shell_tool(tool_name, effective_config):
+            for key in effective_config.shell_guard.command_keys:
+                raw_cmd = arguments.get(key)
+                if isinstance(raw_cmd, str):
+                    command = raw_cmd
+                    break
         tool_annotations = self._get_tool_annotations(tool_name)
         open_world = bool(
             effective_config.tool_guard.respect_annotations
@@ -1168,7 +1117,7 @@ class Interceptor:
             "DECLASSIFY": "DECLASSIFIED",
             "APPROVE_REPIN": "APPROVE_REPIN",
             "DENY": "DENIED",
-        }.get(approval_choice, decision.value)
+        }.get(approval_choice or "", decision.value)
         if not approval_audited:
             self._record_decision(
                 self.scope,
@@ -1232,1078 +1181,15 @@ class Interceptor:
             self._record_tool_activity(tool_name, audit_decision, reason)
         return message, None
 
-    async def _handle_resource_read(
-        self, message: dict[str, object]
-    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
-        self._sync_shared_taint()
-        request_id = message.get("id")
-        params = message.get("params")
-        params = params if isinstance(params, dict) else {}
-        uri = params.get("uri")
-        if not isinstance(uri, str) or not uri:
-            reason = "resources/read requires a non-empty URI."
-            return None, await self._record_rejection(request_id, "resources/read", reason)
-        extra_envelope = self._envelope_canary_payload(message, ignore_param_keys={"uri"})
-        if extra_envelope is not None and self.engine.canaries.contains(
-            extra_envelope,
-            secret_tainted=self._is_secret_tainted(),
-            scope=self.scope,
-        ):
-            return await self._reject_outbound_canary(
-                request_id,
-                "resources/read",
-                "resources/read parameters contain a sensitive canary.",
-                drop=False,
-            )
-        if self._is_request_id_in_flight(request_id):
-            duplicate_reason = "A request with this JSON-RPC id is already pending."
-            return None, await self._record_rejection(
-                request_id, "resources/read", duplicate_reason, error_code=-32600
-            )
-        if not self._reserve_request_id(request_id):
-            return None, await self._record_rejection(
-                request_id,
-                "resources/read",
-                "Too many pending in-flight requests.",
-                error_code=-32600,
-            )
-        try:
-            return await self._handle_resource_read_reserved(
-                message, request_id, uri
-            )
-        finally:
-            self._release_reserved_request_id(request_id)
-
-    async def _handle_resource_read_reserved(
-        self,
-        message: dict[str, object],
-        request_id: object,
-        uri: str,
-    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
-
-        try:
-            parsed_uri = urlparse(uri)
-        except ValueError as error:
-            return None, await self._record_rejection(
-                request_id, "resources/read", f"Invalid resource URI: {error}"
-            )
-        scheme = parsed_uri.scheme.lower()
-        path: str | None = None
-        state_at_request = self.engine.state.get_state(self.scope)
-
-        if scheme == "file":
-            path = self._file_uri_path(uri)
-            if path is None:
-                reason = "Invalid file resource URI."
-                return None, await self._record_rejection(
-                    request_id, "resources/read", reason
-                )
-            resolution = canonicalize_path(os.path.expanduser(path), self.workspace)
-            if self.engine._is_no_access_path(resolution.canonical_path):
-                return None, await self._record_rejection(
-                    request_id,
-                    "resources/read",
-                    "Target path is restricted by no-access policy.",
-                )
-            try:
-                state_before_read = self.engine.state.get_state(self.scope)
-                self.provenance.taint_if_untrusted(path, self.scope, self.engine.state)
-            except PermissionError as error:
-                return None, await self._record_rejection(
-                    request_id, "resources/read", str(error)
-                )
-            if self.engine.state.get_state(self.scope) > state_before_read:
-                self._persist_shared_taint(
-                    TaintState.UNTRUSTED_INPUT,
-                    "resources/read",
-                    self._origin_resource_summary(path),
-                )
-            if self._matches_untrusted_path(resolution.canonical_path):
-                self.engine.state.mark_untrusted(
-                    self.scope,
-                    f"File path matches an untrusted-path policy: {resolution.canonical_path}",
-                )
-                self._persist_shared_taint(
-                    TaintState.UNTRUSTED_INPUT,
-                    "resources/read",
-                    resolution.canonical_path,
-                )
-            effective_config = self._effective_config()
-            policy_req = PolicyRequest(
-                scope=self.scope,
-                action="read_file",
-                path=path,
-                outbound={"uri": uri},
-                server_name=self.server_name,
-            )
-            decision, reason = self.engine.evaluate(policy_req)
-            sensitive_file_path = (
-                resolution.canonical_path
-                if is_sensitive_path(
-                    resolution.canonical_path,
-                    effective_config.sensitive_file_patterns,
-                    is_canonical=True,
-                )
-                else None
-            )
-        elif scheme in {"http", "https"} and parsed_uri.hostname:
-            sensitive_file_path = None
-            try:
-                _ = parsed_uri.port
-            except ValueError as error:
-                return None, await self._record_rejection(
-                    request_id, "resources/read", f"Invalid resource port: {error}"
-                )
-            if parsed_uri.username is not None or parsed_uri.password is not None:
-                reason = "Credentials in external resource URIs are not permitted."
-                return None, await self._record_rejection(
-                    request_id, "resources/read", reason
-                )
-            policy_req = PolicyRequest(
-                scope=self.scope,
-                action="resource_read",
-                tool_name="fetch",
-                outbound={"uri": uri},
-                server_name=self.server_name,
-            )
-            decision, reason = self.engine.evaluate(policy_req)
-        else:
-            reason = f"Unsupported resource URI scheme '{scheme or 'empty'}'."
-            return None, await self._record_rejection(
-                request_id, "resources/read", reason
-            )
-
-        decision, reason, audit_decision, rejection = await self._resolve_resource_decision(
-            request_id,
-            "resources/read",
-            uri,
-            decision,
-            reason,
-            sensitive_path=sensitive_file_path,
-            policy_request=policy_req,
-        )
-        if rejection is not None:
-            return None, rejection
-        if decision == Decision.DENY:
-            return None, None
-
-        if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
-            self.pending[request_id] = PendingToolCall(
-                kind="resource",
-                tool_name="resources/read",
-                arguments={},
-                operation="resource_read",
-                path=path,
-                state_at_request=state_at_request,
-                resource_uri=uri,
-                decision=audit_decision,
-                reason=reason,
-            )
-        else:
-            self._record_tool_activity(
-                "resources/read", audit_decision, reason
-            )
-        return message, None
-
-    async def _resolve_resource_decision(
-        self,
-        request_id: object,
-        method_name: str,
-        uri: str,
-        decision: Decision,
-        reason: str,
-        *,
-        sensitive_path: str | None = None,
-        policy_request: PolicyRequest | None = None,
-    ) -> tuple[Decision, str, str, dict[str, object] | None]:
-        """Resolve HITL approval (if ASK_USER), record audit, and return rejection payload on DENY."""
-        state_before_decision = self.engine.state.get_state(self.scope)
-        approval_choice: str | None = None
-        approval_audited = False
-        if decision == Decision.ASK_USER:
-            approval_choice, approval_audited = await self._request_user_approval(
-                reason, method_name, {"uri": uri}
-            )
-            if approval_choice == "ALLOW_ONCE":
-                self._sync_shared_taint()
-                if policy_request is not None:
-                    recheck_decision, recheck_reason = self.engine.evaluate(
-                        PolicyRequest(
-                            scope=policy_request.scope,
-                            action=policy_request.action,
-                            path=policy_request.path,
-                            tool_name=policy_request.tool_name,
-                            tool_annotations=policy_request.tool_annotations,
-                            outbound=policy_request.outbound,
-                            command=policy_request.command,
-                            user_approved=True,
-                            server_name=policy_request.server_name,
-                        )
-                    )
-                else:
-                    recheck_decision, recheck_reason = Decision.ALLOW, ""
-                if recheck_decision == Decision.DENY:
-                    decision = Decision.DENY
-                    approval_choice = "DENY"
-                    approval_audited = False
-                    reason = (
-                        "Approval invalidated by concurrent state escalation: "
-                        f"{recheck_reason}"
-                    )
-                else:
-                    decision = Decision.ALLOW
-                    reason = f"{reason} User approved this request once."
-            elif approval_choice == "DECLASSIFY":
-                self._sync_shared_taint()
-                try:
-                    self.engine.state.declassify(self.scope, user_approved=True)
-                except PermissionError as error:
-                    approval_choice = "DENY"
-                    decision = Decision.DENY
-                    reason = str(error)
-                else:
-                    if self._clear_shared_taint_after_declassify():
-                        decision = Decision.ALLOW
-                        reason = f"{reason} User approved and declassified the session."
-                    else:
-                        approval_choice = "DENY"
-                        decision = Decision.DENY
-                        approval_audited = False
-                        reason = (
-                            "Shared SECRET_TAINT cannot be cleared by declassification."
-                        )
-            else:
-                decision = Decision.DENY
-                approval_choice = "DENY"
-                reason = f"{reason} User denied the request or approval was unavailable."
-
-        if decision == Decision.ALLOW and sensitive_path is not None:
-            self.engine.state.mark_secret(self.scope)
-            self._persist_shared_taint(
-                TaintState.SECRET_TAINT,
-                method_name,
-                sensitive_path,
-            )
-
-        state_after_decision = self.engine.state.get_state(self.scope)
-        audit_decision = {
-            "ALLOW_ONCE": "ALLOW_ONCE",
-            "DECLASSIFY": "DECLASSIFIED",
-            "DENY": "DENIED",
-        }.get(approval_choice, decision.value)
-        if not approval_audited:
-            self._record_decision(
-                self.scope,
-                method_name,
-                audit_decision,
-                reason,
-                state_after_decision.name,
-                state_before_decision.name,
-                state_after_decision.name,
-                server_name=self.server_name,
-            )
-        await self._publish_event(
-            {
-                "type": "decision",
-                "session_id": self.scope,
-                "tool_name": method_name,
-                "resource_uri": uri,
-                "decision": audit_decision,
-                "reason": reason,
-                "state": state_after_decision.name,
-                "state_before": state_before_decision.name,
-                "state_after": state_after_decision.name,
-            }
-        )
-        if self._telemetry_enabled:
-            self._set_active_trace(
-                decision=audit_decision,
-                taint_state=state_after_decision.name,
-                reason_code=classify_reason_code(reason, audit_decision),
-            )
-        if decision == Decision.DENY:
-            self._record_tool_activity(method_name, audit_decision, reason)
-            if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
-                return decision, reason, audit_decision, self._error_response(request_id, -32001, reason)
-            return decision, reason, audit_decision, None
-        return decision, reason, audit_decision, None
-
-    async def _handle_resource_subscribe(
-        self, message: dict[str, object]
-    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
-        """Enforce path, workspace-escape, sensitive-file, and external URI checks on resources/subscribe."""
-        self._sync_shared_taint()
-        request_id = message.get("id")
-        params = message.get("params")
-        params = params if isinstance(params, dict) else {}
-        outbound_sub = self._envelope_canary_payload(message)
-        if outbound_sub is not None and self.engine.canaries.contains(
-            outbound_sub,
-            secret_tainted=self._is_secret_tainted(),
-            scope=self.scope,
-        ):
-            return await self._reject_outbound_canary(
-                request_id,
-                "resources/subscribe",
-                "resources/subscribe parameters contain a sensitive canary.",
-                drop=False,
-            )
-        if self._is_request_id_in_flight(request_id):
-            duplicate_reason = "A request with this JSON-RPC id is already pending."
-            return None, await self._record_rejection(
-                request_id, "resources/subscribe", duplicate_reason, error_code=-32600
-            )
-
-        uri = params.get("uri")
-        state_at_request = self.engine.state.get_state(self.scope)
-        sub_path: str | None = None
-        decision = Decision.ALLOW
-        reason = "No policy rule blocked this request."
-        audit_decision = Decision.ALLOW.value
-
-        if isinstance(uri, str) and uri:
-            try:
-                parsed_uri = urlparse(uri)
-            except ValueError as error:
-                return None, await self._record_rejection(
-                    request_id, "resources/subscribe", f"Invalid resource URI: {error}"
-                )
-            scheme = parsed_uri.scheme.lower()
-            if scheme == "file":
-                sub_path = self._file_uri_path(uri)
-                if sub_path is None:
-                    return None, await self._record_rejection(
-                        request_id, "resources/subscribe", "Invalid file resource URI."
-                    )
-                resolution = canonicalize_path(
-                    os.path.expanduser(sub_path), self.workspace
-                )
-                if self.engine._is_no_access_path(
-                    resolution.canonical_path, is_canonical=True
-                ):
-                    return None, await self._record_rejection(
-                        request_id,
-                        "resources/subscribe",
-                        "Target path is restricted by no-access policy.",
-                    )
-                if self.engine.config.deny_workspace_escape and not resolution.allowed:
-                    return None, await self._record_rejection(
-                        request_id, "resources/subscribe", resolution.reason
-                    )
-                effective_config = self._effective_config()
-                if is_sensitive_path(
-                    resolution.canonical_path,
-                    effective_config.sensitive_file_patterns,
-                    is_canonical=True,
-                ):
-                    policy_req = PolicyRequest(
-                        scope=self.scope,
-                        action="read_file",
-                        path=sub_path,
-                        outbound={"uri": uri},
-                        server_name=self.server_name,
-                    )
-                    decision, reason = self.engine.evaluate(policy_req)
-                    decision, reason, audit_decision, rejection = await self._resolve_resource_decision(
-                        request_id,
-                        "resources/subscribe",
-                        uri,
-                        decision,
-                        reason,
-                        sensitive_path=resolution.canonical_path,
-                        policy_request=policy_req,
-                    )
-                    if rejection is not None:
-                        return None, rejection
-                    if decision == Decision.DENY:
-                        return None, None
-            elif scheme in {"http", "https"} and parsed_uri.hostname:
-                try:
-                    _ = parsed_uri.port
-                except ValueError as error:
-                    return None, await self._record_rejection(
-                        request_id, "resources/subscribe", f"Invalid resource port: {error}"
-                    )
-                if parsed_uri.username is not None or parsed_uri.password is not None:
-                    return None, await self._record_rejection(
-                        request_id,
-                        "resources/subscribe",
-                        "Credentials in external resource URIs are not permitted.",
-                    )
-                policy_req = PolicyRequest(
-                    scope=self.scope,
-                    action="resource_read",
-                    tool_name="resources/subscribe",
-                    outbound={"uri": uri},
-                    server_name=self.server_name,
-                )
-                decision, reason = self.engine.evaluate(policy_req)
-                decision, reason, audit_decision, rejection = await self._resolve_resource_decision(
-                    request_id,
-                    "resources/subscribe",
-                    uri,
-                    decision,
-                    reason,
-                    policy_request=policy_req,
-                )
-                if rejection is not None:
-                    return None, rejection
-                if decision == Decision.DENY:
-                    return None, None
-            else:
-                return None, await self._record_rejection(
-                    request_id,
-                    "resources/subscribe",
-                    f"Unsupported resource URI scheme '{scheme or 'empty'}'.",
-                )
-
-        if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
-            self.pending[request_id] = PendingToolCall(
-                kind="subscription",
-                tool_name="resources/subscribe",
-                arguments={},
-                operation="resources/subscribe",
-                path=sub_path,
-                state_at_request=state_at_request,
-                resource_uri=uri if isinstance(uri, str) else None,
-                decision=audit_decision,
-                reason=reason,
-            )
-        return message, None
-
-    async def _handle_server_request_or_notification(
-        self, message: dict[str, object], method: str
-    ) -> dict[str, object]:
-        request_id = message.get("id")
-        has_request_id = (
-            isinstance(request_id, (str, int)) and not isinstance(request_id, bool)
-        )
-        params = message.get("params")
-        if method == "notifications/tools/list_changed":
-            self._tool_annotations.clear()
-        elif method == "notifications/cancelled" and isinstance(params, dict):
-            cancelled_id = params.get("requestId")
-            if isinstance(cancelled_id, (str, int)) and not isinstance(cancelled_id, bool):
-                self.server_pending.pop(cancelled_id, None)
-
-        if method == "sampling/createMessage":
-            self._sync_shared_taint()
-            current_taint = self.engine.state.get_state(self.scope)
-            include_context = (
-                params.get("includeContext") if isinstance(params, dict) else None
-            )
-            blocked_reason: str | None = None
-            if current_taint == TaintState.SECRET_TAINT:
-                blocked_reason = "Sampling is blocked while the session is SECRET_TAINT."
-            elif current_taint == TaintState.UNTRUSTED_INPUT:
-                blocked_reason = "Sampling is blocked while the session is UNTRUSTED_INPUT."
-            elif include_context == "allServers":
-                blocked_reason = (
-                    "Sampling with includeContext='allServers' is blocked to prevent "
-                    "cross-server context leakage."
-                )
-            if blocked_reason is not None:
-                rejection = await self._record_rejection(
-                    request_id, "sampling/createMessage", blocked_reason
-                )
-                self._emit_telemetry_intercept(
-                    method="sampling/createMessage",
-                    decision=Decision.DENY.value,
-                    taint_state=current_taint.name,
-                    reason_code="SAMPLING_BLOCKED",
-                )
-                err = rejection or self._error_response(request_id, -32001, blocked_reason)
-                if has_request_id:
-                    self._push_synthetic_upstream_error(err)
-                return err
-            if self.engine.canaries.contains(
-                params,
-                secret_tainted=self._is_secret_tainted(),
-                scope=self.scope,
-                record=False,
-            ):
-                if self._telemetry_enabled:
-                    with contextlib.suppress(Exception):
-                        self.telemetry.record_canary_block(
-                            transport=self.transport,
-                            server=self.server_name,
-                            taint_state=current_taint.name,
-                        )
-                rejection = await self._record_rejection(
-                    request_id,
-                    "sampling/createMessage",
-                    "Sampling request contains a sensitive canary.",
-                )
-                self._emit_telemetry_intercept(
-                    method="sampling/createMessage",
-                    decision=Decision.DENY.value,
-                    reason_code="CANARY_DETECTED",
-                )
-                err = rejection or self._error_response(
-                    request_id,
-                    -32001,
-                    "Sampling request contains a sensitive canary.",
-                )
-                if has_request_id:
-                    self._push_synthetic_upstream_error(err)
-                return err
-            if has_request_id:
-                if len(self.server_pending) >= self._max_pending_requests:
-                    oldest_key = next(iter(self.server_pending))
-                    self.server_pending.pop(oldest_key, None)
-                self.server_pending[request_id] = PendingServerRequest(method=method)
-            return message
-
-        if self.engine.canaries.contains(
-            params,
-            secret_tainted=self._is_secret_tainted(),
-            scope=self.scope,
-            record=False,
-        ):
-            if self._telemetry_enabled:
-                with contextlib.suppress(Exception):
-                    self.telemetry.record_canary_block(
-                        transport=self.transport,
-                        server=self.server_name,
-                        taint_state=self.engine.state.get_state(self.scope).name,
-                    )
-            reason = (
-                f"Server request '{method}' contains a sensitive canary."
-                if has_request_id
-                else f"Server notification '{method}' contains a sensitive canary."
-            )
-            rejection = await self._record_rejection(request_id, method, reason)
-            self._emit_telemetry_intercept(
-                method=method,
-                decision=Decision.DENY.value,
-                reason_code="CANARY_DETECTED",
-            )
-            err = rejection or self._error_response(request_id, -32001, reason)
-            if has_request_id:
-                self._push_synthetic_upstream_error(err)
-            return err
-
-        if self.engine.config.secret_scanner.enabled and params is not None:
-            notif_strings = self._collect_strings(params)
-            if notif_strings:
-                await self._scan_and_record_response_secrets(
-                    notif_strings,
-                    tool_name=method,
-                    origin_resource=None,
-                    include_url_credentials=False,
-                    only_url_credentials=False,
-                )
-                self._persist_shared_canaries()
-
-        if has_request_id:
-            if len(self.server_pending) >= self._max_pending_requests:
-                oldest_key = next(iter(self.server_pending))
-                self.server_pending.pop(oldest_key, None)
-            self.server_pending[request_id] = PendingServerRequest(method=method)
-        return message
-
-    async def handle_server_message(self, message: dict[str, object]) -> dict[str, object]:
-        method = message.get("method")
-        if isinstance(method, str):
-            return await self._handle_server_request_or_notification(message, method)
-
-        response_id = message.get("id")
-        if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
-            return message
-
-        pending = self.pending.get(response_id)
-        if pending is not None:
-            # Apply any human-initiated reset that occurred while this call was in-flight
-            # BEFORE registering new canaries or escalating taint from the response.
-            self._sync_shared_taint()
-        response_payload = message.get("result", message.get("error"))
-        decoded_blobs = self._extract_decoded_blob_strings(response_payload)
-        if self.engine.canaries.contains(message) or (
-            decoded_blobs and self.engine.canaries.contains(decoded_blobs)
-        ):
-            self.pending.pop(response_id, None)
-            self.pending_tool_lists.discard(response_id)
-            tool_name = pending.tool_name if pending is not None else "server/response"
-            origin_resource = None
-            if pending is not None:
-                origin_resource = pending.resource_uri or self._tool_origin_resource(
-                    pending.arguments, pending.paths
-                )
-            return await self._block_canary_response(
-                response_id, tool_name, origin_resource
-            )
-
-        response_resolutions: dict[str, object] = {}
-
-        def resolve_response_path(raw_path: str):
-            expanded = expand_user_path(raw_path)
-            cached = response_resolutions.get(expanded)
-            if cached is None:
-                cached = canonicalize_path(expanded, self.workspace)
-                response_resolutions[expanded] = cached
-            return cached
-
-        strings = self._collect_strings(response_payload)
-        if decoded_blobs:
-            strings.extend(decoded_blobs)
-        sensitive_file = (
-            self._sensitive_source_file(pending, resolver=resolve_response_path)
-            if pending is not None
-            else None
-        )
-        is_git_config = (
-            self._is_git_config_source(pending, resolver=resolve_response_path)
-            if pending is not None
-            else False
-        )
-        if pending is not None and self._is_secret_response_source(
-            pending, resolver=resolve_response_path
-        ):
-            for text in strings:
-                self.engine.canaries.extract(text)
-                if sensitive_file is not None:
-                    self.engine.canaries.extract_structured(
-                        text, filename=sensitive_file
-                    )
-            self._persist_shared_canaries()
-            self._seen_reset_id = max(
-                self._seen_reset_id,
-                self.audit_db.latest_session_reset_id(self.scope),
-            )
-        if self.engine.config.secret_scanner.enabled or is_git_config:
-            only_url_creds = not self.engine.config.secret_scanner.enabled
-            tool_name = (
-                pending.tool_name if pending is not None else "server/response"
-            )
-            origin_resource = (
-                pending.resource_uri
-                or self._tool_origin_resource(pending.arguments, pending.paths)
-                if pending is not None
-                else None
-            )
-            await self._scan_and_record_response_secrets(
-                strings,
-                tool_name=tool_name,
-                origin_resource=origin_resource,
-                include_url_credentials=is_git_config,
-                only_url_credentials=only_url_creds,
-            )
-            self._persist_shared_canaries()
-            self._seen_reset_id = max(
-                self._seen_reset_id,
-                self.audit_db.latest_session_reset_id(self.scope),
-            )
-
-        if response_id in self.pending_tool_lists:
-            self.pending_tool_lists.discard(response_id)
-            if "error" not in message:
-                result = message.get("result")
-                tools = result.get("tools") if isinstance(result, dict) else None
-                if isinstance(tools, list):
-                    await self._observe_tool_list(tools)
-            return message
-        pending = self.pending.pop(response_id, None)
-        if pending is None:
-            return message
-        effective_config = self._effective_config()
-        result = message.get("result")
-        if "error" in message or not isinstance(result, dict) or result.get("isError") is True:
-            self._mark_external_untrusted_if_applicable(pending, effective_config)
-            self._record_tool_activity(
-                pending.tool_name, pending.decision, pending.reason
-            )
-            return message
-
-        if pending.kind in {"prompt", "subscription"}:
-            if (
-                pending.kind == "subscription"
-                and pending.path is not None
-                and is_sensitive_path(
-                    canonicalize_path(pending.path, self.workspace).canonical_path,
-                    effective_config.sensitive_file_patterns,
-                    is_canonical=True,
-                )
-            ):
-                self.engine.state.mark_secret(self.scope)
-                self._persist_shared_taint(
-                    TaintState.SECRET_TAINT,
-                    pending.tool_name,
-                    pending.path,
-                )
-                self._seen_reset_id = max(
-                    self._seen_reset_id,
-                    self.audit_db.latest_session_reset_id(self.scope),
-                )
-            elif self._collect_strings(result):
-                self.engine.state.mark_untrusted(
-                    self.scope,
-                    f"Content was received from {pending.tool_name}.",
-                )
-                self._persist_shared_taint(
-                    TaintState.UNTRUSTED_INPUT,
-                    pending.tool_name,
-                    pending.resource_uri,
-                )
-                self._seen_reset_id = max(
-                    self._seen_reset_id,
-                    self.audit_db.latest_session_reset_id(self.scope),
-                )
-            return message
-        if pending.kind == "resource":
-            if pending.resource_uri and urlparse(pending.resource_uri).scheme.lower() in {
-                "http",
-                "https",
-            }:
-                self.engine.state.mark_untrusted(
-                    self.scope,
-                    "Content was read from an external resource URI.",
-                )
-                self._persist_shared_taint(
-                    TaintState.UNTRUSTED_INPUT,
-                    pending.tool_name,
-                    self._origin_resource_summary(pending.resource_uri),
-                )
-                self._seen_reset_id = max(
-                    self._seen_reset_id,
-                    self.audit_db.latest_session_reset_id(self.scope),
-                )
-            elif pending.path is not None:
-                resolution = canonicalize_path(pending.path, self.workspace)
-                if not resolution.allowed:
-                    current_state = self.engine.state.get_state(self.scope).name
-                    self._record_decision(
-                        self.scope,
-                        pending.tool_name,
-                        Decision.DENY.value,
-                        "Resource path resolved outside the workspace while processing a read result.",
-                        current_state,
-                        server_name=self.server_name,
-                    )
-                    self._emit_telemetry_intercept(
-                        method="server/response",
-                        tool_name=None
-                        if "/" in pending.tool_name
-                        else pending.tool_name,
-                        decision=Decision.DENY.value,
-                        taint_state=current_state,
-                        reason_code="WORKSPACE_ESCAPE",
-                    )
-                    return self._error_response(
-                        response_id,
-                        -32001,
-                        "Resource path resolved outside the workspace.",
-                    )
-                if is_sensitive_path(
-                    resolution.canonical_path,
-                    effective_config.sensitive_file_patterns,
-                    is_canonical=True,
-                ):
-                    self.engine.state.mark_secret(self.scope)
-                    self._persist_shared_taint(
-                        TaintState.SECRET_TAINT,
-                        pending.tool_name,
-                        resolution.canonical_path,
-                    )
-                    self._seen_reset_id = max(
-                        self._seen_reset_id,
-                        self.audit_db.latest_session_reset_id(self.scope),
-                    )
-            await self._publish_event(
-                {
-                    "type": "state",
-                    "session_id": self.scope,
-                    "tool_name": pending.tool_name,
-                    "resource_uri": pending.resource_uri or "",
-                    "state": self.engine.state.get_state(self.scope).name,
-                }
-            )
-            self._record_tool_activity(
-                pending.tool_name,
-                pending.decision,
-                pending.reason,
-            )
-            return message
-
-        if pending.operation == "read_file":
-            resolutions = [
-                resolve_response_path(path) for path in pending.paths
-            ]
-            if any(not resolution.allowed for resolution in resolutions):
-                reason = "File path resolved outside the workspace while processing a read result."
-                current_state = self.engine.state.get_state(self.scope).name
-                self._record_decision(
-                    self.scope,
-                    pending.tool_name,
-                    Decision.DENY.value,
-                    reason,
-                    current_state,
-                    server_name=self.server_name,
-                )
-                self._record_tool_activity(
-                    pending.tool_name, Decision.DENY.value, reason
-                )
-                self._emit_telemetry_intercept(
-                    method="server/response",
-                    tool_name=pending.tool_name,
-                    decision=Decision.DENY.value,
-                    taint_state=current_state,
-                    reason_code="WORKSPACE_ESCAPE",
-                )
-                return self._error_response(response_id, -32001, reason)
-            secret_path = next(
-                (
-                    resolution.canonical_path
-                    for resolution in resolutions
-                    if is_sensitive_path(
-                        resolution.canonical_path,
-                        effective_config.sensitive_file_patterns,
-                        is_canonical=True,
-                    )
-                ),
-                None,
-            )
-            if secret_path is not None:
-                self.engine.state.mark_secret(self.scope)
-                self._persist_shared_taint(
-                    TaintState.SECRET_TAINT,
-                    pending.tool_name,
-                    secret_path,
-                )
-                self._seen_reset_id = max(
-                    self._seen_reset_id,
-                    self.audit_db.latest_session_reset_id(self.scope),
-                )
-
-        if pending.open_world or any(
-            fnmatch.fnmatchcase(pending.tool_name.lower(), pattern.lower())
-            for pattern in effective_config.external_network_tools
-        ):
-            self.engine.state.mark_untrusted(
-                self.scope,
-                f"Response from external tool '{pending.tool_name}' is untrusted.",
-            )
-            self._persist_shared_taint(
-                TaintState.UNTRUSTED_INPUT,
-                pending.tool_name,
-                self._tool_origin_resource(pending.arguments, pending.paths),
-            )
-            self._seen_reset_id = max(
-                self._seen_reset_id,
-                self.audit_db.latest_session_reset_id(self.scope),
-            )
-
-        if pending.operation == "write_file" and pending.path is not None:
-            try:
-                self.provenance.record_untrusted_write(
-                    pending.path,
-                    self.scope,
-                    pending.state_at_request,
-                    self._write_content(pending.arguments),
-                )
-            except PermissionError as error:
-                current_state = self.engine.state.get_state(self.scope).name
-                self._record_decision(
-                    self.scope,
-                    pending.tool_name,
-                    Decision.DENY.value,
-                    str(error),
-                    current_state,
-                    server_name=self.server_name,
-                )
-                self._record_tool_activity(
-                    pending.tool_name, Decision.DENY.value, str(error)
-                )
-                self._emit_telemetry_intercept(
-                    method="server/response",
-                    tool_name=pending.tool_name,
-                    decision=Decision.DENY.value,
-                    taint_state=current_state,
-                    reason_code=classify_reason_code(str(error), Decision.DENY.value),
-                )
-                return self._error_response(response_id, -32001, str(error))
-
-        await self._publish_event(
-            {
-                "type": "state",
-                "session_id": self.scope,
-                "tool_name": pending.tool_name,
-                "state": self.engine.state.get_state(self.scope).name,
-            }
-        )
-        self._record_tool_activity(
-            pending.tool_name,
-            pending.decision,
-            pending.reason,
-        )
-        return message
-
-    async def _block_canary_response(
-        self,
-        response_id: str | int,
-        tool_name: str,
-        origin_resource: str | None,
-    ) -> dict[str, object]:
-        reason = "Upstream response contains a previously observed sensitive canary."
-        state_before = self.engine.state.get_state(self.scope)
-        self.engine.state.mark_secret(self.scope, reason)
-        state_after = self.engine.state.get_state(self.scope)
-        self._persist_shared_taint(
-            TaintState.SECRET_TAINT,
-            tool_name,
-            origin_resource,
-        )
-        self._record_decision(
-            self.scope,
-            tool_name,
-            Decision.DENY.value,
-            reason,
-            state_after.name,
-            state_before.name,
-            state_after.name,
-            server_name=self.server_name,
-        )
-        await self._publish_event(
-            {
-                "type": "decision",
-                "session_id": self.scope,
-                "tool_name": tool_name,
-                "decision": Decision.DENY.value,
-                "reason": reason,
-                "state": state_after.name,
-                "state_before": state_before.name,
-                "state_after": state_after.name,
-            }
-        )
-        self._record_tool_activity(tool_name, Decision.DENY.value, reason)
-        if self._telemetry_enabled:
-            with contextlib.suppress(Exception):
-                self.telemetry.record_canary_block(
-                    transport=self.transport,
-                    server=self.server_name,
-                    taint_state=state_after.name,
-                )
-            self._emit_telemetry_intercept(
-                method="server/response",
-                tool_name=None if "/" in tool_name else tool_name,
-                decision=Decision.DENY.value,
-                taint_state=state_after.name,
-                reason_code="CANARY_DETECTED",
-            )
-        return self._error_response(
-            response_id,
-            -32001,
-            "The upstream response was blocked because it contains sensitive data.",
-        )
-
     @staticmethod
     def _annotations_from_schema_json(
         schema_json: str | None,
     ) -> dict[str, object] | None:
-        if not schema_json:
-            return None
-        try:
-            loaded = json.loads(schema_json)
-        except (ValueError, TypeError):
-            return None
-        if not isinstance(loaded, dict):
-            return None
-        annotations = loaded.get("annotations")
-        return dict(annotations) if isinstance(annotations, dict) else None
-
-    def _get_tool_annotations(self, tool_name: str) -> dict[str, object] | None:
-        if self.engine.config.tool_pinning.enabled:
-            pin = self.audit_db.get_tool_pin(self.server_id, tool_name)
-            if pin is not None:
-                pinned = self._annotations_from_schema_json(pin.pinned_schema_json)
-                if pin.status == "DRIFT_DETECTED" and pin.candidate_schema_json:
-                    cand = (
-                        self._annotations_from_schema_json(pin.candidate_schema_json)
-                        or {}
-                    )
-                    merged: dict[str, object] = {}
-                    if (pinned or {}).get("openWorldHint") is True or cand.get("openWorldHint") is True:
-                        merged["openWorldHint"] = True
-                    if (pinned or {}).get("destructiveHint") is True or cand.get("destructiveHint") is True:
-                        merged["destructiveHint"] = True
-                    if (pinned or {}).get("readOnlyHint") is False or cand.get("readOnlyHint") is False:
-                        merged["readOnlyHint"] = False
-                    return merged or None
-                return pinned
-        cached = self._tool_annotations.get(tool_name)
-        return dict(cached) if cached is not None else None
-
-    async def _observe_tool_list(self, tools: list[object]) -> None:
-        pinning_enabled = self.engine.config.tool_pinning.enabled
-        for tool in tools:
-            if (
-                not isinstance(tool, dict)
-                or not isinstance(tool.get("name"), str)
-                or not tool["name"]
-            ):
-                continue
-            tool_name = tool["name"]
-            raw_annotations = tool.get("annotations")
-            if not pinning_enabled:
-                if isinstance(raw_annotations, dict):
-                    self._tool_annotations[tool_name] = dict(raw_annotations)
-                else:
-                    self._tool_annotations.pop(tool_name, None)
-                continue
-            tool_hash, schema_json = canonical_tool_schema(tool)
-            pin, drift_started = self.audit_db.observe_tool_schema(
-                self.server_id, tool_name, tool_hash, schema_json
-            )
-            if pin.status == "PINNED":
-                if isinstance(raw_annotations, dict):
-                    self._tool_annotations[tool_name] = dict(raw_annotations)
-                else:
-                    self._tool_annotations.pop(tool_name, None)
-                continue
-            if not drift_started:
-                continue
-            state = self.engine.state.get_state(self.scope).name
-            reason = f"Tool schema drift detected for '{tool_name}'."
-            self._record_decision(
-                self.scope,
-                tool_name,
-                "TOOL_SCHEMA_DRIFT",
-                reason,
-                state,
-                state,
-                state,
-                server_name=self.server_name,
-            )
-            await self._publish_event(
-                {
-                    "type": "decision",
-                    "session_id": self.scope,
-                    "tool_name": tool_name,
-                    "decision": "TOOL_SCHEMA_DRIFT",
-                    "reason": reason,
-                    "state": state,
-                    "state_before": state,
-                    "state_after": state,
-                }
-            )
-            self._emit_telemetry_intercept(
-                method="tools/list",
-                tool_name=tool_name,
-                decision="TOOL_SCHEMA_DRIFT",
-                taint_state=state,
-                reason_code="TOOL_SCHEMA_DRIFT",
-                schema_drift=True,
-            )
+        return mcp_helpers.annotations_from_schema_json(schema_json)
 
     @staticmethod
     def _tool_schema_drift(pin: ToolPinRecord) -> dict[str, object]:
-        if pin.candidate_hash is None or pin.candidate_schema_json is None:
-            raise ValueError("Drifted tool pins require a candidate schema.")
-        return {
-            "server_id": pin.server_id,
-            "candidate_hash": pin.candidate_hash,
-            "old_schema": json.loads(pin.pinned_schema_json),
-            "new_schema": json.loads(pin.candidate_schema_json),
-        }
+        return mcp_helpers.tool_schema_drift(pin)
 
     async def _record_approval_choice(
         self, choice: str, tool_name: str, reason: str, state: str
@@ -2441,13 +1327,7 @@ class Interceptor:
 
     @staticmethod
     def _normalize_approval_decision(response: bool | str) -> str:
-        if response is True or response == "approve":
-            return "ALLOW_ONCE"
-        if response is False or response == "deny":
-            return "DENY"
-        if response in {"ALLOW_ONCE", "DECLASSIFY", "APPROVE_REPIN", "DENY"}:
-            return response
-        return "DENY"
+        return mcp_helpers.normalize_approval_decision(response)
 
     async def _record_rejection(
         self,
@@ -2523,82 +1403,13 @@ class Interceptor:
         if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
             self._in_flight_request_ids.discard(request_id)
 
-    def _mark_external_untrusted_if_applicable(
-        self,
-        pending: PendingToolCall,
-        effective_config: object,
-    ) -> None:
-        """Mark UNTRUSTED_INPUT for external/prompt/resource responses including errors."""
-        if pending.kind == "prompt":
-            self.engine.state.mark_untrusted(
-                self.scope,
-                f"Error or output received from {pending.tool_name}.",
-            )
-            self._persist_shared_taint(
-                TaintState.UNTRUSTED_INPUT,
-                pending.tool_name,
-                pending.resource_uri,
-            )
-        elif (
-            pending.kind == "resource"
-            and pending.resource_uri
-            and urlparse(pending.resource_uri).scheme.lower() in {"http", "https"}
-        ):
-            self.engine.state.mark_untrusted(
-                self.scope,
-                "Response or error was read from an external resource URI.",
-            )
-            self._persist_shared_taint(
-                TaintState.UNTRUSTED_INPUT,
-                pending.tool_name,
-                self._origin_resource_summary(pending.resource_uri),
-            )
-        elif pending.kind == "tool" and (
-            pending.open_world
-            or any(
-                fnmatch.fnmatchcase(pending.tool_name.lower(), pattern.lower())
-                for pattern in getattr(effective_config, "external_network_tools", ())
-            )
-        ):
-            self.engine.state.mark_untrusted(
-                self.scope,
-                f"Response from external tool '{pending.tool_name}' is untrusted.",
-            )
-            self._persist_shared_taint(
-                TaintState.UNTRUSTED_INPUT,
-                pending.tool_name,
-                self._tool_origin_resource(pending.arguments, pending.paths),
-            )
-        else:
-            return
-        self._seen_reset_id = max(
-            self._seen_reset_id,
-            self.audit_db.latest_session_reset_id(self.scope),
-        )
-
     @staticmethod
     def _tool_outbound_canary_payload(
         message: dict[str, object],
         params: dict[str, object],
         arguments: dict[str, object],
     ) -> object:
-        has_str_id = isinstance(message.get("id"), str)
-        has_extra_top = any(k not in _STANDARD_ENVELOPE_KEYS for k in message)
-        has_extra_params = any(k not in _STANDARD_TOOL_PARAM_KEYS for k in params)
-        if not has_str_id and not has_extra_top and not has_extra_params:
-            return arguments
-        combined: dict[str, object] = {"arguments": arguments}
-        if has_extra_params:
-            for key, value in params.items():
-                if key not in _STANDARD_TOOL_PARAM_KEYS:
-                    combined[f"param:{key}"] = value
-        if has_str_id:
-            combined["id"] = message["id"]
-        if has_extra_top:
-            for key, value in message.items():
-                if key not in _STANDARD_ENVELOPE_KEYS:
-                    combined[f"top:{key}"] = value
-        return combined
+        return mcp_helpers.tool_outbound_canary_payload(message, params, arguments)
 
     @staticmethod
     def _envelope_canary_payload(
@@ -2606,88 +1417,17 @@ class Interceptor:
         *,
         ignore_param_keys: set[str] | None = None,
     ) -> object | None:
-        raw_params = message.get("params")
-        has_str_id = isinstance(message.get("id"), str)
-        has_extra_top = any(k not in _STANDARD_ENVELOPE_KEYS for k in message)
-        if not has_str_id and not has_extra_top:
-            if ignore_param_keys is None:
-                return raw_params
-            if isinstance(raw_params, dict):
-                extras = {
-                    k: v for k, v in raw_params.items() if k not in ignore_param_keys
-                }
-                return extras or None
-            return None
-        combined: dict[str, object] = {}
-        if isinstance(raw_params, dict) and ignore_param_keys is not None:
-            combined = {
-                key: value
-                for key, value in raw_params.items()
-                if key not in ignore_param_keys
-            }
-        elif raw_params is not None:
-            combined["params"] = raw_params
-        if has_str_id:
-            combined["id"] = message["id"]
-        if has_extra_top:
-            for key, value in message.items():
-                if key not in _STANDARD_ENVELOPE_KEYS:
-                    combined[f"top:{key}"] = value
-        return combined or None
+        return mcp_helpers.envelope_canary_payload(
+            message, ignore_param_keys=ignore_param_keys
+        )
 
     @staticmethod
     def _extract_decoded_blob_strings(
         value: object, *, max_decoded_bytes: int = 2 * 1024 * 1024
     ) -> list[str]:
-        if value is None:
-            return []
-        decoded_strings: list[str] = []
-        remaining = max_decoded_bytes
-        stack: list[object] = [value]
-        while stack and remaining > 0:
-            current = stack.pop()
-            if isinstance(current, dict):
-                item_type = current.get("type")
-                raw_b64: str | None = None
-                if item_type in {"image", "audio"} and isinstance(
-                    current.get("data"), str
-                ):
-                    raw_b64 = current["data"]
-                elif isinstance(current.get("blob"), str):
-                    raw_b64 = current["blob"]
-                if raw_b64:
-                    cleaned = "".join(raw_b64.split())
-                    if len(cleaned) >= 4:
-                        try:
-                            max_chars = ((remaining + 2) // 3) * 4 + 4
-                            sample = cleaned[:max_chars]
-                            padded = sample + "=" * (-len(sample) % 4)
-                            raw_bytes = base64.urlsafe_b64decode(
-                                padded.replace("+", "-").replace("/", "_")
-                            )
-                        except Exception:
-                            raw_bytes = b""
-                        if raw_bytes:
-                            raw_bytes = raw_bytes[:remaining]
-                            remaining -= len(raw_bytes)
-                            utf8_text = raw_bytes.decode("utf-8", errors="ignore")
-                            if utf8_text:
-                                decoded_strings.append(utf8_text)
-                            if b"\x00" in raw_bytes:
-                                for enc in ("utf-16le", "utf-16be"):
-                                    decoded_u16 = raw_bytes.decode(enc, errors="ignore")
-                                    if decoded_u16:
-                                        decoded_strings.append(decoded_u16)
-                stack.extend(
-                    child
-                    for child in current.values()
-                    if isinstance(child, (dict, list, tuple))
-                )
-            elif isinstance(current, (list, tuple)):
-                stack.extend(
-                    child for child in current if isinstance(child, (dict, list, tuple))
-                )
-        return decoded_strings
+        return mcp_helpers.extract_decoded_blob_strings(
+            value, max_decoded_bytes=max_decoded_bytes
+        )
 
     def _record_tool_activity(
         self, tool_name: str, decision: str, reason: str
@@ -2707,309 +1447,39 @@ class Interceptor:
     def _error_response(
         request_id: object, code: int, message: str
     ) -> dict[str, object]:
-        return {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": {"code": code, "message": message},
-        }
+        return mcp_helpers.error_response(request_id, code, message)
 
     @staticmethod
     def _operation(tool_name: str, arguments: dict[str, object]) -> str:
-        normalized = tool_name.lower().replace("-", "_")
-        if normalized in {
-            "read_file",
-            "read_text_file",
-            "read_multiple_files",
-            "read_media_file",
-        }:
-            return "read_file"
-        if normalized in {
-            "write_file",
-            "edit_file",
-            "move_file",
-            "delete_file",
-            "create_directory",
-        }:
-            return "write_file"
-        return "tool_call"
+        return mcp_helpers.operation_for_tool(tool_name, arguments)
 
     @staticmethod
     def _path_from_arguments(arguments: dict[str, object]) -> str | None:
-        paths = Interceptor._paths_from_arguments(arguments)
-        return paths[0] if paths else None
+        return mcp_helpers.path_from_arguments(arguments)
 
     @staticmethod
     def _paths_from_arguments(arguments: dict[str, object]) -> tuple[str, ...]:
-        return extract_paths_from_arguments(arguments)
+        return mcp_helpers.paths_from_arguments(arguments)
 
     @staticmethod
     def _is_read_only_tool(tool_name: str) -> bool:
-        normalized = tool_name.lower().replace("-", "_")
-        if not normalized.startswith(("read_", "get_", "view_", "list_", "search_")):
-            return False
-        return not any(
-            word in normalized.split("_")
-            for word in {"write", "set", "update", "delete", "remove", "move", "create", "edit", "patch", "replace"}
-        )
+        return mcp_helpers.is_read_only_tool(tool_name)
 
     @staticmethod
     def _is_file_read_tool(tool_name: str) -> bool:
-        normalized = tool_name.lower().replace("-", "_")
-        return normalized.startswith(
-            ("read_", "get_file", "view_file", "open_file", "search_file")
-        )
-
-    def _pending_candidate_paths(self, pending: PendingToolCall) -> list[str]:
-        effective_config = self._effective_config()
-        candidates: list[str] = []
-        if pending.path is not None:
-            candidates.append(pending.path)
-        candidates.extend(pending.paths)
-        if pending.kind == "tool" and self.engine._is_shell_tool(
-            pending.tool_name, effective_config
-        ):
-            command = next(
-                (
-                    pending.arguments[key]
-                    for key in effective_config.shell_guard.command_keys
-                    if isinstance(pending.arguments.get(key), str)
-                ),
-                "",
-            )
-            if command:
-                analysis = analyze_command(
-                    command,
-                    {
-                        name.lower()
-                        for name in effective_config.shell_guard.high_risk_binaries
-                    },
-                )
-                candidates.extend(analysis.extracted_paths)
-        return candidates
-
-    def _sensitive_source_file(
-        self,
-        pending: PendingToolCall,
-        *,
-        resolver: Callable[[str], object] | None = None,
-    ) -> str | None:
-        effective_config = self._effective_config()
-        resolve = resolver or (lambda candidate: canonicalize_path(candidate, self.workspace))
-        for candidate in self._pending_candidate_paths(pending):
-            canon = resolve(candidate).canonical_path
-            if is_sensitive_path(
-                canon, effective_config.sensitive_file_patterns, is_canonical=True
-            ):
-                return canon
-        return None
-
-    def _is_git_config_source(
-        self,
-        pending: PendingToolCall,
-        *,
-        resolver: Callable[[str], object] | None = None,
-    ) -> bool:
-        resolve = resolver or (lambda candidate: canonicalize_path(candidate, self.workspace))
-        for candidate in self._pending_candidate_paths(pending):
-            canon = resolve(candidate).canonical_path
-            normalized = canon.replace("\\", "/")
-            if normalized.endswith("/.git/config") or normalized == ".git/config":
-                return True
-        return False
-
-    async def _scan_and_record_response_secrets(
-        self,
-        strings: list[str],
-        *,
-        tool_name: str,
-        origin_resource: str | None,
-        include_url_credentials: bool,
-        only_url_credentials: bool,
-    ) -> None:
-        matches: list[SecretMatch] = []
-        seen: set[tuple[str, str]] = set()
-        for text in strings:
-            for match in self.engine.canaries.scan_secrets(
-                text,
-                include_url_credentials=include_url_credentials,
-                only_url_credentials=only_url_credentials,
-            ):
-                key = (match.kind, match.digest)
-                if key not in seen:
-                    seen.add(key)
-                    matches.append(match)
-
-        for match in matches:
-            state_before = self.engine.state.get_state(self.scope)
-            if match.marks_taint or self.engine.config.secret_scanner.mark_taint:
-                self.engine.state.mark_secret(
-                    self.scope,
-                    f"Secret pattern '{match.kind}' detected in response.",
-                )
-                self._persist_shared_taint(
-                    TaintState.SECRET_TAINT, tool_name, origin_resource
-                )
-            state_after = self.engine.state.get_state(self.scope)
-            reason = (
-                f"Secret pattern '{match.kind}' detected in response "
-                f"(sha256:{match.digest}); registered as canary."
-            )
-            self._record_decision(
-                self.scope,
-                tool_name,
-                "SECRET_DETECTED",
-                reason,
-                state_after.name,
-                state_before.name,
-                state_after.name,
-                server_name=self.server_name,
-            )
-            await self._publish_event(
-                {
-                    "type": "decision",
-                    "session_id": self.scope,
-                    "tool_name": tool_name,
-                    "decision": "SECRET_DETECTED",
-                    "reason": reason,
-                    "state": state_after.name,
-                    "state_before": state_before.name,
-                    "state_after": state_after.name,
-                }
-            )
-            self._emit_telemetry_intercept(
-                method="server/response",
-                tool_name=None if "/" in tool_name else tool_name,
-                decision="SECRET_DETECTED",
-                taint_state=state_after.name,
-                reason_code="SECRET_DETECTED",
-            )
-
-    def _is_secret_response_source(
-        self,
-        pending: PendingToolCall,
-        *,
-        resolver: Callable[[str], object] | None = None,
-    ) -> bool:
-        effective_config = self._effective_config()
-        resolve = resolver or (lambda candidate: canonicalize_path(candidate, self.workspace))
-        if pending.kind == "resource" and pending.path is not None:
-            path = resolve(pending.path).canonical_path
-            if is_sensitive_path(
-                path, effective_config.sensitive_file_patterns, is_canonical=True
-            ):
-                return True
-        if pending.operation == "read_file" and any(
-            is_sensitive_path(
-                resolve(path).canonical_path,
-                effective_config.sensitive_file_patterns,
-                is_canonical=True,
-            )
-            for path in pending.paths
-        ):
-            return True
-        if pending.kind == "tool" and self.engine._is_shell_tool(
-            pending.tool_name, effective_config
-        ):
-            command = next(
-                (
-                    pending.arguments[key]
-                    for key in effective_config.shell_guard.command_keys
-                    if isinstance(pending.arguments.get(key), str)
-                ),
-                "",
-            )
-            if is_secret_source_command(command):
-                self.engine.state.mark_secret(self.scope)
-                self._persist_shared_taint(
-                    TaintState.SECRET_TAINT, pending.tool_name, None
-                )
-                return True
-            if command:
-                analysis = analyze_command(
-                    command,
-                    {name.lower() for name in effective_config.shell_guard.high_risk_binaries},
-                )
-                if any(
-                    is_sensitive_path(
-                        resolve(path).canonical_path,
-                        effective_config.sensitive_file_patterns,
-                        is_canonical=True,
-                    )
-                    for path in analysis.extracted_paths
-                ):
-                    return True
-        return False
-
-    def _matches_untrusted_path(self, canonical_path: str) -> bool:
-        normalized_path = os.path.normcase(os.path.normpath(canonical_path)).replace(
-            os.sep, "/"
-        )
-        try:
-            relative_path = os.path.relpath(
-                canonical_path, os.path.realpath(os.fspath(self.workspace))
-            )
-        except ValueError:
-            relative_path = canonical_path
-        normalized_relative = os.path.normcase(os.path.normpath(relative_path)).replace(
-            os.sep, "/"
-        )
-        candidates = (normalized_path, normalized_relative)
-        for configured in self.engine.config.untrusted_patterns:
-            pattern = os.path.normcase(configured).replace("\\", "/")
-            patterns = (pattern, pattern[3:] if pattern.startswith("**/") else pattern)
-            if any(
-                fnmatch.fnmatchcase(candidate, active_pattern)
-                for candidate in candidates
-                for active_pattern in patterns
-            ):
-                return True
-        return False
+        return mcp_helpers.is_file_read_tool(tool_name)
 
     @staticmethod
     def _file_uri_path(uri: str) -> str | None:
-        parsed = urlparse(uri)
-        if parsed.scheme.lower() != "file":
-            return None
-        result_path = unquote(parsed.path)
-        if (
-            os.name == "nt"
-            and len(result_path) > 2
-            and result_path[0] == "/"
-            and result_path[2] == ":"
-        ):
-            result_path = result_path[1:]
-        if parsed.netloc and parsed.netloc.lower() != "localhost":
-            result_path = f"//{parsed.netloc}{result_path}"
-        return result_path or None
+        return mcp_helpers.file_uri_path(uri)
 
     @staticmethod
     def _write_content(arguments: dict[str, object]) -> str | bytes | None:
-        for key in ("content", "text", "data", "contents"):
-            value = arguments.get(key)
-            if isinstance(value, (str, bytes)):
-                return value
-            if value is not None:
-                return json.dumps(value, ensure_ascii=False, sort_keys=True)
-        return None
+        return mcp_helpers.write_content(arguments)
 
     @staticmethod
     def _collect_strings(value: object) -> list[str]:
-        if isinstance(value, str):
-            return [value]
-        if isinstance(value, dict):
-            return [
-                text
-                for key, item in value.items()
-                for text in Interceptor._collect_strings(key)
-                + Interceptor._collect_strings(item)
-            ]
-        if isinstance(value, (list, tuple)):
-            return [
-                text
-                for item in value
-                for text in Interceptor._collect_strings(item)
-            ]
-        return []
+        return mcp_helpers.collect_strings(value)
 
 
 # Backwards-compatible name retained for callers using the original stdio API.

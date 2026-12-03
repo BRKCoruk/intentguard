@@ -71,7 +71,7 @@ def _write_text(stream: BinaryIO | TextIO, data: bytes) -> None:
     if isinstance(stream, io.TextIOBase):
         stream.write(data.decode("utf-8", errors="replace"))
     else:
-        stream.write(data)
+        stream.write(data)  # type: ignore[arg-type]
     stream.flush()
 
 
@@ -248,10 +248,10 @@ async def run_stdio_proxy(
         encoded = encode_message(payload)
         async with upstream_write_lock:
             try:
-                if process.stdin.is_closing():
+                if stdin_pipe.is_closing():
                     return False
-                process.stdin.write(encoded)
-                await process.stdin.drain()
+                stdin_pipe.write(encoded)
+                await stdin_pipe.drain()
                 return True
             except (BrokenPipeError, ConnectionResetError, RuntimeError, ValueError, OSError):
                 return False

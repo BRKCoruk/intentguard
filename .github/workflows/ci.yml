@@ -29,8 +29,7 @@ jobs:
         run: ruff check --select E9,F63,F7,F82 src tests
       - name: Run Ruff full lint
         run: ruff check src tests
-      - name: Run Mypy type check (advisory)
-        continue-on-error: true
+      - name: Run Mypy type check
         run: mypy --ignore-missing-imports src
 
   test:

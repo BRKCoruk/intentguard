@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import codecs
 import configparser
 import hashlib
@@ -228,7 +229,7 @@ def _decode_base64_variants(value: str) -> list[str]:
     padded = normalized + "=" * (-len(normalized) % 4)
     try:
         decoded = base64.b64decode(padded, validate=True)
-    except (ValueError, base64.binascii.Error):
+    except (ValueError, binascii.Error):
         return []
 
     results: list[str] = []
@@ -266,7 +267,7 @@ def _decode_base32(value: str) -> str | None:
     padded = stripped + "=" * (-len(stripped) % 8)
     try:
         decoded = base64.b32decode(padded, casefold=True)
-    except (ValueError, base64.binascii.Error):
+    except (ValueError, binascii.Error):
         return None
     try:
         result = _normalize(decoded.decode("utf-8"))

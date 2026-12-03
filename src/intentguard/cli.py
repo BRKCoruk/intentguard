@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict
 
 from intentguard import __version__
 from intentguard.config_installer import install_config, uninstall_config
@@ -29,8 +29,18 @@ from intentguard.storage.audit_export import export_audit, write_export_file
 from intentguard.telemetry import (
     NOOP_TELEMETRY,
     TelemetryConfig,
+    TelemetryRecorder,
     create_telemetry_recorder,
 )
+
+
+class _RunWrapKwargs(TypedDict, total=False):
+    policy_path: Path | None
+    profile: str | None
+    dashboard_connect_port: int | None
+    jsonl_sink_path: Path | None
+    sandbox_config: SandboxConfig | None
+    telemetry_config: TelemetryConfig | None
 
 
 def _open_readonly_audit_db(database_path: Path) -> AuditDB:
@@ -461,14 +471,7 @@ def main(argv: list[str] | None = None) -> int:
                 enabled=wrap_options.otel,
                 endpoint=wrap_options.otel_endpoint,
             )
-            run_args = (
-                target,
-                workspace,
-                database_path,
-                wrap_options.dashboard,
-                wrap_options.server_name,
-            )
-            run_kwargs: dict[str, object] = {}
+            run_kwargs: _RunWrapKwargs = {}
             if wrap_options.policy is not None:
                 run_kwargs["policy_path"] = wrap_options.policy
             if wrap_options.profile is not None:
@@ -481,7 +484,16 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["sandbox_config"] = sandbox_cfg
             if telemetry_cfg.enabled:
                 run_kwargs["telemetry_config"] = telemetry_cfg
-            return asyncio.run(_run_wrap(*run_args, **run_kwargs))
+            return asyncio.run(
+                _run_wrap(
+                    target,
+                    workspace,
+                    database_path,
+                    wrap_options.dashboard,
+                    wrap_options.server_name,
+                    **run_kwargs,
+                )
+            )
         except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
             print(f"IntentGuard wrap failed: {error}", file=sys.stderr)
             return 1
@@ -1048,7 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"IntentGuard HTTP proxy failed: {error}", file=sys.stderr)
             return 1
         return 0
-    telemetry = NOOP_TELEMETRY
+    telemetry: TelemetryRecorder = NOOP_TELEMETRY
     try:
         telemetry_cfg = TelemetryConfig(
             enabled=parsed.otel,

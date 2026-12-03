@@ -581,7 +581,7 @@ class PolicyEngine:
             with selected_policy.open("r", encoding="utf-8") as policy_file:
                 loaded = yaml.safe_load(policy_file) or {}
             config = PolicyConfig.model_validate(loaded)
-            self._active_policy_path = selected_policy.resolve()
+            self._active_policy_path: Path | None = selected_policy.resolve()
         else:
             self._active_policy_path = None
         config = config.model_copy(

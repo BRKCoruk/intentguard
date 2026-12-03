@@ -9,7 +9,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from intentguard import __version__
@@ -575,7 +575,7 @@ class _FallbackStatus:
     description: str | None = None
 
 
-def _resolve_status_types() -> tuple[type, object]:
+def _resolve_status_types() -> tuple[Any, Any]:
     try:
         trace_mod = importlib.import_module("opentelemetry.trace")
         return trace_mod.Status, trace_mod.StatusCode
@@ -590,8 +590,8 @@ class OTelTelemetryRecorder:
         self,
         config: TelemetryConfig | None = None,
         *,
-        tracer_provider: object | None = None,
-        meter_provider: object | None = None,
+        tracer_provider: Any = None,
+        meter_provider: Any = None,
     ) -> None:
         self.config = config or TelemetryConfig(enabled=True)
         self._shutdown_lock = threading.Lock()
@@ -659,34 +659,34 @@ class OTelTelemetryRecorder:
                     metric_readers=[metric_reader],
                 )
 
-        self._tracer_provider = tracer_provider
-        self._meter_provider = meter_provider
+        self._tracer_provider: Any = tracer_provider
+        self._meter_provider: Any = meter_provider
         self._status_cls, self._status_code = _resolve_status_types()
 
-        self._tracer = self._tracer_provider.get_tracer("intentguard", __version__)  # type: ignore[attr-defined]
-        self._meter = self._meter_provider.get_meter("intentguard", __version__)  # type: ignore[attr-defined]
+        self._tracer: Any = self._tracer_provider.get_tracer("intentguard", __version__)
+        self._meter: Any = self._meter_provider.get_meter("intentguard", __version__)
 
-        self._decisions_counter = self._meter.create_counter(  # type: ignore[attr-defined]
+        self._decisions_counter: Any = self._meter.create_counter(
             "intentguard.decisions.total",
             unit="1",
             description="Total IntentGuard policy decisions.",
         )
-        self._canary_blocks_counter = self._meter.create_counter(  # type: ignore[attr-defined]
+        self._canary_blocks_counter: Any = self._meter.create_counter(
             "intentguard.canary.blocks.total",
             unit="1",
             description="Total IntentGuard canary exfiltration blocks.",
         )
-        self._intercept_duration_hist = self._meter.create_histogram(  # type: ignore[attr-defined]
+        self._intercept_duration_hist: Any = self._meter.create_histogram(
             "intentguard.intercept.duration_ms",
             unit="ms",
             description="IntentGuard MCP interception latency in milliseconds.",
         )
-        self._session_resets_counter = self._meter.create_counter(  # type: ignore[attr-defined]
+        self._session_resets_counter: Any = self._meter.create_counter(
             "intentguard.session.resets.total",
             unit="1",
             description="Total human-initiated session taint resets.",
         )
-        self._hitl_decisions_counter = self._meter.create_counter(  # type: ignore[attr-defined]
+        self._hitl_decisions_counter: Any = self._meter.create_counter(
             "intentguard.hitl.decisions.total",
             unit="1",
             description="Total HITL approval decisions.",
@@ -764,17 +764,17 @@ class OTelTelemetryRecorder:
             start_kwargs: dict[str, object] = {"attributes": attributes}
             if start_time_ns is not None:
                 start_kwargs["start_time"] = start_time_ns
-            span = self._tracer.start_span("intentguard.intercept", **start_kwargs)  # type: ignore[attr-defined]
+            span = self._tracer.start_span("intentguard.intercept", **start_kwargs)
             try:
                 if upstream_error or safe_decision in _ERROR_DECISIONS:
                     span.set_status(
                         self._status_cls(
-                            self._status_code.ERROR, safe_reason_code  # type: ignore[attr-defined]
+                            self._status_code.ERROR, safe_reason_code
                         )
                     )
                 else:
                     span.set_status(
-                        self._status_cls(self._status_code.OK)  # type: ignore[attr-defined]
+                        self._status_cls(self._status_code.OK)
                     )
             finally:
                 if end_time_ns is not None:

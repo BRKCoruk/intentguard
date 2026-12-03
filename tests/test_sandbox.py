@@ -525,6 +525,9 @@ def test_wrap_cli_strict_sandbox_fails_closed_when_backend_unavailable(
     )
     monkeypatch.setattr(sandbox_mod, "probe_bwrap_available", lambda _: (False, "disabled"))
     monkeypatch.setattr(sandbox_mod, "probe_seatbelt_available", lambda _: (False, "disabled"))
+    monkeypatch.setattr(
+        sandbox_mod, "probe_appcontainer_available", lambda: (False, "disabled")
+    )
     orig_exists = os.path.exists
     monkeypatch.setattr(
         sandbox_mod.os.path,
@@ -551,6 +554,9 @@ def test_stdio_proxy_auto_sandbox_fallback_logs_warning_and_audit(
         lambda name: None if name in {"bwrap", "sandbox-exec"} else orig_which(name),
     )
     monkeypatch.setattr(sandbox_mod, "probe_bwrap_available", lambda _: (False, "disabled"))
+    monkeypatch.setattr(
+        sandbox_mod, "probe_appcontainer_available", lambda: (False, "disabled")
+    )
     orig_exists = os.path.exists
     monkeypatch.setattr(
         sandbox_mod.os.path,
@@ -856,10 +862,10 @@ print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flus
         assert res["ws_read"] == "safe macos workspace"
         assert res["ws_write"] == "ok"
         assert res["env_ig_token"] is None
-        assert res["db_blocked"] is True
-        assert res["policy_blocked"] is True
-        assert res["outside_blocked"] is True
-        assert res["net_blocked"] is True
+        assert res["db_blocked"] is True, res
+        assert res["policy_blocked"] is True, res
+        assert res["outside_blocked"] is True, res
+        assert res["net_blocked"] is True, res
 
 
 def test_prepare_windows_appcontainer_spec_and_cleanup(
@@ -1015,7 +1021,7 @@ print(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": results}}), flus
         assert res["ws_read"] == "safe windows workspace"
         assert res["ws_write"] == "ok"
         assert res["env_ig_token"] is None
-        assert res["db_blocked"] is True
-        assert res["policy_blocked"] is True
-        assert res["outside_blocked"] is True
-        assert res["net_blocked"] is True
+        assert res["db_blocked"] is True, res
+        assert res["policy_blocked"] is True, res
+        assert res["outside_blocked"] is True, res
+        assert res["net_blocked"] is True, res

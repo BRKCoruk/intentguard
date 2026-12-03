@@ -24,9 +24,14 @@ _REVOKE_ACCESS = 4
 _NO_INHERITANCE = 0
 _OBJECT_INHERIT_ACE = 0x1
 _CONTAINER_INHERIT_ACE = 0x2
+_INHERITED_ACE = 0x10
 _SUB_CONTAINERS_AND_OBJECTS_INHERIT = _OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE
-_TRUSTEE_IS_SID = 0
-_TRUSTEE_IS_UNKNOWN = 0
+
+_ACL_REVISION = 2
+_ACL_SIZE_INFORMATION_CLASS = 2
+_ACCESS_ALLOWED_ACE_TYPE = 0
+_ACCESS_DENIED_ACE_TYPE = 1
+_MAXDWORD = 0xFFFFFFFF
 
 _FILE_GENERIC_READ_EXECUTE = 0x001200A9
 _FILE_ALL_ACCESS = 0x001F01FF
@@ -140,8 +145,8 @@ def _load_win32_libs() -> tuple[Any, Any, Any]:
     if windll is None:
         raise RuntimeError("Win32 ctypes.windll is unavailable on this platform.")
     userenv = windll.userenv
-    advapi32 = windll.advapi32
     win_dll_cls = vars(ctypes)["WinDLL"]
+    advapi32 = win_dll_cls("advapi32", use_last_error=True)
     kernel32 = win_dll_cls("kernel32", use_last_error=True)
 
     userenv.CreateAppContainerProfile.argtypes = [
@@ -189,13 +194,60 @@ def _load_win32_libs() -> tuple[Any, Any, Any]:
     ]
     advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
 
-    advapi32.SetEntriesInAclW.argtypes = [
+    advapi32.GetAclInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
         ctypes.c_uint32,
+        ctypes.c_int,
+    ]
+    advapi32.GetAclInformation.restype = ctypes.c_int
+
+    advapi32.GetAce.argtypes = [
         ctypes.c_void_p,
-        ctypes.c_void_p,
+        ctypes.c_uint32,
         ctypes.POINTER(ctypes.c_void_p),
     ]
-    advapi32.SetEntriesInAclW.restype = ctypes.c_uint32
+    advapi32.GetAce.restype = ctypes.c_int
+
+    advapi32.InitializeAcl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    advapi32.InitializeAcl.restype = ctypes.c_int
+
+    advapi32.AddAce.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    advapi32.AddAce.restype = ctypes.c_int
+
+    advapi32.AddAccessDeniedAceEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    advapi32.AddAccessDeniedAceEx.restype = ctypes.c_int
+
+    advapi32.AddAccessAllowedAceEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    advapi32.AddAccessAllowedAceEx.restype = ctypes.c_int
+
+    advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+    advapi32.GetLengthSid.restype = ctypes.c_uint32
+
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.EqualSid.restype = ctypes.c_int
 
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
@@ -218,22 +270,19 @@ class _SecurityCapabilities(ctypes.Structure):
     ]
 
 
-class _TrusteeW(ctypes.Structure):
+class _AclSizeInformation(ctypes.Structure):
     _fields_ = [
-        ("pMultipleTrustee", ctypes.c_void_p),
-        ("MultipleTrusteeOperation", ctypes.c_int),
-        ("TrusteeForm", ctypes.c_int),
-        ("TrusteeType", ctypes.c_int),
-        ("ptstrName", ctypes.c_void_p),
+        ("AceCount", ctypes.c_uint32),
+        ("AclBytesInUse", ctypes.c_uint32),
+        ("AclBytesFree", ctypes.c_uint32),
     ]
 
 
-class _ExplicitAccessW(ctypes.Structure):
+class _AceHeader(ctypes.Structure):
     _fields_ = [
-        ("grfAccessPermissions", ctypes.c_uint32),
-        ("grfAccessMode", ctypes.c_int),
-        ("grfInheritance", ctypes.c_uint32),
-        ("Trustee", _TrusteeW),
+        ("AceType", ctypes.c_uint8),
+        ("AceFlags", ctypes.c_uint8),
+        ("AceSize", ctypes.c_uint16),
     ]
 
 
@@ -312,6 +361,13 @@ class _JobObjectExtendedLimitInformation(ctypes.Structure):
     ]
 
 
+def _win32_last_error(default: int = 1) -> int:
+    fn = vars(ctypes).get("get_last_error")
+    if callable(fn):
+        return int(fn() or default)
+    return default
+
+
 def _set_sid_acl(
     advapi32: Any,
     kernel32: Any,
@@ -321,10 +377,9 @@ def _set_sid_acl(
     access_mode: int,
     permissions: int,
 ) -> int:
-    """Apply or revoke an EXPLICIT_ACCESS_W entry for sid_ptr on path_str."""
+    """Apply or revoke an explicit canonical DACL ACE for sid_ptr on path_str."""
     p_old_dacl = ctypes.c_void_p()
     p_sd = ctypes.c_void_p()
-    p_new_dacl = ctypes.c_void_p()
     try:
         err = advapi32.GetNamedSecurityInfoW(
             path_str,
@@ -339,29 +394,75 @@ def _set_sid_acl(
         if err != 0:
             return int(err)
 
+        kept_denies: list[tuple[int, int]] = []
+        kept_others: list[tuple[int, int]] = []
+        if p_old_dacl.value:
+            acl_info = _AclSizeInformation()
+            if not advapi32.GetAclInformation(
+                p_old_dacl.value,
+                ctypes.byref(acl_info),
+                ctypes.sizeof(acl_info),
+                _ACL_SIZE_INFORMATION_CLASS,
+            ):
+                return _win32_last_error()
+            for idx in range(acl_info.AceCount):
+                ace_ptr = ctypes.c_void_p()
+                if not advapi32.GetAce(p_old_dacl.value, idx, ctypes.byref(ace_ptr)):
+                    return _win32_last_error()
+                ace_val = int(ace_ptr.value or 0)
+                header = _AceHeader.from_address(ace_val)
+                if header.AceFlags & _INHERITED_ACE:
+                    continue
+                if header.AceType in {
+                    _ACCESS_ALLOWED_ACE_TYPE,
+                    _ACCESS_DENIED_ACE_TYPE,
+                } and advapi32.EqualSid(ace_val + 8, sid_ptr):
+                    continue
+                if header.AceType == _ACCESS_DENIED_ACE_TYPE:
+                    kept_denies.append((ace_val, int(header.AceSize)))
+                else:
+                    kept_others.append((ace_val, int(header.AceSize)))
+
+        sid_len = int(advapi32.GetLengthSid(sid_ptr))
+        raw_acl_size = (
+            8
+            + sum(sz for _, sz in kept_denies)
+            + sum(sz for _, sz in kept_others)
+            + (12 + sid_len if access_mode in {_GRANT_ACCESS, _DENY_ACCESS} else 0)
+            + 64
+        )
+        new_acl_size = (raw_acl_size + 3) & ~3
+        acl_buf = (ctypes.c_byte * new_acl_size)()
+        acl_ptr = ctypes.cast(acl_buf, ctypes.c_void_p)
+        if not advapi32.InitializeAcl(acl_ptr, new_acl_size, _ACL_REVISION):
+            return _win32_last_error()
+
         inheritance = (
             _NO_INHERITANCE
             if access_mode == _REVOKE_ACCESS or not os.path.isdir(path_str)
             else _SUB_CONTAINERS_AND_OBJECTS_INHERIT
         )
-        ea = _ExplicitAccessW()
-        ea.grfAccessPermissions = permissions
-        ea.grfAccessMode = access_mode
-        ea.grfInheritance = inheritance
-        ea.Trustee.pMultipleTrustee = None
-        ea.Trustee.MultipleTrusteeOperation = 0
-        ea.Trustee.TrusteeForm = _TRUSTEE_IS_SID
-        ea.Trustee.TrusteeType = _TRUSTEE_IS_UNKNOWN
-        ea.Trustee.ptstrName = sid_ptr
+        if access_mode == _DENY_ACCESS and not advapi32.AddAccessDeniedAceEx(
+            acl_ptr, _ACL_REVISION, inheritance, permissions, sid_ptr
+        ):
+            return _win32_last_error()
 
-        err = advapi32.SetEntriesInAclW(
-            1,
-            ctypes.byref(ea),
-            p_old_dacl.value,
-            ctypes.byref(p_new_dacl),
-        )
-        if err != 0:
-            return int(err)
+        for ace_val, ace_size in kept_denies:
+            if not advapi32.AddAce(
+                acl_ptr, _ACL_REVISION, _MAXDWORD, ace_val, ace_size
+            ):
+                return _win32_last_error()
+
+        for ace_val, ace_size in kept_others:
+            if not advapi32.AddAce(
+                acl_ptr, _ACL_REVISION, _MAXDWORD, ace_val, ace_size
+            ):
+                return _win32_last_error()
+
+        if access_mode == _GRANT_ACCESS and not advapi32.AddAccessAllowedAceEx(
+            acl_ptr, _ACL_REVISION, inheritance, permissions, sid_ptr
+        ):
+            return _win32_last_error()
 
         err = advapi32.SetNamedSecurityInfoW(
             path_str,
@@ -369,13 +470,11 @@ def _set_sid_acl(
             _DACL_SECURITY_INFORMATION,
             None,
             None,
-            p_new_dacl.value,
+            acl_ptr,
             None,
         )
         return int(err)
     finally:
-        if p_new_dacl.value:
-            kernel32.LocalFree(p_new_dacl.value)
         if p_sd.value:
             kernel32.LocalFree(p_sd.value)
 
@@ -710,7 +809,12 @@ def run_appcontainer_spec(spec_path: Path) -> int:
             kernel32.CloseHandle(ctypes.c_void_p(job_handle))
         if appcontainer_sid.value:
             sid_val = int(appcontainer_sid.value)
+            seen_cleanup: set[str] = set()
             for path_str in reversed(acl_touched_paths):
+                norm = os.path.normcase(path_str)
+                if norm in seen_cleanup:
+                    continue
+                seen_cleanup.add(norm)
                 if os.path.exists(path_str):
                     _set_sid_acl(
                         advapi32,

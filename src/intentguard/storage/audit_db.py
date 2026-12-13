@@ -181,7 +181,6 @@ class AuditDB:
         *,
         canary_salt_path: str | Path | None = None,
         hmac_key_path: str | Path | None = None,
-        jsonl_sink_path: str | Path | None = None,
         read_only: bool = False,
     ) -> None:
         database_path = str(path)
@@ -192,9 +191,6 @@ class AuditDB:
         )
         self._explicit_hmac_key_path = (
             Path(hmac_key_path) if hmac_key_path is not None else None
-        )
-        self.jsonl_sink_path: Path | None = (
-            Path(jsonl_sink_path) if jsonl_sink_path is not None else None
         )
         self._canary_salt: bytes | None = None
         self._audit_hmac_key: bytes | None = None
@@ -711,23 +707,6 @@ class AuditDB:
                 self._connection.rollback()
             raise
 
-        self._append_jsonl_sink(
-            AuditRecord(
-                id=row_id,
-                timestamp=committed_ts,
-                session_id=target_session,
-                tool_name="session_reset",
-                decision="SESSION_RESET",
-                reason=str(redact_sensitive_data(full_reason)),
-                session_state="CLEAN",
-                session_state_before=previous_taint,
-                session_state_after="CLEAN",
-                server_name=server_label,
-                prev_hash=prev_hash,
-                event_hash=event_hash,
-                transport="stdio",
-            )
-        )
         return {
             "audit_id": row_id,
             "reset_id": reset_id,
@@ -1096,65 +1075,6 @@ class AuditDB:
             ) from error
         return cls._utc_timestamp(parsed)
 
-    def _append_jsonl_sink(self, record: AuditRecord) -> None:
-        if self.jsonl_sink_path is None:
-            return
-        sink_path = self.jsonl_sink_path
-        if sink_path.is_symlink():
-            raise PermissionError(
-                f"Refusing to write audit JSONL sink through a symlink: {sink_path}"
-            )
-        payload = redact_sensitive_data(
-            {
-                "timestamp": record.timestamp,
-                "session_id": record.session_id,
-                "server_name": record.server_name,
-                "transport": record.transport,
-                "tool_name": record.tool_name,
-                "decision": record.decision,
-                "reason": record.reason,
-                "session_state_before": record.session_state_before,
-                "session_state_after": record.session_state_after,
-                "event_hash": record.event_hash,
-            }
-        )
-        encoded = (
-            json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-        sink_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            descriptor = os.open(sink_path, flags, 0o600)
-        except OSError as error:
-            if error.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
-                raise PermissionError(
-                    f"Refusing to write audit JSONL sink through a symlink: {sink_path}"
-                ) from error
-            raise
-        try:
-            file_stat = os.fstat(descriptor)
-            if not stat.S_ISREG(file_stat.st_mode):
-                raise PermissionError(
-                    f"Audit JSONL sink target must be a regular file: {sink_path}"
-                )
-            if sys.platform != "win32":
-                if hasattr(os, "fchmod"):
-                    os.fchmod(descriptor, 0o600)
-                else:
-                    os.chmod(sink_path, 0o600)
-        except BaseException:
-            os.close(descriptor)
-            raise
-        with os.fdopen(descriptor, "ab") as handle:
-            handle.write(encoded)
-            handle.flush()
-
     def record_decision(
         self,
         session_id: str,
@@ -1211,7 +1131,6 @@ class AuditDB:
             event_hash=event_hash,
             transport=transport,
         )
-        self._append_jsonl_sink(record)
         return record
 
     def query_decisions(
@@ -1418,23 +1337,6 @@ class AuditDB:
             timestamp=timestamp,
         )
         self._connection.commit()
-        self._append_jsonl_sink(
-            AuditRecord(
-                id=row_id,
-                timestamp=committed_ts,
-                session_id=session_id,
-                tool_name=tool_name,
-                decision="ASK_USER",
-                reason=str(redact_sensitive_data(ask_reason)),
-                session_state=taint_state,
-                session_state_before=taint_state,
-                session_state_after=taint_state,
-                server_name=safe_server_name,
-                prev_hash=prev_hash,
-                event_hash=event_hash,
-                transport=transport,
-            )
-        )
 
     def resolve_approval(
         self,
@@ -1507,23 +1409,6 @@ class AuditDB:
                         transport=row["transport"],
                     )
                     self._connection.commit()
-                    self._append_jsonl_sink(
-                        AuditRecord(
-                            id=row_id,
-                            timestamp=committed_ts,
-                            session_id=str(row["session_id"]),
-                            tool_name=str(row["tool_name"]),
-                            decision="DENIED",
-                            reason=deny_reason,
-                            session_state=state_before,
-                            session_state_before=state_before,
-                            session_state_after=state_before,
-                            server_name=row["server_name"],
-                            prev_hash=prev_hash,
-                            event_hash=event_hash,
-                            transport=str(row["transport"]),
-                        )
-                    )
                     raise PermissionError(
                         "SECRET_TAINT sessions cannot be declassified."
                     )
@@ -1563,27 +1448,6 @@ class AuditDB:
                     transport=row["transport"],
                 )
                 self._connection.commit()
-                self._append_jsonl_sink(
-                    AuditRecord(
-                        id=row_id,
-                        timestamp=committed_ts,
-                        session_id=str(row["session_id"]),
-                        tool_name=str(row["tool_name"]),
-                        decision="DECLASSIFIED",
-                        reason=str(redact_sensitive_data(reason)),
-                        session_state="CLEAN",
-                        session_state_before=state_before,
-                        session_state_after="CLEAN",
-                        server_name=(
-                            str(redact_sensitive_data(row["server_name"]))
-                            if row["server_name"] is not None
-                            else None
-                        ),
-                        prev_hash=prev_hash,
-                        event_hash=event_hash,
-                        transport=str(row["transport"]),
-                    )
-                )
                 return True
             except PermissionError:
                 if self._connection.in_transaction:
@@ -1654,28 +1518,6 @@ class AuditDB:
                     transport=row["transport"],
                 )
                 self._connection.commit()
-                self._append_jsonl_sink(repin_record)
-                self._append_jsonl_sink(
-                    AuditRecord(
-                        id=row_id,
-                        timestamp=committed_ts,
-                        session_id=str(row["session_id"]),
-                        tool_name=str(row["tool_name"]),
-                        decision="APPROVE_REPIN",
-                        reason=str(redact_sensitive_data(reason)),
-                        session_state=state_before,
-                        session_state_before=state_before,
-                        session_state_after=state_before,
-                        server_name=(
-                            str(redact_sensitive_data(row["server_name"]))
-                            if row["server_name"] is not None
-                            else None
-                        ),
-                        prev_hash=prev_hash,
-                        event_hash=event_hash,
-                        transport=str(row["transport"]),
-                    )
-                )
                 return True
             except PermissionError:
                 if self._connection.in_transaction:
@@ -1744,27 +1586,6 @@ class AuditDB:
             if self._connection.in_transaction:
                 self._connection.rollback()
             raise
-        self._append_jsonl_sink(
-            AuditRecord(
-                id=row_id,
-                timestamp=committed_ts,
-                session_id=str(row["session_id"]),
-                tool_name=str(row["tool_name"]),
-                decision=result,
-                reason=str(redact_sensitive_data(reason)),
-                session_state=state_after,
-                session_state_before=state_before,
-                session_state_after=state_after,
-                server_name=(
-                    str(redact_sensitive_data(row["server_name"]))
-                    if row["server_name"] is not None
-                    else None
-                ),
-                prev_hash=prev_hash,
-                event_hash=event_hash,
-                transport=str(row["transport"]),
-            )
-        )
         return True
 
     def repin_tool_schema(
@@ -1792,7 +1613,6 @@ class AuditDB:
                 self._connection.rollback()
                 return False
             self._connection.commit()
-            self._append_jsonl_sink(repin_record)
             return True
         except Exception:
             self._connection.rollback()

@@ -434,9 +434,6 @@ async def test_e2e_stdio_default_benign_dev_and_env_deny_audit_doctor() -> None:
         verify_proc = _run_cli("audit", "verify", "--db", str(db_path), cwd=ws)
         assert verify_proc.returncode == 0, verify_proc.stderr
 
-        doctor_proc = _run_cli("doctor", "--db", str(db_path), cwd=ws)
-        assert doctor_proc.returncode == 0, doctor_proc.stderr
-
 
 @pytest.mark.asyncio
 async def test_e2e_stdio_strict_secret_canary_and_schema_drift_block() -> None:

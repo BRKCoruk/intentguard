@@ -15,8 +15,6 @@ from fastapi.testclient import TestClient
 
 from intentguard import __version__
 from intentguard.cli import main as cli_main
-from intentguard.config_installer import install_config
-from intentguard.doctor import _check_audit_db, _check_mcp_config, _check_policy
 from intentguard.engine.policy_engine import Decision, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.engine.state import TaintState, TaintStateMachine
@@ -163,30 +161,8 @@ def test_cli_version_help_workspace_and_readonly_audit(
     assert "list_files" in capsys.readouterr().out
     assert db_path.stat().st_mtime_ns == before_ns
 
-    cfg_path = tmp_path / "mcp.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "fs": {"command": "node", "args": ["srv.js"]},
-                    "remote": {"url": "https://mcp.example.com/mcp"},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    proxy_cmds: list[str] = []
-    ws = tmp_path / "proj"
-    ws.mkdir()
-    assert install_config(cfg_path, workspace=ws, proxy_commands=proxy_cmds) == 2
-    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert "--workspace" in saved["mcpServers"]["fs"]["args"]
-    assert str(ws) in saved["mcpServers"]["fs"]["args"]
-    assert "--workspace" in proxy_cmds[0]
-    assert str(ws) in proxy_cmds[0]
 
-
-def test_explain_multipath_and_doctor_checks(tmp_path: Path) -> None:
+def test_explain_multipath(tmp_path: Path) -> None:
     # Multi-path evaluation catches sensitive secondary argument
     explained = explain_policy_decision(
         workspace=tmp_path,
@@ -199,53 +175,6 @@ def test_explain_multipath_and_doctor_checks(tmp_path: Path) -> None:
     )
     assert explained["decision"] == Decision.ASK_USER.value
     assert explained.get("extracted_paths") == ["notes.txt", ".env"]
-
-    # Doctor profile label precedence fix
-    default_chk = _check_policy(None, profile=None)
-    strict_chk = _check_policy(None, profile="strict")
-    custom_yaml = tmp_path / "custom.yaml"
-    custom_yaml.write_text("{}\n", encoding="utf-8")
-    custom_chk = _check_policy(custom_yaml, profile=None)
-    assert "profile=default" in default_chk.summary
-    assert "profile=strict" in strict_chk.summary
-    assert "profile=custom" in custom_chk.summary
-
-    # Doctor warns on legacy_rows > 0 in AuditDB
-    legacy_db = tmp_path / "legacy.sqlite3"
-    with AuditDB(legacy_db):
-        pass
-    conn = sqlite3.connect(legacy_db)
-    conn.execute(
-        "INSERT INTO audit_logs (timestamp, session_id, tool_name, decision, reason, session_state) "
-        "VALUES ('2025-01-01T00:00:00+00:00', 'old', 't', 'ALLOW', 'legacy', 'CLEAN')"
-    )
-    conn.commit()
-    conn.close()
-    with AuditDB(legacy_db) as db:
-        db.record_decision("s1", "list_files", "ALLOW", "signed", "CLEAN")
-    audit_chk = _check_audit_db(legacy_db)
-    assert audit_chk.status == "WARN"
-    assert any("legacy row" in w for w in audit_chk.warnings)
-
-    # Doctor detects unrecognized serverUrl key and missing backup entry
-    cfg = tmp_path / "client.json"
-    bak = tmp_path / "client.json.bak"
-    bak.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
-    cfg.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "alt": {"serverUrl": "https://remote.example/sse"},
-                    "local": {"url": "http://127.0.0.1:8766/mcp"},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    mcp_chk = _check_mcp_config(cfg)
-    assert mcp_chk.status == "WARN"
-    assert any("serverUrl" in w for w in mcp_chk.warnings)
-    assert any("has no original entry in 'client.json.bak'" in w for w in mcp_chk.warnings)
 
 
 def test_tty_prompt_sanitizes_ansi_times_out_and_serializes(
@@ -341,9 +270,6 @@ def test_audit_db_indexes_streaming_and_dashboard_readonly_ux(tmp_path: Path) ->
     headers = {"X-IntentGuard-Token": hub.csrf_token}
     assert client.get("/api/events", headers=headers).status_code == 200
     assert client.get("/api/audit", headers=headers).status_code == 200
-    exp = client.get("/api/audit/export?format=json", headers=headers)
-    assert exp.status_code == 200
-    assert len(exp.json()) == 5
 
     html = client.get(f"/?token={hub.csrf_token}").text
     assert "markAuthFailed" in html

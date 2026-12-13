@@ -554,7 +554,6 @@ class PolicyEngine:
         config: PolicyConfig | None = None,
         audit_db_path: str | Path | None = None,
         provenance: ProvenanceTracker | None = None,
-        audit_jsonl_path: str | Path | None = None,
         *,
         profile: str | None = None,
     ) -> None:
@@ -565,15 +564,6 @@ class PolicyEngine:
             if audit_db_path is not None and str(audit_db_path) != ":memory:"
             else None
         )
-        if audit_jsonl_path is not None:
-            resolved_jsonl = Path(audit_jsonl_path).expanduser()
-            if not resolved_jsonl.is_absolute():
-                resolved_jsonl = self.workspace / resolved_jsonl
-            self._audit_jsonl_path: Path | None = Path(
-                os.path.realpath(os.fspath(resolved_jsonl))
-            )
-        else:
-            self._audit_jsonl_path = None
         if config is not None and (policy_path is not None or profile is not None):
             raise ValueError("Provide either config or policy_path/profile, not both.")
         if config is None:
@@ -1379,7 +1369,6 @@ class PolicyEngine:
             xdg_runtime,
             userprofile,
             self._audit_db_path,
-            self._audit_jsonl_path,
             tuple(self.config.no_access_paths),
         )
         if self._no_access_patterns_cache is not None and self._no_access_cache_key == key:
@@ -1401,8 +1390,6 @@ class PolicyEngine:
             dynamic_patterns.extend(
                 [db_str, f"{db_str}-wal", f"{db_str}-shm", f"{db_str}-journal"]
             )
-        if self._audit_jsonl_path is not None:
-            dynamic_patterns.append(os.fspath(self._audit_jsonl_path))
         combined = [*self.config.no_access_paths, *dynamic_patterns]
         self._no_access_cache_key = key
         self._no_access_patterns_cache = combined
@@ -1412,21 +1399,12 @@ class PolicyEngine:
         if "\x00" in path:
             return True
         cleaned = _strip_ntfs_ads(path)
-        resolved_norm: str | None = None
-        if self._active_policy_path is not None or self._audit_jsonl_path is not None:
+        if self._active_policy_path is not None:
             resolved_norm = os.path.normcase(
                 cleaned if (is_canonical and cleaned == path) else os.path.realpath(cleaned)
             ).lower()
-        if (
-            self._active_policy_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path)).lower()
-        ):
-            return True
-        if (
-            self._audit_jsonl_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path)).lower()
-        ):
-            return True
+            if resolved_norm == os.path.normcase(os.fspath(self._active_policy_path)).lower():
+                return True
         return matches_path_patterns(
             cleaned,
             self.workspace,
@@ -1439,20 +1417,12 @@ class PolicyEngine:
         cleaned = _strip_ntfs_ads(path)
         if matches_path_patterns(cleaned, self.workspace, self.config.protected_paths):
             return True
-        resolved_norm: str | None = None
-        if self._active_policy_path is not None or self._audit_jsonl_path is not None:
+        if self._active_policy_path is not None:
             resolved_norm = os.path.normcase(
                 cleaned if (is_canonical and cleaned == path) else os.path.realpath(cleaned)
             ).lower()
-        if (
-            self._active_policy_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._active_policy_path)).lower()
-        ):
-            return True
-        return (
-            self._audit_jsonl_path is not None
-            and resolved_norm == os.path.normcase(os.fspath(self._audit_jsonl_path)).lower()
-        )
+            return resolved_norm == os.path.normcase(os.fspath(self._active_policy_path)).lower()
+        return False
 
     def _is_shell_tool(
         self, tool_name: str | None, config: PolicyConfig | None = None
@@ -1667,8 +1637,6 @@ class PolicyEngine:
             targets.append(self._active_policy_path)
         if self._audit_db_path is not None:
             targets.append(self._audit_db_path)
-        if self._audit_jsonl_path is not None:
-            targets.append(self._audit_jsonl_path)
         return self._shell_glob_matches_any_target(canonical_path, targets)
 
     def _is_protected_shell_path(self, canonical_path: str) -> bool:
@@ -1698,8 +1666,6 @@ class PolicyEngine:
         ]
         if self._active_policy_path is not None:
             targets.append(self._active_policy_path)
-        if self._audit_jsonl_path is not None:
-            targets.append(self._audit_jsonl_path)
         return self._shell_glob_matches_any_target(canonical_path, targets)
 
     @staticmethod

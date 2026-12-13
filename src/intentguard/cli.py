@@ -4,22 +4,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sqlite3
 import sys
 import uuid
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import TypedDict
 
 from intentguard import __version__
-from intentguard.config_installer import install_config, uninstall_config
-from intentguard.doctor import run_doctor
 from intentguard.engine.policy_engine import BUILTIN_PROFILES, PolicyEngine
 from intentguard.engine.provenance import ProvenanceTracker
 from intentguard.hitl.dashboard import DashboardServer, acquire_dashboard
 from intentguard.policy_cli import (
     run_policy_check,
     run_policy_explain,
-    run_policy_replay,
 )
 from intentguard.proxy.http_streamable import (
     create_http_proxy_app,
@@ -27,15 +25,13 @@ from intentguard.proxy.http_streamable import (
     serve_http_proxy,
 )
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
-from intentguard.storage.audit_db import AuditDB
-from intentguard.storage.audit_export import export_audit, write_export_file
+from intentguard.storage.audit_db import AuditDB, redact_sensitive_data
 
 
 class _RunWrapKwargs(TypedDict, total=False):
     policy_path: Path | None
     profile: str | None
     dashboard_connect_port: int | None
-    jsonl_sink_path: Path | None
 
 
 def _open_readonly_audit_db(database_path: Path) -> AuditDB:
@@ -46,15 +42,37 @@ def _open_readonly_audit_db(database_path: Path) -> AuditDB:
     return AuditDB(database_path, read_only=True)
 
 
-def _audit_command(database_path: Path, limit: int) -> int:
+def _audit_command(database_path: Path, limit: int, *, as_json: bool = False) -> int:
     try:
         with _open_readonly_audit_db(database_path) as database:
-            for record in reversed(database.recent(limit)):
-                print(
-                    f"{record.timestamp} session={record.session_id} "
-                    f"tool={record.tool_name} decision={record.decision} "
-                    f"state={record.session_state} reason={record.reason}"
+            records = list(reversed(database.recent(limit)))
+        if as_json:
+            payload = [
+                redact_sensitive_data(
+                    {
+                        "id": record.id,
+                        "timestamp": record.timestamp,
+                        "session_id": record.session_id,
+                        "server_name": record.server_name,
+                        "transport": record.transport,
+                        "tool_name": record.tool_name,
+                        "decision": record.decision,
+                        "reason": record.reason,
+                        "session_state_before": record.session_state_before,
+                        "session_state_after": record.session_state_after,
+                        "event_hash": record.event_hash,
+                    }
                 )
+                for record in records
+            ]
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        for record in records:
+            print(
+                f"{record.timestamp} session={record.session_id} "
+                f"tool={record.tool_name} decision={record.decision} "
+                f"state={record.session_state} reason={record.reason}"
+            )
     except (OSError, sqlite3.Error, ValueError) as error:
         print(f"IntentGuard audit failed: {error}", file=sys.stderr)
         return 1
@@ -83,38 +101,6 @@ def _audit_verify_command(database_path: Path) -> int:
         return 1
 
 
-def _audit_export_command(
-    database_path: Path,
-    fmt: Literal["json", "csv"],
-    *,
-    output_path: Path | None = None,
-    limit: int | None = None,
-    decision: str | None = None,
-    server_name: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-) -> int:
-    try:
-        with _open_readonly_audit_db(database_path) as database:
-            payload = export_audit(
-                database,
-                fmt,
-                limit=limit,
-                decision=decision,
-                server_name=server_name,
-                since=since,
-                until=until,
-            )
-        if output_path is None:
-            sys.stdout.write(payload)
-        else:
-            write_export_file(output_path, payload)
-    except (OSError, sqlite3.Error, ValueError) as error:
-        print(f"IntentGuard audit export failed: {error}", file=sys.stderr)
-        return 1
-    return 0
-
-
 def _session_reset_command(
     database_path: Path,
     *,
@@ -122,7 +108,6 @@ def _session_reset_command(
     reset_all: bool = False,
     confirm: bool = False,
     reason: str | None = None,
-    jsonl_sink_path: Path | None = None,
 ) -> int:
     if not confirm:
         print(
@@ -136,7 +121,7 @@ def _session_reset_command(
             raise FileNotFoundError(
                 f"Audit database does not exist: {database_path}"
             )
-        with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
+        with AuditDB(database_path) as database:
             result = database.reset_taint_session(
                 session_id=session_id,
                 reset_all=(reset_all or session_id is None),
@@ -164,7 +149,6 @@ async def _run_wrap(
     server_name: str | None = None,
     policy_path: Path | None = None,
     dashboard_connect_port: int | None = None,
-    jsonl_sink_path: Path | None = None,
     profile: str | None = None,
 ) -> int:
     if policy_path is not None and profile is not None:
@@ -183,15 +167,13 @@ async def _run_wrap(
                 workspace=workspace,
                 connect_only=(dashboard_connect_port is not None),
                 record_audit=False,
-                jsonl_sink_path=jsonl_sink_path,
             )
-        with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
+        with AuditDB(database_path) as database:
             engine = PolicyEngine(
                 workspace,
                 policy_path=policy_path,
                 profile=profile,
                 audit_db_path=database_path,
-                audit_jsonl_path=jsonl_sink_path,
             )
             provenance = ProvenanceTracker(workspace, database)
             wrap_kwargs: dict[str, object] = {
@@ -232,7 +214,6 @@ async def _run_http_proxy(
     server_name: str | None,
     allowed_upstream: list[str] | None,
     dashboard_connect_port: int | None = None,
-    jsonl_sink_path: Path | None = None,
     profile: str | None = None,
 ) -> None:
     if policy_path is not None and profile is not None:
@@ -251,15 +232,13 @@ async def _run_http_proxy(
                 workspace=workspace,
                 connect_only=(dashboard_connect_port is not None),
                 record_audit=False,
-                jsonl_sink_path=jsonl_sink_path,
             )
-        with AuditDB(database_path, jsonl_sink_path=jsonl_sink_path) as database:
+        with AuditDB(database_path) as database:
             engine = PolicyEngine(
                 workspace,
                 policy_path=policy_path,
                 profile=profile,
                 audit_db_path=database_path,
-                audit_jsonl_path=jsonl_sink_path,
             )
             provenance = ProvenanceTracker(workspace, database)
             app = create_http_proxy_app(
@@ -343,11 +322,6 @@ def main(argv: list[str] | None = None) -> int:
             default=None,
             help="Workspace root directory (defaults to current working directory).",
         )
-        wrap_parser.add_argument(
-            "--audit-jsonl",
-            type=Path,
-            help="Optional JSONL file sink for structured audit decisions.",
-        )
         try:
             separator = arguments.index("--")
         except ValueError:
@@ -357,7 +331,6 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
                 "[--server-name NAME] [--policy PATH | --profile PROFILE] [--db PATH] "
-                "[--audit-jsonl PATH] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
             )
@@ -387,8 +360,6 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["profile"] = wrap_options.profile
             if wrap_options.dashboard_connect is not None:
                 run_kwargs["dashboard_connect_port"] = wrap_options.dashboard_connect
-            if wrap_options.audit_jsonl is not None:
-                run_kwargs["jsonl_sink_path"] = wrap_options.audit_jsonl
             return asyncio.run(
                 _run_wrap(
                     target,
@@ -424,6 +395,12 @@ def main(argv: list[str] | None = None) -> int:
         help="SQLite audit database path.",
     )
     audit_parser.add_argument("--limit", type=int, default=20)
+    audit_parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit redacted audit records as JSON.",
+    )
     audit_actions = audit_parser.add_subparsers(dest="audit_action")
     verify_parser = audit_actions.add_parser(
         "verify", help="Verify the cryptographic audit hash chain."
@@ -434,94 +411,6 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
     )
-    export_parser = audit_actions.add_parser(
-        "export", help="Export audit decisions as JSON or RFC 4180 CSV."
-    )
-    export_parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path(".intentguard") / "audit.sqlite3",
-        help="SQLite audit database path.",
-    )
-    export_parser.add_argument(
-        "--format",
-        choices=["json", "csv"],
-        required=True,
-        help="Output format (json or csv).",
-    )
-    export_parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Destination file path (defaults to stdout).",
-    )
-    export_parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="Maximum number of most recent matching decisions to export.",
-    )
-    export_parser.add_argument(
-        "--decision",
-        default=None,
-        help="Filter by exact decision value (e.g. DENY, ALLOW, ASK_USER).",
-    )
-    export_parser.add_argument(
-        "--server-name",
-        default=None,
-        help="Filter by exact server name.",
-    )
-    export_parser.add_argument(
-        "--since",
-        default=None,
-        help="Filter decisions at or after this ISO-8601 UTC timestamp.",
-    )
-    export_parser.add_argument(
-        "--until",
-        default=None,
-        help="Filter decisions at or before this ISO-8601 UTC timestamp.",
-    )
-    install_parser = subparsers.add_parser(
-        "install",
-        help="Wrap stdio servers and configure remote MCP proxies.",
-    )
-    install_parser.add_argument("--config", type=Path, required=True)
-    install_policy = install_parser.add_mutually_exclusive_group()
-    install_policy.add_argument("--policy", type=Path)
-    install_policy.add_argument(
-        "--profile",
-        choices=list(BUILTIN_PROFILES),
-        default=None,
-        help="Built-in policy profile to load (default or strict).",
-    )
-    install_parser.add_argument("--db", type=Path)
-    install_parser.add_argument(
-        "--workspace",
-        type=Path,
-        default=None,
-        help="Workspace root forwarded to wrapped server commands.",
-    )
-    install_parser.add_argument("--intentguard-bin", default="intentguard")
-    install_parser.add_argument(
-        "--proxy-port",
-        type=int,
-        default=8766,
-        help="Starting loopback port for remote MCP proxies (default: 8766).",
-    )
-    install_parser.add_argument(
-        "--dashboard",
-        nargs="?",
-        const=8765,
-        default=None,
-        type=int,
-        metavar="PORT",
-        help="Add --dashboard [PORT] to wrapped stdio and remote proxy commands.",
-    )
-    uninstall_parser = subparsers.add_parser(
-        "uninstall",
-        help="Restore stdio commands and remote URLs in a client configuration.",
-    )
-    uninstall_parser.add_argument("--config", type=Path, required=True)
     proxy_parser = subparsers.add_parser(
         "proxy", help="Proxy and inspect an upstream Streamable HTTP MCP server."
     )
@@ -557,11 +446,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Workspace root directory (defaults to current working directory).",
-    )
-    proxy_parser.add_argument(
-        "--audit-jsonl",
-        type=Path,
-        help="Optional JSONL file sink for structured audit decisions.",
     )
     proxy_dashboard = proxy_parser.add_mutually_exclusive_group()
     proxy_dashboard.add_argument(
@@ -604,11 +488,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Workspace root directory (defaults to current working directory).",
-    )
-    dashboard_parser.add_argument(
-        "--audit-jsonl",
-        type=Path,
-        help="Optional JSONL file sink for structured audit decisions.",
     )
     policy_parser = subparsers.add_parser(
         "policy", help="Validate policy YAML files and explain dry-run decisions."
@@ -689,67 +568,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
-    policy_replay_parser = policy_actions.add_parser(
-        "replay",
-        help="Replay recorded approval events or a JSONL trace offline against a candidate policy.",
-    )
-    policy_replay_source = policy_replay_parser.add_mutually_exclusive_group()
-    policy_replay_source.add_argument(
-        "--policy",
-        type=Path,
-        help="Candidate policy YAML file to evaluate (defaults to packaged policy).",
-    )
-    policy_replay_source.add_argument(
-        "--profile",
-        choices=list(BUILTIN_PROFILES),
-        default=None,
-        help="Candidate built-in policy profile (default or strict).",
-    )
-    policy_replay_baseline = policy_replay_parser.add_mutually_exclusive_group()
-    policy_replay_baseline.add_argument(
-        "--baseline-policy",
-        type=Path,
-        default=None,
-        help="Optional baseline policy YAML to compare against.",
-    )
-    policy_replay_baseline.add_argument(
-        "--baseline-profile",
-        choices=list(BUILTIN_PROFILES),
-        default=None,
-        help="Optional baseline built-in profile (default or strict).",
-    )
-    policy_replay_input = policy_replay_parser.add_mutually_exclusive_group()
-    policy_replay_input.add_argument(
-        "--db",
-        type=Path,
-        default=None,
-        help="SQLite audit database path to replay approval events from read-only.",
-    )
-    policy_replay_input.add_argument(
-        "--input",
-        dest="input_path",
-        type=Path,
-        default=None,
-        help="JSONL trace file of historical MCP tool requests to replay.",
-    )
-    policy_replay_parser.add_argument(
-        "--workspace",
-        type=Path,
-        default=None,
-        help="Workspace root directory (defaults to current working directory).",
-    )
-    policy_replay_parser.add_argument(
-        "--limit",
-        type=int,
-        default=200,
-        help="Maximum number of events to replay (default: 200).",
-    )
-    policy_replay_parser.add_argument(
-        "--json",
-        dest="as_json",
-        action="store_true",
-        help="Emit machine-readable JSON output.",
-    )
     session_parser = subparsers.add_parser(
         "session", help="Manage local IntentGuard taint sessions (human-only)."
     )
@@ -763,12 +581,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path(".intentguard") / "audit.sqlite3",
         help="SQLite audit database path.",
-    )
-    session_reset_parser.add_argument(
-        "--audit-jsonl",
-        type=Path,
-        default=None,
-        help="Optional JSONL file sink for recording the SESSION_RESET audit event.",
     )
     session_reset_scope = session_reset_parser.add_mutually_exclusive_group()
     session_reset_scope.add_argument(
@@ -792,56 +604,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional operator reason recorded in the hash-chained audit log.",
     )
-    doctor_parser = subparsers.add_parser(
-        "doctor",
-        help="Run read-only environment, sandbox, policy, audit DB, and config diagnostics.",
-    )
-    doctor_policy = doctor_parser.add_mutually_exclusive_group()
-    doctor_policy.add_argument(
-        "--policy",
-        type=Path,
-        default=None,
-        help="Policy YAML file to validate (defaults to packaged policy).",
-    )
-    doctor_policy.add_argument(
-        "--profile",
-        choices=list(BUILTIN_PROFILES),
-        default=None,
-        help="Built-in policy profile to validate (default or strict).",
-    )
-    doctor_parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path(".intentguard") / "audit.sqlite3",
-        help="SQLite audit database path to verify read-only.",
-    )
-    doctor_parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help="Optional MCP client JSON configuration path to inspect read-only.",
-    )
-    doctor_parser.add_argument(
-        "--json",
-        dest="as_json",
-        action="store_true",
-        help="Emit machine-readable JSON diagnostics.",
-    )
-    doctor_parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Exit non-zero on warnings as well as failures.",
-    )
     parsed = parser.parse_args(arguments)
-    if parsed.subcommand == "doctor":
-        return run_doctor(
-            policy_path=parsed.policy,
-            profile=parsed.profile,
-            database_path=parsed.db,
-            config_path=parsed.config,
-            as_json=parsed.as_json,
-            strict=parsed.strict,
-        )
     if parsed.subcommand == "session":
         return _session_reset_command(
             parsed.db,
@@ -849,29 +612,10 @@ def main(argv: list[str] | None = None) -> int:
             reset_all=parsed.reset_all,
             confirm=parsed.confirm,
             reason=parsed.reason,
-            jsonl_sink_path=parsed.audit_jsonl,
         )
     if parsed.subcommand == "policy":
         if parsed.policy_action == "check":
             return run_policy_check(parsed.policy, profile=parsed.profile)
-        if parsed.policy_action == "replay":
-            replay_ws = (
-                parsed.workspace if parsed.workspace is not None else Path.cwd()
-            )
-            replay_db = parsed.db
-            if replay_db is None and parsed.input_path is None:
-                replay_db = replay_ws / ".intentguard" / "audit.sqlite3"
-            return run_policy_replay(
-                workspace=replay_ws,
-                policy_path=parsed.policy,
-                profile=parsed.profile,
-                baseline_policy_path=parsed.baseline_policy,
-                baseline_profile=parsed.baseline_profile,
-                database_path=replay_db,
-                input_path=parsed.input_path,
-                limit=parsed.limit,
-                as_json=parsed.as_json,
-            )
         return run_policy_explain(
             policy_path=parsed.policy,
             profile=parsed.profile,
@@ -888,57 +632,9 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.subcommand == "audit":
         if parsed.audit_action == "verify":
             return _audit_verify_command(parsed.db)
-        if parsed.audit_action == "export":
-            if parsed.limit is not None and parsed.limit < 1:
-                parser.error("--limit must be a positive integer.")
-            return _audit_export_command(
-                parsed.db,
-                parsed.format,
-                output_path=parsed.output,
-                limit=parsed.limit,
-                decision=parsed.decision,
-                server_name=parsed.server_name,
-                since=parsed.since,
-                until=parsed.until,
-            )
         if parsed.limit < 1:
             parser.error("--limit must be a positive integer.")
-        return _audit_command(parsed.db, parsed.limit)
-    if parsed.subcommand == "install":
-        proxy_commands: list[str] = []
-        try:
-            install_kwargs: dict[str, object] = {
-                "policy_path": parsed.policy,
-                "profile": parsed.profile,
-                "database_path": parsed.db,
-                "intentguard_bin": parsed.intentguard_bin,
-                "proxy_port": parsed.proxy_port,
-                "proxy_commands": proxy_commands,
-                "dashboard_port": parsed.dashboard,
-            }
-            if parsed.workspace is not None:
-                install_kwargs["workspace"] = parsed.workspace
-            changed = install_config(
-                parsed.config,
-                **install_kwargs,  # type: ignore[arg-type]
-            )
-        except (OSError, ValueError) as error:
-            print(f"IntentGuard install failed: {error}", file=sys.stderr)
-            return 1
-        print(f"IntentGuard installed for {changed} MCP server(s).")
-        if proxy_commands:
-            print("Run these commands to start the remote MCP proxies:")
-            for command in proxy_commands:
-                print(f"  {command}")
-        return 0
-    if parsed.subcommand == "uninstall":
-        try:
-            changed = uninstall_config(parsed.config)
-        except (OSError, ValueError) as error:
-            print(f"IntentGuard uninstall failed: {error}", file=sys.stderr)
-            return 1
-        print(f"IntentGuard removed from {changed} MCP server(s).")
-        return 0
+        return _audit_command(parsed.db, parsed.limit, as_json=parsed.as_json)
     if parsed.subcommand == "proxy":
         try:
             host, port = parse_listen_address(
@@ -965,7 +661,6 @@ def main(argv: list[str] | None = None) -> int:
                     parsed.server_name,
                     parsed.allowed_upstream,
                     dashboard_connect_port=parsed.dashboard_connect,
-                    jsonl_sink_path=parsed.audit_jsonl,
                     profile=parsed.profile,
                 )
             )
@@ -985,7 +680,6 @@ def main(argv: list[str] | None = None) -> int:
                 dash_db,
                 port=parsed.port,
                 workspace=dash_workspace,
-                jsonl_sink_path=parsed.audit_jsonl,
             ).serve(announce=True)
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:

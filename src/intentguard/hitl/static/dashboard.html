@@ -86,9 +86,7 @@ button:disabled{opacity:.55;cursor:wait}.approve{background:#1b7957;color:white}
 <option>TOOL_SCHEMA_DRIFT</option><option>TOOL_SCHEMA_DRIFT_DENIED</option>
 <option>TOOL_SCHEMA_REPINNED</option><option>APPROVE_REPIN</option><option>SESSION_RESET</option></select>
 <input id="audit-server" placeholder="Filter by server name" aria-label="Filter by server name" data-i18n-placeholder="filterServer" data-i18n-aria="filterServer">
-<button id="audit-refresh" type="button" class="tab" data-i18n="refresh">Refresh</button>
-<button id="audit-export-json" type="button" class="tab" data-i18n="exportJson">Export JSON</button>
-<button id="audit-export-csv" type="button" class="tab" data-i18n="exportCsv">Export CSV</button></div>
+<button id="audit-refresh" type="button" class="tab" data-i18n="refresh">Refresh</button></div>
 <div id="audit-table" class="empty" data-i18n="loadingAudit">Loading audit records…</div></section>
 <div class="grid">
 <section class="panel"><div class="panel-head"><h2 data-i18n="activeSessionsTitle">Active Sessions</h2>
@@ -106,7 +104,7 @@ const I18N={
   pendingTitle:'Pending Approvals',auditTitle:'Audit History',
   noPending:'No pending approvals',allDecisions:'All decisions',
   filterDecisionAria:'Filter by decision',filterServer:'Filter by server name',
-  refresh:'Refresh',exportJson:'Export JSON',exportCsv:'Export CSV',
+  refresh:'Refresh',
   loadingAudit:'Loading audit records…',
   activeSessionsTitle:'Active Sessions',waitingSessions:'Waiting for sessions…',
   recentEventsTitle:'Recent Policy Events',
@@ -139,7 +137,7 @@ const I18N={
   pendingTitle:'Bekleyen Onaylar',auditTitle:'Denetim Geçmişi (Audit Log)',
   noPending:'Bekleyen onay yok',allDecisions:'Tüm kararlar',
   filterDecisionAria:'Karara göre filtrele',filterServer:'Sunucu adına göre filtrele',
-  refresh:'Yenile',exportJson:'JSON İndir',exportCsv:'CSV İndir',
+  refresh:'Yenile',
   loadingAudit:'Denetim kayıtları yükleniyor…',
   activeSessionsTitle:'Etkin Oturumlar',waitingSessions:'Oturumlar bekleniyor…',
   recentEventsTitle:'Son Politika Olayları',
@@ -255,14 +253,6 @@ async function refreshAudit(){const decision=document.querySelector('#audit-deci
  const response=await fetch(`/api/audit?${query}`,{headers:{'X-IntentGuard-Token':csrf}});
  if(response.status===401||response.status===403){markAuthFailed();return}
  if(response.ok)showAudit((await response.json()).events)}
-async function exportAudit(format){const decision=document.querySelector('#audit-decision').value,
- server=document.querySelector('#audit-server').value.trim(),query=new URLSearchParams({format,limit:'1000'});
- if(decision)query.set('decision',decision);if(server)query.set('server_name',server);
- const response=await fetch(`/api/audit/export?${query}`,{headers:{'X-IntentGuard-Token':csrf}});
- if(!response.ok)return;
- const blob=await response.blob(),url=URL.createObjectURL(blob),link=document.createElement('a');
- link.href=url;link.download=`intentguard-audit.${format}`;document.body.append(link);link.click();link.remove();
- setTimeout(()=>URL.revokeObjectURL(url),1000)}
 function removeApproval(id){const timer=timers.get(id);if(timer)clearInterval(timer);timers.delete(id);
  const card=approvals.querySelector(`[data-approval-id="${CSS.escape(id)}"]`);if(card)card.remove();
  if(lastApprovals)lastApprovals=lastApprovals.filter(item=>item.approval_id!==id);
@@ -395,8 +385,6 @@ document.querySelector('#audit-decision').addEventListener('change',refreshAudit
 document.querySelector('#audit-server').addEventListener('input',()=>{
  clearTimeout(window.auditFilterTimer);window.auditFilterTimer=setTimeout(refreshAudit,250)});
 document.querySelector('#audit-refresh').addEventListener('click',refreshAudit);
-document.querySelector('#audit-export-json').addEventListener('click',()=>exportAudit('json'));
-document.querySelector('#audit-export-csv').addEventListener('click',()=>exportAudit('csv'));
 const resetSessionBtn=document.querySelector('#reset-session-btn'),resetSessionStatus=document.querySelector('#reset-session-status');
 let resetConfirmTimer=null;
 function clearResetConfirm(){

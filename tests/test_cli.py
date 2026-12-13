@@ -78,52 +78,6 @@ def test_audit_verify_cli_rejects_missing_database(tmp_path: Path, capsys) -> No
     assert not missing.exists()
 
 
-def test_install_and_uninstall_cli_commands(tmp_path: Path, capsys) -> None:
-    config_path = tmp_path / "client.json"
-    config_path.write_text(
-        json.dumps({"mcpServers": {"files": {"command": "node", "args": ["fs.js"]}}}),
-        encoding="utf-8",
-    )
-
-    assert main(["install", "--config", str(config_path)]) == 0
-    assert "installed for 1" in capsys.readouterr().out
-    installed = json.loads(config_path.read_text(encoding="utf-8"))
-    assert installed["mcpServers"]["files"]["command"] == "intentguard"
-
-    assert main(["uninstall", "--config", str(config_path)]) == 0
-    assert "removed from 1" in capsys.readouterr().out
-    restored = json.loads(config_path.read_text(encoding="utf-8"))
-    assert restored["mcpServers"]["files"] == {"command": "node", "args": ["fs.js"]}
-
-
-@pytest.mark.parametrize("collection", ["mcpServers", "servers"])
-def test_install_and_uninstall_cli_remote_urls(
-    tmp_path: Path, capsys, collection: str
-) -> None:
-    config_path = tmp_path / "remote-client.json"
-    original = {
-        collection: {
-            "remote": {
-                "type": "http",
-                "url": "https://mcp.example.test/mcp?tenant=private",
-            }
-        }
-    }
-    config_path.write_text(json.dumps(original), encoding="utf-8")
-
-    assert main(["install", "--config", str(config_path)]) == 0
-    install_output = capsys.readouterr().out
-    installed = json.loads(config_path.read_text(encoding="utf-8"))
-    assert installed[collection]["remote"]["url"] == "http://127.0.0.1:8766/mcp"
-    assert "--target \"https://mcp.example.test/mcp?tenant=private\"" in install_output
-    assert "--listen 127.0.0.1:8766" in install_output
-
-    assert main(["install", "--config", str(config_path)]) == 0
-    assert "127.0.0.1:8766" in capsys.readouterr().out
-    assert main(["uninstall", "--config", str(config_path)]) == 0
-    assert json.loads(config_path.read_text(encoding="utf-8")) == original
-
-
 def test_wrap_and_proxy_help_expose_dashboard_connect(capsys) -> None:
     assert main(["wrap", "--help"]) == 0
     wrap_help = capsys.readouterr().out
@@ -152,37 +106,6 @@ def test_wrap_and_proxy_help_expose_dashboard_connect(capsys) -> None:
             ]
         )
     assert mutex_proxy.value.code == 2
-
-
-def test_install_cli_dashboard_flag_and_uninstall(tmp_path: Path, capsys) -> None:
-    config_path = tmp_path / "cli-dashboard.json"
-    original = {
-        "mcpServers": {
-            "files": {"command": "node", "args": ["fs.js"]},
-            "remote": {"type": "http", "url": "https://mcp.example.test/mcp"},
-        }
-    }
-    config_path.write_text(json.dumps(original), encoding="utf-8")
-
-    assert (
-        main(["install", "--config", str(config_path), "--dashboard", "8765"]) == 0
-    )
-    output = capsys.readouterr().out
-    installed = json.loads(config_path.read_text(encoding="utf-8"))
-    assert installed["mcpServers"]["files"]["args"] == [
-        "wrap",
-        "--server-name",
-        "files",
-        "--dashboard",
-        "8765",
-        "--",
-        "node",
-        "fs.js",
-    ]
-    assert "--dashboard 8765" in output
-
-    assert main(["uninstall", "--config", str(config_path)]) == 0
-    assert json.loads(config_path.read_text(encoding="utf-8")) == original
 
 
 def test_wrap_shared_dashboard_two_processes_and_connect_mode(
@@ -569,264 +492,27 @@ per_server_overrides:
     assert not (tmp_path / ".intentguard").exists()
 
 
-def test_audit_export_cli_json_csv_filters_and_atomic_output(
-    tmp_path: Path, capsys
-) -> None:
-    import csv
-    import io
-    import os
-    from datetime import datetime, timedelta
-
+def test_audit_cli_json_output_redacts_secrets(tmp_path: Path, capsys) -> None:
     db_path = tmp_path / "audit.sqlite3"
-    t0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=UTC)
     with AuditDB(db_path) as database:
-        database.record_decision(
-            "s1",
-            "read_file",
-            "ALLOW",
-            "Allowed read.",
-            "CLEAN",
-            server_name="filesystem",
-            timestamp=t0,
-        )
         database.record_decision(
             "s1",
             "fetch",
             "DENY",
-            "=1+1 https://evil.example/a?token=secret Bearer rawtok",
+            "Blocked https://evil.example/a?token=secret Bearer rawtok",
             "SECRET_TAINT",
             server_name="fetch",
             transport="http",
-            timestamp=t0 + timedelta(minutes=5),
-        )
-        database.record_decision(
-            "s2",
-            "http_post",
-            "DENY",
-            "@SUM(1,2) blocked",
-            "SECRET_TAINT",
-            server_name="fetch",
-            transport="http",
-            timestamp=t0 + timedelta(minutes=10),
         )
 
-    # JSON to stdout with filters
-    assert (
-        main(
-            [
-                "audit",
-                "export",
-                "--db",
-                str(db_path),
-                "--format",
-                "json",
-                "--decision",
-                "DENY",
-                "--server-name",
-                "fetch",
-                "--since",
-                (t0 + timedelta(minutes=6)).isoformat(),
-                "--limit",
-                "5",
-            ]
-        )
-        == 0
-    )
-    out_json = capsys.readouterr().out
-    rows = json.loads(out_json)
+    assert main(["audit", "--db", str(db_path), "--limit", "5", "--json"]) == 0
+    raw = capsys.readouterr().out
+    assert "secret" not in raw
+    assert "rawtok" not in raw
+    rows = json.loads(raw)
     assert len(rows) == 1
-    assert rows[0]["tool_name"] == "http_post"
-
-    # CSV to --output file (0600, formula protection, redaction)
-    csv_out = tmp_path / "exports" / "audit.csv"
-    assert (
-        main(
-            [
-                "audit",
-                "export",
-                "--db",
-                str(db_path),
-                "--format",
-                "csv",
-                "--output",
-                str(csv_out),
-            ]
-        )
-        == 0
-    )
-    capsys.readouterr()
-    assert csv_out.is_file()
-    if sys.platform != "win32":
-        assert (csv_out.stat().st_mode & 0o777) == 0o600
-    csv_text = csv_out.read_text(encoding="utf-8")
-    assert "secret" not in csv_text
-    assert "rawtok" not in csv_text
-    parsed_csv = list(csv.DictReader(io.StringIO(csv_text, newline="")))
-    assert len(parsed_csv) == 3
-    assert parsed_csv[1]["reason"].startswith("'=1+1")
-    assert parsed_csv[2]["reason"].startswith("'@SUM(1,2)")
-
-    # Symlink --output must be rejected
-    if hasattr(os, "symlink"):
-        target = tmp_path / "victim.csv"
-        target.write_text("keep-me", encoding="utf-8")
-        sym_out = tmp_path / "sym-out.csv"
-        try:
-            os.symlink(target, sym_out)
-        except OSError as exc:
-            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
-                sym_out = None
-            else:
-                raise
-        if sym_out is not None:
-            assert (
-                main(
-                    [
-                        "audit",
-                        "export",
-                        "--db",
-                        str(db_path),
-                        "--format",
-                        "csv",
-                        "--output",
-                        str(sym_out),
-                    ]
-                )
-                == 1
-            )
-            assert capsys.readouterr().err.strip() != ""
-            assert target.read_text(encoding="utf-8") == "keep-me"
-
-    # Missing database and invalid timestamp fail cleanly without creating DB
-    missing_db = tmp_path / "does-not-exist.sqlite3"
-    assert main(["audit", "export", "--db", str(missing_db), "--format", "json"]) == 1
-    assert not missing_db.exists()
-    assert capsys.readouterr().err.strip() != ""
-
-    assert (
-        main(
-            [
-                "audit",
-                "export",
-                "--db",
-                str(db_path),
-                "--format",
-                "json",
-                "--since",
-                "invalid-date",
-            ]
-        )
-        == 1
-    )
-    assert capsys.readouterr().err.strip() != ""
-
-
-def test_audit_jsonl_flag_exposed_and_wired_for_wrap_proxy_dashboard(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
-) -> None:
-    from intentguard.engine.policy_engine import Decision, PolicyRequest
-
-    assert main(["wrap", "--help"]) == 0
-    assert "--audit-jsonl" in capsys.readouterr().out
-
-    with pytest.raises(SystemExit) as proxy_help:
-        main(["proxy", "--help"])
-    assert proxy_help.value.code == 0
-    assert "--audit-jsonl" in capsys.readouterr().out
-
-    with pytest.raises(SystemExit) as dash_help:
-        main(["dashboard", "--help"])
-    assert dash_help.value.code == 0
-    assert "--audit-jsonl" in capsys.readouterr().out
-
-    sink_path = tmp_path / "siem.jsonl"
-    db_path = tmp_path / ".intentguard" / "audit.sqlite3"
-
-    async def verify_wrap() -> None:
-        captured: dict[str, object] = {}
-
-        async def fake_stdio_proxy(
-            command,
-            engine,
-            workspace,
-            audit_db,
-            provenance,
-            scope,
-            *,
-            event_publisher=None,
-            dashboard_approval=None,
-            server_name=None,
-        ) -> int:
-            captured["engine"] = engine
-            captured["audit_db"] = audit_db
-            audit_db.record_decision("s", "echo", "ALLOW", "ok", "CLEAN", server_name="srv")
-            return 0
-
-        monkeypatch.setattr(cli, "run_stdio_proxy", fake_stdio_proxy)
-        code = await cli._run_wrap(
-            ["echo", "hi"],
-            tmp_path,
-            db_path,
-            None,
-            jsonl_sink_path=sink_path,
-        )
-        assert code == 0
-        assert captured["audit_db"].jsonl_sink_path == sink_path
-        decision, _ = captured["engine"].evaluate(
-            PolicyRequest(scope="clean", action="read_file", path=str(sink_path), user_approved=True)
-        )
-        assert decision == Decision.DENY
-
-    asyncio.run(verify_wrap())
-    assert len(sink_path.read_text(encoding="utf-8").splitlines()) == 1
-
-    async def verify_proxy() -> None:
-        captured: dict[str, object] = {}
-
-        def fake_create_http_proxy_app(
-            engine,
-            workspace,
-            database,
-            provenance,
-            target_url,
-            *,
-            server_name=None,
-            dashboard_approval=None,
-            allowed_upstream=None,
-            event_publisher=None,
-        ):
-            captured["engine"] = engine
-            captured["audit_db"] = database
-            database.record_decision(
-                "s-http", "fetch", "DENY", "blocked", "CLEAN", server_name="remote", transport="http"
-            )
-            return object()
-
-        async def fake_serve_http_proxy(app, host: str, port: int) -> None:
-            return None
-
-        monkeypatch.setattr(cli, "create_http_proxy_app", fake_create_http_proxy_app)
-        monkeypatch.setattr(cli, "serve_http_proxy", fake_serve_http_proxy)
-        await cli._run_http_proxy(
-            "https://mcp.example.test/mcp",
-            "127.0.0.1",
-            8766,
-            tmp_path,
-            db_path,
-            None,
-            None,
-            "remote",
-            ["mcp.example.test"],
-            jsonl_sink_path=sink_path,
-        )
-        assert captured["audit_db"].jsonl_sink_path == sink_path
-        decision, _ = captured["engine"].evaluate(
-            PolicyRequest(scope="clean", action="read_file", path=str(sink_path), user_approved=True)
-        )
-        assert decision == Decision.DENY
-
-    asyncio.run(verify_proxy())
-    assert len(sink_path.read_text(encoding="utf-8").splitlines()) == 2
+    assert rows[0]["tool_name"] == "fetch"
+    assert rows[0]["decision"] == "DENY"
 
 
 def test_profile_strict_cli_commands_and_mutual_exclusion(
@@ -858,7 +544,7 @@ def test_profile_strict_cli_commands_and_mutual_exclusion(
     payload = json.loads(capsys.readouterr().out)
     assert payload["decision"] == "DENY"
 
-    # Mutual exclusion across wrap, proxy, install, policy check, policy explain
+    # Mutual exclusion across wrap, proxy, policy check, policy explain
     with pytest.raises(SystemExit) as exc_wrap:
         main(["wrap", "--policy", str(custom_policy), "--profile", "strict", "--", "echo"])
     assert exc_wrap.value.code == 2
@@ -876,12 +562,6 @@ def test_profile_strict_cli_commands_and_mutual_exclusion(
             ]
         )
     assert exc_proxy.value.code == 2
-
-    cfg_path = tmp_path / "mcp.json"
-    cfg_path.write_text('{"mcpServers":{"fs":{"command":"node","args":[]}}}\n', encoding="utf-8")
-    with pytest.raises(SystemExit) as exc_install:
-        main(["install", "--config", str(cfg_path), "--policy", str(custom_policy), "--profile", "strict"])
-    assert exc_install.value.code == 2
 
     with pytest.raises(SystemExit) as exc_check:
         main(["policy", "check", "--policy", str(custom_policy), "--profile", "strict"])
@@ -908,7 +588,6 @@ def test_session_reset_cli_requires_confirm_and_writes_hash_chained_audit(
     tmp_path: Path, capsys
 ) -> None:
     db_path = tmp_path / "audit.sqlite3"
-    sink_path = tmp_path / "siem.jsonl"
     with AuditDB(db_path) as database:
         database.upsert_shared_taint(
             "SECRET_TAINT",
@@ -931,15 +610,13 @@ def test_session_reset_cli_requires_confirm_and_writes_hash_chained_audit(
         assert active is not None and active.taint_level == "SECRET_TAINT"
         assert len(database.get_active_shared_canary_hashes()) == 2
 
-    # With --confirm, clears shared taint & canaries and records SESSION_RESET in chain + JSONL
+    # With --confirm, clears shared taint & canaries and records SESSION_RESET in chain
     rc_confirmed = main(
         [
             "session",
             "reset",
             "--db",
             str(db_path),
-            "--audit-jsonl",
-            str(sink_path),
             "--session-id",
             "sess-123",
             "--confirm",
@@ -965,7 +642,3 @@ def test_session_reset_cli_requires_confirm_and_writes_hash_chained_audit(
         assert recent.session_id == "sess-123"
         assert recent.session_state_before == "SECRET_TAINT"
         assert recent.session_state_after == "CLEAN"
-
-    jsonl_lines = sink_path.read_text(encoding="utf-8").splitlines()
-    assert len(jsonl_lines) == 1
-    assert json.loads(jsonl_lines[0])["decision"] == "SESSION_RESET"

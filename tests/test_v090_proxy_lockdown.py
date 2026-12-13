@@ -179,13 +179,6 @@ def test_dashboard_creates_two_distinct_tokens_and_separates_privileges(
                 assert (await http.get("/api/approvals", headers=proxy_headers)).status_code == 403
                 assert (await http.get("/api/events", headers=proxy_headers)).status_code == 403
                 assert (
-                    await http.get(
-                        "/api/audit/export",
-                        params={"format": "json"},
-                        headers=proxy_headers,
-                    )
-                ).status_code == 403
-                assert (
                     await http.post(
                         "/api/session/reset",
                         headers=proxy_headers,

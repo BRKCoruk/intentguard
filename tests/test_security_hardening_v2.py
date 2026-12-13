@@ -16,7 +16,6 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from intentguard.config_installer import install_config, uninstall_config
 from intentguard.engine.policy_engine import (
     CrossServerTaintConfig,
     PolicyConfig,
@@ -30,7 +29,6 @@ from intentguard.proxy.http_streamable import create_http_proxy_app, parse_liste
 from intentguard.proxy.interceptor import Interceptor
 from intentguard.proxy.jsonrpc import is_jsonrpc_message
 from intentguard.storage.audit_db import AuditDB, approval_request_digest, redact_sensitive_data
-from intentguard.storage.audit_export import export_audit
 
 
 class _ApprovePrompt:
@@ -510,19 +508,13 @@ def test_redaction_auditdb_permissions_symlinks_wal_and_keyed_hmac(
         assert db2.resolve_approval("appr-1", "DECLASSIFY", "ok") is True
         assert db2.get_active_shared_taint().taint_level == "CLEAN"
 
-    # CSV pipe neutralization
-    with AuditDB(":memory:") as mem:
-        mem.record_decision("s", "tool", "DENY", "|calc.exe", "CLEAN")
-        csv_out = export_audit(mem, "csv")
-        assert "'|calc.exe" in csv_out
-
 
 # ---------------------------------------------------------------------------
-# 7. Glob DoS bound, JSON-RPC strict types, & installer quoting/backup merge
+# 7. Glob DoS bound & JSON-RPC strict types
 # ---------------------------------------------------------------------------
 
 
-def test_glob_dos_bound_jsonrpc_strict_types_and_installer_hardening(tmp_path: Path) -> None:
+def test_glob_dos_bound_and_jsonrpc_strict_types(tmp_path: Path) -> None:
     # Exponential bracket glob DoS must return quickly (<0.2s) and fail closed (True)
     engine = _engine(tmp_path)
     evil_glob = "[abcdefghij]" * 12 + ".env"
@@ -534,23 +526,3 @@ def test_glob_dos_bound_jsonrpc_strict_types_and_installer_hardening(tmp_path: P
     assert is_jsonrpc_message({"jsonrpc": "2.0", "id": True, "result": {}}) is False
     assert is_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "error": {"code": True, "message": "x"}}) is False
     assert is_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": "bad"}) is False
-
-    # Config installer shlex.quote & .bak merge for newly added servers
-    cfg_path = tmp_path / "mcp.json"
-    cfg_path.write_text(
-        json.dumps({"mcpServers": {"fs": {"command": "npx", "args": ["srv"]}}}),
-        encoding="utf-8",
-    )
-    assert install_config(cfg_path) == 1
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    data["mcpServers"]["remote"] = {"url": "https://mcp.example.com/$(whoami)/mcp"}
-    cfg_path.write_text(json.dumps(data), encoding="utf-8")
-
-    cmds: list[str] = []
-    assert install_config(cfg_path, proxy_commands=cmds) == 1
-    assert len(cmds) == 1
-    assert "'https://mcp.example.com/$(whoami)/mcp'" in cmds[0]
-    assert "--server-name remote" in cmds[0]
-    assert uninstall_config(cfg_path) == 2
-    restored = json.loads(cfg_path.read_text(encoding="utf-8"))
-    assert restored["mcpServers"]["remote"]["url"] == "https://mcp.example.com/$(whoami)/mcp"

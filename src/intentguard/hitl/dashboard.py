@@ -54,7 +54,6 @@ from intentguard.storage.audit_db import (
     approval_request_digest,
     redact_sensitive_data,
 )
-from intentguard.storage.audit_export import export_audit
 
 
 def _load_dashboard_html() -> str:
@@ -221,13 +220,8 @@ class DashboardHub:
         self,
         database_path: str | Path,
         port: int = 8765,
-        *,
-        jsonl_sink_path: str | Path | None = None,
     ) -> None:
         self.database_path = Path(database_path)
-        self.jsonl_sink_path = (
-            Path(jsonl_sink_path) if jsonl_sink_path is not None else None
-        )
         self.port = port
         self.csrf_token = secrets.token_urlsafe(24)
         self.proxy_token = secrets.token_urlsafe(24)
@@ -240,9 +234,7 @@ class DashboardHub:
         self._used_approval_order: deque[str] = deque()
         self._approval_lock = asyncio.Lock()
         if str(self.database_path) != ":memory:" and not self.database_path.is_symlink():
-            with AuditDB(
-                self.database_path, jsonl_sink_path=self.jsonl_sink_path
-            ):
+            with AuditDB(self.database_path):
                 pass
 
     def rotate_token(self) -> str:
@@ -442,9 +434,7 @@ class DashboardHub:
                 command_metadata=submission.command_metadata,
                 request_hash=expected_hash,
             )
-            with AuditDB(
-                self.database_path, jsonl_sink_path=self.jsonl_sink_path
-            ) as database:
+            with AuditDB(self.database_path) as database:
                 database.record_approval_request(
                     submission.approval_id,
                     submission.session_id,
@@ -524,9 +514,7 @@ class DashboardHub:
             )
             shared_after = None
             try:
-                with AuditDB(
-                    self.database_path, jsonl_sink_path=self.jsonl_sink_path
-                ) as database:
+                with AuditDB(self.database_path) as database:
                     persisted = database.resolve_approval(
                         approval_id,
                         decision,
@@ -642,9 +630,7 @@ class DashboardHub:
             if isinstance(reason, str) and reason.strip()
             else "Human-initiated dashboard session reset."
         )
-        with AuditDB(
-            self.database_path, jsonl_sink_path=self.jsonl_sink_path
-        ) as database:
+        with AuditDB(self.database_path) as database:
             result = database.reset_taint_session(
                 session_id=session_id,
                 reset_all=reset_all,
@@ -799,57 +785,6 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
 
         return {"events": await asyncio.to_thread(_query_activity)}
 
-    @app.get("/api/audit/export")
-    async def audit_export(
-        format: Literal["json", "csv"] = Query(default="json"),
-        decision: str | None = Query(default=None, max_length=64),
-        server_name: str | None = Query(default=None, max_length=256),
-        since: str | None = Query(default=None, max_length=64),
-        until: str | None = Query(default=None, max_length=64),
-        limit: int = Query(default=1000, ge=1, le=10000),
-    ) -> Response:
-        def _run_export() -> str:
-            if not hub.database_path.is_file():
-                with AuditDB(":memory:") as empty_db:
-                    return export_audit(
-                        empty_db,
-                        format,
-                        limit=limit,
-                        decision=decision,
-                        server_name=server_name,
-                        since=since,
-                        until=until,
-                    )
-            with AuditDB(hub.database_path, read_only=True) as database:
-                return export_audit(
-                    database,
-                    format,
-                    limit=limit,
-                    decision=decision,
-                    server_name=server_name,
-                    since=since,
-                    until=until,
-                )
-
-        try:
-            payload = await asyncio.to_thread(_run_export)
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        media_type = (
-            "application/json; charset=utf-8"
-            if format == "json"
-            else "text/csv; charset=utf-8"
-        )
-        filename = f"intentguard-audit.{format}"
-        return Response(
-            content=payload.encode("utf-8"),
-            media_type=media_type,
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
-
     @app.get("/api/approvals")
     async def pending_approvals() -> dict[str, object]:
         return {"approvals": hub.pending_approvals()}
@@ -880,9 +815,7 @@ def create_dashboard_app(hub: DashboardHub) -> FastAPI:
                     detail="Decision events require tool_name, decision, reason, and state.",
                 )
             if is_admin and event.record_audit:
-                with AuditDB(
-                    hub.database_path, jsonl_sink_path=hub.jsonl_sink_path
-                ) as database:
+                with AuditDB(hub.database_path) as database:
                     database.record_decision(
                         event.session_id,
                         event.tool_name,
@@ -1083,19 +1016,13 @@ class DashboardServer:
         port: int = 8765,
         workspace: str | Path | None = None,
         token_path: str | Path | None = None,
-        *,
-        jsonl_sink_path: str | Path | None = None,
     ) -> None:
         if not 0 < port < 65536:
             raise ValueError("Dashboard port must be between 1 and 65535.")
         self.port = port
         self._workspace = Path(workspace) if workspace is not None else None
         self._explicit_token_path = Path(token_path) if token_path is not None else None
-        self.hub = DashboardHub(
-            database_path,
-            port,
-            jsonl_sink_path=jsonl_sink_path,
-        )
+        self.hub = DashboardHub(database_path, port)
         config = uvicorn.Config(
             create_dashboard_app(self.hub),
             host="127.0.0.1",
@@ -1290,7 +1217,6 @@ async def acquire_dashboard(
     token_path: str | Path | None = None,
     connect_only: bool = False,
     record_audit: bool = False,
-    jsonl_sink_path: str | Path | None = None,
 ) -> DashboardConnection:
     """Acquire an owned dashboard server on 127.0.0.1 or attach to a verified existing one."""
     if not 0 < port < 65536:
@@ -1315,7 +1241,6 @@ async def acquire_dashboard(
         port=port,
         workspace=workspace,
         token_path=token_path,
-        jsonl_sink_path=jsonl_sink_path,
     )
     try:
         await server.start()

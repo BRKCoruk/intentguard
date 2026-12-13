@@ -1,6 +1,6 @@
 # Threat Model & Guards
 
-[Back to README](../README.md) · [Architecture](architecture.md) · [Policy Reference](policy-reference.md) · [Operations & SIEM](operations-and-siem.md)
+[Back to README](../README.md) · [Architecture](architecture.md) · [Policy Reference](policy-reference.md) · [Operations & Audit](operations-and-siem.md)
 
 ## Threat Model & Security Scope
 

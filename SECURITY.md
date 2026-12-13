@@ -6,8 +6,8 @@ Only the following release series receive active security fixes:
 
 | Version | Status |
 |---|---|
-| `0.9.x` | Supported |
-| `< 0.9.0` | Unsupported |
+| `1.0.x` | Supported |
+| `< 1.0.0` | Unsupported |
 
 ## Reporting a Vulnerability
 
@@ -17,7 +17,7 @@ Report vulnerabilities privately via GitHub Security Advisories:
 - <https://github.com/BRKCoruk/intentguard/security/advisories/new>
 
 When possible, include:
-- The affected IntentGuard version and transport/mode (`wrap` stdio, `proxy` Streamable HTTP / Legacy SSE, `dashboard`, or OS sandbox)
+- The affected IntentGuard version and transport/mode (`wrap` stdio, `proxy` Streamable HTTP `/mcp`, or `dashboard`)
 - Minimal policy YAML, client config, or proof-of-concept reproducing the issue
 - Expected fail-closed decision vs. observed behavior and security impact
 
@@ -36,9 +36,9 @@ IntentGuard (`intentguard-mcp`) is a local, deterministic security proxy between
 - **Transport, Dashboard HITL & Audit integrity:** Non-loopback accidental exposure, `Host`/`Origin`/token/CSRF bypasses, `request_hash` tampering, `TOOL_SCHEMA_DRIFT`, JSON-RPC smuggling/batching, or audit-chain tampering.
 
 ### Out-of-Scope & Known Boundaries
-- IntentGuard is primarily an application-layer MCP security proxy (`--sandbox auto|strict` adds optional Linux `bwrap` / macOS `sandbox-exec` isolation for wrapped stdio servers; Windows and `--sandbox off` rely on host process isolation).
-- Malicious processes running with the same local user or `root` privileges outside the MCP transport can access host files and processes independently.
-- Tool semantics without explicit policy definitions can only be evaluated using tool names, pinned schemas, and MCP `annotations`.
+- IntentGuard is an **application-layer MCP security proxy**, not an OS, kernel, or container sandbox. For OS-level process isolation, run wrapped MCP servers inside Docker, `bubblewrap`, or least-privilege host accounts.
+- Malicious processes running with the same local user or `root` privileges outside the MCP transport can access host files and processes independently, and IntentGuard cannot intercept out-of-band side channels outside MCP.
+- Unknown custom tools without explicit policy definitions can only be evaluated using tool names, arguments, pinned schemas, and MCP `annotations` (server-supplied annotations can only tighten restrictions and can never relax `SECRET_TAINT` allowlists or `no_access_paths`).
 
 ## Security Invariants
 

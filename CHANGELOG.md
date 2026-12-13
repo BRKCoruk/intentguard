@@ -4,6 +4,28 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini izle
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-13
+
+### Security
+- **Closed untrusted MCP annotation allowlist bypass (`src/intentguard/engine/policy_engine.py`):** Under `tool_guard.secret_taint_mode: allowlist`, untrusted MCP server `annotations` (`readOnlyHint: true` + `openWorldHint: false`) can no longer bypass `secret_taint_allowed_tools`. Server-supplied annotations are now strictly monotonic—they can only tighten restrictions (`openWorldHint`, `destructiveHint`), never grant silent `ALLOW`.
+- **Thread-safe immutable `PolicyDecision` (`src/intentguard/engine/policy_engine.py`):** Replaced mutable `PolicyEngine.last_decision_metadata` / `last_matched_rule` state with a frozen `PolicyDecision` dataclass (preserving tuple-unpacking compatibility) so concurrent evaluations on a shared `PolicyEngine` cannot leak decision metadata across requests.
+- **Removed file-wide `src/` Ruff security ignores (`pyproject.toml`):** Audited and eliminated broad `S105`/`S108`/`S110`/`S112`/`S310`/`S603`/`S607` ignores on `src/`, retaining only narrow, explained inline `# noqa: S105` markers on verified enum/lexer false positives.
+
+### Removed
+- **Streamlined `v1.0.0` core surface (~12,700+ lines removed):**
+  - Removed OS-level process sandboxing (`sandbox.py`, `sandbox_windows.py`, `--sandbox*` flags); OS isolation is left to dedicated host primitives such as Docker, `bubblewrap`, or least-privilege accounts.
+  - Removed Legacy HTTP+SSE transport (`/sse` and `/messages`) from `http_streamable.py`, retaining modern Streamable HTTP (`/mcp`, including SSE streaming responses) and `stdio` (`wrap`).
+  - Removed optional OpenTelemetry exporter (`telemetry.py`, `[otel]` extra, `--otel*` flags) and OS desktop notification helpers (`hitl/notifier.py`, `--notify`).
+  - Removed auxiliary CLI utilities (`doctor`, `install`/`uninstall`, `policy replay`) and SIEM CSV/JSONL export/sink pipelines (`audit_export.py`, `audit export`, `--audit-jsonl`, `/api/audit/export`).
+  - Removed duplicate root `policies/` directory (packaged `src/intentguard/policies/` is now the single source of truth) and public-repo agent instruction files (`GEMINI.md`, `.github/copilot-instructions.md`).
+
+### Changed
+- **Focused 6-command CLI (`src/intentguard/cli.py`):** Standardized the CLI around `wrap`, `proxy`, `dashboard`, `audit` (with redacted `--json` output and `audit verify`), `policy` (`check` | `explain`), and `session reset`.
+- **Honest Threat Model & documentation (`README.md`, `README.tr.md`, `SECURITY.md`, `docs/`):** Promoted package status to `Development Status :: 5 - Production/Stable`, aligned all guides with the `v1.0.0` scope, documented explicit application-layer boundaries and limitations, and framed `benchmarks/security_matrix.py` (`36` attack scenarios / `15` benign controls) honestly as a deterministic regression suite.
+
+### Fixed
+- **Windows non-admin test portability (`tests/`):** Guarded `os.symlink` test cases against `WinError 1314` on standard Windows environments without Developer Mode enabled.
+
 ## [0.9.0] - 2026-12-03
 
 ### Added

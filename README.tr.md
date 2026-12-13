@@ -8,17 +8,17 @@
 
 **AI ajanları ile MCP sunucuları arasında çalışan yerel ve deterministik çalışma zamanı güvenlik vekili.**
 
-IntentGuard (`intentguard-mcp`), `stdio`, Streamable HTTP (`/mcp`) ve Legacy HTTP+SSE (`/sse` + `/messages`) Model Context Protocol trafiğini tek bir politika çekirdeğinde denetler; oturum ve sunucular arası taint (`CLEAN`, `UNTRUSTED_INPUT`, `SECRET_TAINT`) takibi uygular ve her çağrıyı `ALLOW`, `ASK_USER` veya `DENY` olarak değerlendirir.
+IntentGuard (`intentguard-mcp`), `stdio` (`wrap`) ve Streamable HTTP (`/mcp`, `proxy`) Model Context Protocol trafiğini tek bir politika çekirdeğinde denetler; oturum ve sunucular arası taint (`CLEAN`, `UNTRUSTED_INPUT`, `SECRET_TAINT`) takibi uygular ve her çağrıyı `ALLOW`, `ASK_USER` veya `DENY` olarak değerlendirir.
 
-[English](README.md) · [Türkçe](README.tr.md) · [Architecture](docs/architecture.md) · [Threat Model & Guards](docs/threat-model-and-guards.md) · [Policy Reference](docs/policy-reference.md) · [Operations & SIEM](docs/operations-and-siem.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[English](README.md) · [Türkçe](README.tr.md) · [Architecture](docs/architecture.md) · [Threat Model & Guards](docs/threat-model-and-guards.md) · [Policy Reference](docs/policy-reference.md) · [Operations & Audit](docs/operations-and-siem.md) · [Benchmarks](docs/benchmarks.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## Neden IntentGuard?
 
 - **LLM kullanmayan deterministik denetim:** Tüm kararlar katı Pydantic politika kuralları (`extra="forbid"`), yol kanonikleştirme ve AST/canary analizine dayanır; belirsiz veya ayrıştırılamayan girdilerde fail-closed çalışır (`-32600` batch reddi, sentetik `-32001` upstream hataları).
 - **Temizlenemeyen `SECRET_TAINT` ve çok katmanlı canary motoru:** Sıfır genişlikli Unicode karakterlerini temizler, zincirleme kodlamaları açar (sınırlı BFS: Base64, Base32, Hex, ROT13, URL, reverse), 8 KB halka tamponla parçalı sızdırmayı yakalar, yapısal sır dosyalarını ayrıştırır ve yanıtları `secret_scanner` ile tarar.
-- **Token/aşama tabanlı `shell_guard`, `tool_guard` ve TOFU şema sabitleme:** Brace/glob/`$HOME` genişletir, yorumlayıcı bayrakları ve kirli artifact yürütmesini denetler, `SECRET_TAINT` kabuk allowlist'i uygular, MCP `annotations` (`openWorldHint`, `destructiveHint`) ipuçlarını değerlendirir ve araç şemalarını rug-pull değişimlerine karşı sabitler.
+- **Token/aşama tabanlı `shell_guard`, `tool_guard` ve TOFU şema sabitleme:** Brace/glob/`$HOME` genişletir, yorumlayıcı bayrakları ve kirli artifact yürütmesini denetler, `SECRET_TAINT` kabuk allowlist'i uygular, MCP `annotations` ipuçlarını yalnızca kısıtlayıcı yönde değerlendirir ve araç şemalarını rug-pull değişimlerine karşı sabitler.
 - **Öz-koruma ve loopback Web HITL:** Politikalar, audit DB, `dashboard.token` ve `canary.salt` dosyalarına tüm ajan erişimlerini engeller (`no_access_paths`); `127.0.0.1` üzerinde `request_hash` bağlı onay paneli sunar.
-- **Çapraz sunucu taint, HMAC-SHA256 zincirli denetim ve isteğe bağlı OS sandbox:** Sarmalanan sunucular arasında taint kaynağını ve tuzlanmış HMAC-SHA256 `shared_canaries` özetlerini paylaşır; anahtarlı HMAC-SHA256 hash zincirli SQLite kaydı (`audit.hmac.key`) tutar, maskelenmiş JSON/CSV dışa aktarır, `--audit-jsonl` SIEM akışı yazar ve `--sandbox auto|strict` ile Linux (`bubblewrap`), macOS (`sandbox-exec`) ve Windows (`AppContainer` + Job Object) izolasyonu ekler.
+- **Çapraz sunucu taint ve doğrulanabilir denetim zinciri:** Sarmalanan sunucular arasında taint kaynağını ve tuzlanmış HMAC-SHA256 `shared_canaries` özetlerini paylaşır; anahtarlı HMAC-SHA256 hash zincirli SQLite kaydı (`audit.hmac.key`) tutar ve maskelenmiş CLI sorgusu (`audit --json`) ile zincir doğrulaması (`audit verify`) sağlar.
 
 ## Hızlı Başlangıç
 
@@ -27,14 +27,13 @@ Python 3.11 veya üzeri gereklidir.
 ### Kurulum ve MCP Sunucusunu Sarma
 
 ```console
-# PyPI'dan kurulum (veya isteğe bağlı OpenTelemetry OTLP desteğiyle, ya da uvx ile kurulumsuz çalıştırma)
+# PyPI'dan kurulum (veya uvx ile kurulumsuz çalıştırma)
 pip install intentguard-mcp
-pip install "intentguard-mcp[otel]"
 uvx --from intentguard-mcp intentguard --help
 
 # Veya yerel geliştirme için kaynak koddan kurulum
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-python -m pip install -e ".[test]"
+python -m pip install -e ".[dev]"
 
 # Herhangi bir stdio MCP sunucusunu yerel Web HITL dashboard ile sarma (varsayılan veya strict profil)
 intentguard wrap --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
@@ -43,16 +42,9 @@ intentguard wrap --profile strict --dashboard 8765 -- npx -y @modelcontextprotoc
 
 `ASK_USER` isteklerini incelemek için kullanıcıya özel çalışma dizinindeki token ile `http://127.0.0.1:8765/?token=<dashboard-token>` adresini açın. `--dashboard` verilmezse onaylar etkileşimli TTY'ye gider veya fail-closed reddedilir. (`npx` örneği için `PATH` üzerinde Node.js/npm bulunmalıdır.)
 
-### İstemci Yapılandırması ve Red-Team Demosu
+### Red-Team Simülasyonunu Çalıştırma
 
-Mevcut VS Code (`servers`), Claude Desktop veya Cursor (`mcpServers`) yapılandırmalarını otomatik olarak sarın:
-
-```console
-intentguard install --config path/to/mcp.json --policy policies/default_policy.yaml --dashboard 8765
-intentguard uninstall --config path/to/mcp.json
-```
-
-İzole red-team simülasyonunu çalıştırın (veya ayrı terminalde çalışan `intentguard dashboard --port 8765` örneğine bağlayın):
+İzole red-team simülasyonunu yerel olarak çalıştırın (veya ayrı terminalde çalışan `intentguard dashboard --port 8765` örneğine bağlayın):
 
 ```console
 python examples/redteam_demo.py
@@ -66,18 +58,17 @@ flowchart LR
     Client["MCP İstemcisi<br/>VS Code / Claude / Cursor"]
     Stdio["intentguard wrap<br/>stdio / NDJSON"]
     Http["intentguard proxy<br/>Streamable HTTP /mcp"]
-    Sse["intentguard proxy<br/>Legacy HTTP+SSE"]
     Core["Transport-Bağımsız Interceptor"]
     Canon["Canonicalizer"]
     State["Taint State Machine<br/>CLEAN / UNTRUSTED_INPUT / SECRET_TAINT"]
     Policy["Policy Engine"]
     Canary["Canary Scanner"]
     DB[("Provenance & Audit<br/>SQLite")]
-    Server["Hedef MCP Sunucusu<br/>stdio / HTTP / SSE"]
+    Server["Hedef MCP Sunucusu<br/>stdio / HTTP"]
     Dashboard["Loopback Web HITL<br/>127.0.0.1"]
 
-    Client <-->|"stdio / HTTP / SSE"| Stdio & Http & Sse
-    Stdio & Http & Sse <-->|"JSON-RPC"| Core
+    Client <-->|"stdio / HTTP"| Stdio & Http
+    Stdio & Http <-->|"JSON-RPC"| Core
     Core <-->|"MCP"| Server
     Core --> Canon --> Policy
     Core <--> State
@@ -100,43 +91,36 @@ flowchart LR
 
 ![IntentGuard Web HITL Paneli](docs/dashboard.png)
 
-*Web HITL Karar Destek Paneli risk ve transport (`STDIO`/`HTTP`/`SSE`) rozetlerini, üç parçalı karar özetini, 5 olaylık oturum zaman çizelgesini ve `SECRET_TAINT` durumunda kilitli declassify seçeneğini gösterir.*
+*Web HITL Karar Destek Paneli risk ve transport (`STDIO`/`HTTP`) rozetlerini, üç parçalı karar özetini, 5 olaylık oturum zaman çizelgesini ve `SECRET_TAINT` durumunda kilitli declassify seçeneğini gösterir.*
 
 ![IntentGuard Denetim Geçmişi](docs/audit-log.png)
 
-*Filtrelenebilir Denetim Geçmişi sekmesi karar (`SECRET_DETECTED` dahil) ve sunucu adına göre arama yapmayı, ayrıca kimlik doğrulamalı JSON ve RFC 4180 CSV dışa aktarmayı sağlar.*
+*Filtrelenebilir Denetim Geçmişi sekmesi karar (`SECRET_DETECTED` dahil) ve sunucu adına göre doğrudan hash zincirli SQLite veritabanından arama yapmayı sağlar.*
 
-## CLI Hızlı Başvuru
+## CLI Hızlı Başvuru (6 Çekirdek Komut)
 
 ```console
-# Streamable HTTP ve Legacy HTTP+SSE vekilleri (ortak dashboard ve izinli upstream listesiyle)
-intentguard proxy --target https://mcp.example.com/mcp --listen 127.0.0.1:8766 --allowed-upstream mcp.example.com --dashboard 8765
-intentguard proxy --target https://mcp.example.com/sse --listen 127.0.0.1:8767 --allowed-upstream "*.example.com" --dashboard-connect 8765
-
-# Birden fazla sarmalanmış stdio sunucusunu tek bir ortak dashboard'a bağlama (isteğe bağlı OS sandbox ile)
+# 1. stdio MCP sunucularını sarma ve ortak dashboard'a bağlama
 intentguard wrap --server-name filesystem --dashboard 8765 -- npx -y @modelcontextprotocol/server-filesystem .
-intentguard wrap --server-name github --dashboard-connect 8765 --sandbox strict --sandbox-no-network -- npx -y @modelcontextprotocol/server-github
+intentguard wrap --server-name github --dashboard-connect 8765 -- npx -y @modelcontextprotocol/server-github
 
-# Sunucu başlatmadan ortam tanılama, politika/strict profil doğrulama, kuru çalıştırma ve çevrimdışı replay
-intentguard doctor --strict --db .intentguard/audit.sqlite3
+# 2. Streamable HTTP (/mcp) vekili (ortak dashboard ve izinli upstream listesiyle)
+intentguard proxy --target https://mcp.example.com/mcp --listen 127.0.0.1:8766 --allowed-upstream mcp.example.com --dashboard 8765
+
+# 3. Tek başına loopback Web HITL dashboard çalıştırma
+intentguard dashboard --port 8765
+
+# 4. Politika/strict profil doğrulama ve kuru karar açıklaması
 intentguard policy check --profile strict
 intentguard policy explain --policy path/to/custom-policy.yaml --tool fetch --args '{"url":"https://api.github.com/repos"}' --state SECRET_TAINT --json
-intentguard policy replay --profile strict --baseline-profile default --db .intentguard/audit.sqlite3
 
-# Taint kilidinden yalnızca insan onayıyla denetimli sıfırlama (hash zincirli SESSION_RESET)
-intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
-
-# Tek başına dashboard (isteğe bağlı masaüstü bildirimiyle) ve denetim kayıtlarını listeleme, doğrulama, dışa aktarma, SIEM JSONL / OTel
-intentguard dashboard --port 8765 --notify --audit-jsonl .intentguard/siem.jsonl
-intentguard wrap --dashboard 8765 --notify -- npx -y @modelcontextprotocol/server-filesystem .
-intentguard wrap --otel --otel-endpoint http://127.0.0.1:4318 -- npx -y @modelcontextprotocol/server-filesystem .
+# 5. Maskelenmiş denetim kayıtlarını listeleme (tablo veya --json) ve HMAC-SHA256 zincir doğrulama
 intentguard audit --limit 50 --db .intentguard/audit.sqlite3
+intentguard audit --limit 50 --json --db .intentguard/audit.sqlite3
 intentguard audit verify --db .intentguard/audit.sqlite3
-intentguard audit export --db .intentguard/audit.sqlite3 --format csv --decision DENY --since 2026-11-30T00:00:00Z --output audit.csv
-intentguard wrap --audit-jsonl .intentguard/siem.jsonl -- npx -y @modelcontextprotocol/server-filesystem .
 
-# Tüm test paketini çalıştırma
-pytest -v
+# 6. Taint kilidinden yalnızca insan onayıyla denetimli sıfırlama (hash zincirli SESSION_RESET)
+intentguard session reset --db .intentguard/audit.sqlite3 --all --confirm
 ```
 
 ## VS Code MCP Örneği
@@ -161,16 +145,27 @@ pytest -v
 
 Aynı `--dashboard 8765` portuyla başlatılan sonraki `wrap` veya `proxy` süreçleri, ortak `dashboard.token` ile bağlanmadan önce tokensiz yoklama ile çalışan IntentGuard dashboard'unu doğrular.
 
-## Performans ve Tespit Karnesi
+## Performans ve Güvenlik Regresyon Paketi
 
-Gerçek üretim kod yolları üzerinde ağsız benchmark sonuçları (`Python 3.14.4`, `Intel Core Ultra 7 255H`, `warmup=50`, `iterations=300`):
+Gerçek üretim kod yolları üzerinde ağsız yerel ölçümler (`warmup=50`, `iterations=300`):
 
-- **PolicyEngine `CLEAN` değerlendirmesi:** `0.20 ms` p50 (`0.26 ms` p99 · `4,707 req/s`)
-- **Uçtan uca `MCPInterceptor` + SQLite WAL denetim kaydı:** `CLEAN` çağrılarda `0.96 ms` p50 (`1.11 ms` p99 · `1,037 req/s`); gizlenmiş `SECRET_TAINT` canary sızdırmasını engellemede `0.62 ms` p50 (`0.69 ms` p99)
-- **ShellGuard karmaşık boru hattı / allowlist:** `1.74–2.90 ms` p50
-- **Red-Team Tespit Matrisi:** 9 kategoride **`37 / 37` (`100.0%`) saldırı engellendi**, zararsız kontrol kümesinde **`0 / 15` (`0.0%`) yanlış pozitif**
+- **PolicyEngine `CLEAN` değerlendirmesi:** ~`0.20 ms` p50
+- **Uçtan uca `MCPInterceptor` + SQLite WAL denetim kaydı:** `CLEAN` çağrılarda ve gizlenmiş `SECRET_TAINT` canary engellemelerinde < `1 ms` p50
+- **ShellGuard karmaşık boru hattı / allowlist:** ~`1.7–2.9 ms` p50
+- **Deterministik Güvenlik Regresyon Paketi:** `benchmarks/security_matrix.py`, 9 kategoride **`36` bilinen saldırı senaryosu** ve **`15` zararsız geliştirici kontrolü** ile zorunlu CI regresyon kapısı olarak çalışır (`python benchmarks/run_benchmarks.py --suite security --assert-strict`). Bu sayılar bilinen test vektörlerine karşı regresyon kapsamını ölçer; gerçek dünyadaki tüm yeni saldırılara karşı evrensel tespit iddiası değildir.
 
 Tüm yüzdelik tablolar ve yerel çalıştırma komutları (`python benchmarks/run_benchmarks.py --markdown`) için [docs/benchmarks.md](docs/benchmarks.md) sayfasına bakın.
+
+## Tehdit Modeli ve Bilinen Sınırlar
+
+IntentGuard bir **uygulama katmanı MCP güvenlik vekilidir**; işletim sistemi, çekirdek veya konteyner sandbox'ı değildir. Kullanmadan önce şu sınırları bilin:
+
+- **İşletim sistemi düzeyinde süreç izolasyonu yapmaz:** Sarmalanan MCP sunucu süreçlerinin işletim sistemi yetkilerini kaldırmaz. OS düzeyinde dosya sistemi, ağ veya syscall izolasyonu için MCP sunucularını Docker, Linux `bubblewrap` veya en az ayrıcalıklı yerel kullanıcı hesapları içinde çalıştırın.
+- **MCP dışı yan kanalları göremez:** Bir MCP sunucusunun MCP JSON-RPC hattı dışından doğrudan yaptığı dosya veya ağ erişimleri IntentGuard tarafından yakalanamaz.
+- **Özel/bilinmeyen araç semantiği:** Politika YAML'ında açıkça tanımlanmamış araçlar yalnızca araç adı, argüman içeriği, kanonik dosya yolları, sabitlenmiş şema ve MCP `annotations` üzerinden değerlendirilir. Sunucu kaynaklı `annotations` yalnızca kısıtlamaları sıkılaştırabilir (`openWorldHint`, `destructiveHint`); `SECRET_TAINT` allowlist'ini veya `no_access_paths` kurallarını asla gevşetemez.
+- **Deterministik analiz derinliği sınırlıdır:** Canary gizleme çözümleyici milisaniye altı gecikmeyi korumak için sınırlı BFS (`max_depth=3`, `max_variants=64`) ve 8 KB halka tampon kullanır; özel şifreleme veya MCP dışı çok adımlı dönüşümler deterministik taramanın kapsamı dışındadır.
+
+Desteklenen sürümler ve sorumlu zafiyet bildirimi için [`SECURITY.md`](SECURITY.md) dosyasına bakın.
 
 ## Dokümantasyon
 
@@ -178,17 +173,11 @@ Ayrıntılı teknik referans belgeleri (İngilizce):
 
 | Kılavuz | İçerik |
 |---|---|
-| [Architecture & Transport Layer](docs/architecture.md) | `stdio` / Streamable HTTP `/mcp` / Legacy SSE `/sse` + `/messages`, genişletilmiş MCP metot kapsamı, `-32600` batch reddi, sentetik `-32001` upstream hataları, TTL/LRU sınırlı oturumlar ve Linux `bwrap` / macOS Seatbelt / Windows `AppContainer` OS sandbox'ları. |
+| [Architecture & Transport Layer](docs/architecture.md) | `stdio` (`wrap`) ve Streamable HTTP (`/mcp`, `proxy`), genişletilmiş MCP metot kapsamı, `-32600` batch reddi, sentetik `-32001` upstream hataları ve TTL/LRU sınırlı oturumlar. |
 | [Threat Model & Guards](docs/threat-model-and-guards.md) | Çok katmanlı canary ve BFS gizleme motoru, 8 KB halka tampon, yapısal sır ayrıştırıcılar, `secret_scanner`, çapraz sunucu HMAC-SHA256 `shared_canaries`, `shell_guard` ve TOFU şema sabitleme. |
-| [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve MCP `annotations` önceliği, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain` / `replay`. |
-| [Operations, HITL & SIEM](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `--notify` masaüstü bildirimleri, `install`/`uninstall`, `doctor`, `audit verify`, maskelenmiş CSV/JSON dışa aktarma, `--audit-jsonl` SIEM sink'i ve isteğe bağlı `--otel` OpenTelemetry izleme/metrikleri. |
-| [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 37 saldırı / 15 zararsız kontrol içeren red-team tespit matrisi. |
-
-## Güvenlik Kapsamı
-
-IntentGuard birincil olarak bir **uygulama katmanı MCP güvenlik vekilidir** ve isteğe bağlı `--sandbox auto|strict` ile işletim sistemi düzeyinde alt süreç izolasyonu ekler (Linux `bubblewrap`, macOS `sandbox-exec` Seatbelt ve Windows `AppContainer` + Job Object; bkz. [docs/architecture.md](docs/architecture.md)). `--sandbox off` (varsayılan) modunda veya desteklenmeyen diğer platformlarda MCP sunucu süreçlerinin işletim sistemi yetkilerini kaldırmaz ve MCP protokolü dışındaki yan kanalları engelleyemez. MCP sunucularını en az ayrıcalıkla çalıştırın ve politikaları araç şemalarınıza göre gözden geçirin.
-
-Desteklenen sürümler ve sorumlu zafiyet bildirimi için [`SECURITY.md`](SECURITY.md) dosyasına bakın.
+| [Policy Reference](docs/policy-reference.md) | Katı `extra="forbid"` şeması, `no_access_paths` vs `protected_paths`, `tool_guard` ve tek yönlü sıkılaştıran MCP `annotations`, `allowed_domains`, tek yönlü daraltan `per_server_overrides` ve `policy check` / `explain`. |
+| [Operations, HITL & Audit](docs/operations-and-siem.md) | Loopback dashboard sıkılaştırması (`Host`/`Origin`/`dashboard.token`/`request_hash`), `--dashboard-connect`, `session reset`, SQLite WAL eşzamanlılığı, `audit --json` ve `audit verify`. |
+| [Benchmarks & Security Evaluation](docs/benchmarks.md) | Tekrarlanabilir ağsız gecikme ölçümleri (`p50`/`p95`/`p99`) ve 36 saldırı / 15 zararsız kontrol içeren deterministik regresyon paketi. |
 
 ## Lisans
 

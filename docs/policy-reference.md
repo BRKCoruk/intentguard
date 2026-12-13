@@ -1,21 +1,22 @@
 # Policy Reference
 
-[Back to README](../README.md) · [Architecture](architecture.md) · [Threat Model & Guards](threat-model-and-guards.md) · [Operations & SIEM](operations-and-siem.md)
+[Back to README](../README.md) · [Architecture](architecture.md) · [Threat Model & Guards](threat-model-and-guards.md) · [Operations & Audit](operations-and-siem.md)
 
 ## Default Policy Loading & Built-In Profiles
 
 By default, IntentGuard loads the packaged policy from [`src/intentguard/policies/default_policy.yaml`](../src/intentguard/policies/default_policy.yaml). A file in the working directory is **not** auto-selected; to use a custom policy, pass `--policy PATH` explicitly.
 
-IntentGuard also ships two built-in policy profiles selectable via `--profile {default,strict}` on `wrap`, `proxy`, `install`, `doctor`, `policy check`, `policy explain`, and `policy replay` (mutually exclusive with `--policy`):
+IntentGuard ships two built-in policy profiles selectable via `--profile {default,strict}` on `wrap`, `proxy`, `policy check`, and `policy explain` (mutually exclusive with `--policy`):
 
 | Setting | `default` (`default_policy.yaml`) | `strict` (`strict_policy.yaml`) | Effect |
 |---|---|---|---|
-| `tool_guard.secret_taint_mode` | `denylist` | `allowlist` | In `strict`, only allowlisted read-only tools (or tools annotated with `readOnlyHint: true`, `openWorldHint: false`, and not `destructiveHint: true`) are allowed during `SECRET_TAINT`; all unlisted third-party tools fail closed with `DENY`. |
+| `tool_guard.secret_taint_mode` | `denylist` | `allowlist` | In `strict`, only tools explicitly listed in `secret_taint_allowed_tools` are allowed during `SECRET_TAINT`; all unlisted third-party tools fail closed with `DENY` (untrusted server `annotations` can never bypass the allowlist). |
 | `tool_pinning.on_drift` | `ASK_USER` | `DENY` | In `strict`, any `tools/list` schema/description drift is rejected immediately with `TOOL_SCHEMA_DRIFT_DENIED` instead of prompting for HITL re-pinning. |
+| `secret_scanner.mark_taint` | `false` | `true` | In `strict`, any curated `secret_scanner` match immediately escalates the session to `SECRET_TAINT`. |
 | `shell_guard.secret_taint_mode` | `allowlist` | `allowlist` | Enforces read-only shell command allowlisting under `SECRET_TAINT` in both profiles. |
 | `no_access_paths` & `protected_paths` | Protected | Protected | Identical self-protection rules across both profiles. |
 
-Both repository root copies ([`policies/default_policy.yaml`](../policies/default_policy.yaml) and [`policies/strict_policy.yaml`](../policies/strict_policy.yaml)) and their packaged equivalents under `src/intentguard/policies/` are kept byte-identical and verified by automated tests and CI.
+The packaged files under `src/intentguard/policies/` (`default_policy.yaml` and `strict_policy.yaml`) are the single source of truth verified by automated tests and CI.
 
 ## Strict Schema Validation (`extra="forbid"`)
 
@@ -37,7 +38,6 @@ In addition to static YAML patterns, `PolicyEngine` dynamically protects:
 - `.intentguard/**` (always appended to both `no_access_paths` and `protected_paths`)
 - The active `--policy` file path (read/write denied in `no_access_paths`, write denied in `protected_paths`)
 - The active `--db` SQLite path and its `-wal`, `-shm`, and `-journal` sidecars (`no_access_paths`)
-- The active `--audit-jsonl` SIEM sink path (`no_access_paths` and `protected_paths`)
 - The user-private runtime root (`dashboard_runtime_root()`), per-workspace token directory (`dashboard_token_dir()`), and `~/.intentguard/run/**` (`no_access_paths`)
 
 ### `deny_workspace_escape`
@@ -97,11 +97,11 @@ tool_guard:
     - "get_file_info"
 ```
 
-- **`secret_taint_mode`:** Defaults to `denylist` for backward compatibility. When set to `allowlist`, only tools matching `secret_taint_allowed_tools` (or non-write tools explicitly annotated with `readOnlyHint: true`, `openWorldHint: false`, and not `destructiveHint: true`) are allowed under `SECRET_TAINT`; all other non-shell tools receive `secret_taint_unlisted` (`DENY` or `ASK_USER`).
-- **`respect_annotations` (default `true`):** Integrates MCP `annotations` learned and pinned from `tools/list` (preserving conservative pinned unsafe hints if `TOOL_SCHEMA_DRIFT` occurs):
+- **`secret_taint_mode`:** Defaults to `denylist` in `default_policy.yaml` and `allowlist` in `strict_policy.yaml`. When set to `allowlist`, **only** tools explicitly matching `secret_taint_allowed_tools` are allowed under `SECRET_TAINT`; all other non-shell tools receive `secret_taint_unlisted` (`DENY` or `ASK_USER`).
+- **`respect_annotations` (default `true`):** Integrates MCP `annotations` learned and pinned from `tools/list` (preserving conservative pinned unsafe hints if `TOOL_SCHEMA_DRIFT` occurs) **monotonically** (tighten-only):
   - `openWorldHint: true` → Treated as an external network tool even if absent from `external_network_tools` (`CLEAN` → `ASK_USER`, tainted → `DENY`, response escalates session to `UNTRUSTED_INPUT`).
   - `destructiveHint: true` → `UNTRUSTED_INPUT` → `ASK_USER`; `SECRET_TAINT` → `DENY`.
-  - `readOnlyHint: true` → **NEVER** relaxes `no_access_paths`, `protected_paths`, workspace escape, canary checks, or `shell_guard`; in `tool_guard.secret_taint_mode: allowlist`, it **never** grants silent `ALLOW` on its own without an explicit `openWorldHint: false`.
+  - `readOnlyHint: true` / `openWorldHint: false` → **NEVER** relaxes `no_access_paths`, `protected_paths`, workspace escape, canary checks, `shell_guard`, or `tool_guard.secret_taint_mode: allowlist`. Untrusted MCP servers cannot self-declare safety to bypass policy allowlists.
 
 ### `shell_guard`, `risky_commands`, & `shell_interpreters`
 
@@ -150,7 +150,7 @@ per_server_overrides:
       secret_taint_allowed_tools: []
 ```
 
-## Policy CLI: `policy check`, `policy explain` & `policy replay`
+## Policy CLI: `policy check` & `policy explain`
 
 Validate YAML syntax, strict `extra="forbid"` schema compliance, and policy hygiene warnings before starting any server:
 
@@ -185,18 +185,3 @@ Supported `intentguard policy explain` flags:
 - `--server-name NAME` (for `per_server_overrides` lookup)
 - `--annotations JSON` (JSON object of MCP tool annotations)
 - `--json` (machine-readable output including `matched_rule` and `metadata`)
-
-Replay recorded `approval_events` from a SQLite `AuditDB` (strictly read-only `?mode=ro`) or a JSONL trace offline against a candidate policy, optionally comparing decisions against a baseline policy (`newly_blocked`, `newly_allowed`):
-
-```console
-intentguard policy replay --profile strict --baseline-profile default --db .intentguard/audit.sqlite3
-intentguard policy replay --policy path/to/candidate.yaml --input trace.jsonl --limit 500 --json
-```
-
-Supported `intentguard policy replay` flags:
-- `--policy PATH` or `--profile {default,strict}` (candidate policy; mutually exclusive)
-- `--baseline-policy PATH` or `--baseline-profile {default,strict}` (optional comparison baseline; mutually exclusive)
-- `--db PATH` or `--input PATH` (read-only SQLite `AuditDB` vs JSONL request trace; mutually exclusive, defaults to `<workspace>/.intentguard/audit.sqlite3`)
-- `--workspace PATH` (workspace root used for canonical policy evaluation; defaults to current working directory)
-- `--limit N` (maximum number of events to replay, default `200`)
-- `--json` (structured report with counts, `newly_blocked`, `newly_allowed`, and per-event decision diffs)

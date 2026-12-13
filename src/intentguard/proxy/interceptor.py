@@ -67,7 +67,6 @@ class Interceptor(_ResourceInterceptionMixin, _ResponseInterceptionMixin):
         server_id: str | None = None,
         server_name: str | None = None,
         transport: str = "stdio",
-        sandbox_backend: str = "off",
         dashboard_records_hitl: bool = False,
     ) -> None:
         if transport not in {"stdio", "http", "sse"}:
@@ -103,7 +102,6 @@ class Interceptor(_ResourceInterceptionMixin, _ResponseInterceptionMixin):
         self.server_id = server_id or server_id_for_command()
         self.server_name = server_name or server_name_for_command()
         self.transport = transport
-        self.sandbox_backend = sandbox_backend
         self._dashboard_records_hitl = dashboard_records_hitl
         self.pending: dict[str | int, PendingToolCall] = {}
         self.server_pending: dict[str | int, PendingServerRequest] = {}

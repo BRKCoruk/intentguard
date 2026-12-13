@@ -27,7 +27,6 @@ from intentguard.proxy.http_streamable import (
     serve_http_proxy,
 )
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
-from intentguard.sandbox import SANDBOX_MODES, SandboxConfig
 from intentguard.storage.audit_db import AuditDB
 from intentguard.storage.audit_export import export_audit, write_export_file
 
@@ -37,7 +36,6 @@ class _RunWrapKwargs(TypedDict, total=False):
     profile: str | None
     dashboard_connect_port: int | None
     jsonl_sink_path: Path | None
-    sandbox_config: SandboxConfig | None
 
 
 def _open_readonly_audit_db(database_path: Path) -> AuditDB:
@@ -168,7 +166,6 @@ async def _run_wrap(
     dashboard_connect_port: int | None = None,
     jsonl_sink_path: Path | None = None,
     profile: str | None = None,
-    sandbox_config: SandboxConfig | None = None,
 ) -> int:
     if policy_path is not None and profile is not None:
         raise ValueError("--policy and --profile cannot be used together.")
@@ -211,8 +208,6 @@ async def _run_wrap(
                 ),
                 "server_name": server_name,
             }
-            if sandbox_config is not None:
-                wrap_kwargs["sandbox_config"] = sandbox_config
             return await run_stdio_proxy(
                 target,
                 engine,
@@ -353,35 +348,6 @@ def main(argv: list[str] | None = None) -> int:
             type=Path,
             help="Optional JSONL file sink for structured audit decisions.",
         )
-        wrap_parser.add_argument(
-            "--sandbox",
-            choices=list(SANDBOX_MODES),
-            default="off",
-            help=(
-                "Launch target MCP server inside an OS sandbox "
-                "(off=disabled, auto=use bwrap/seatbelt if usable, strict=fail closed)."
-            ),
-        )
-        wrap_parser.add_argument(
-            "--sandbox-no-network",
-            action="store_true",
-            default=False,
-            help="Disable outbound network access inside the OS sandbox (requires --sandbox auto|strict).",
-        )
-        wrap_parser.add_argument(
-            "--sandbox-ro",
-            action="append",
-            default=[],
-            metavar="PATH",
-            help="Additional read-only host path inside the OS sandbox; repeatable.",
-        )
-        wrap_parser.add_argument(
-            "--sandbox-rw",
-            action="append",
-            default=[],
-            metavar="PATH",
-            help="Additional read-write host path inside the OS sandbox; repeatable.",
-        )
         try:
             separator = arguments.index("--")
         except ValueError:
@@ -391,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "Usage: intentguard wrap [--dashboard [PORT] | --dashboard-connect [PORT]] "
                 "[--server-name NAME] [--policy PATH | --profile PROFILE] [--db PATH] "
-                "[--audit-jsonl PATH] [--sandbox {off,auto,strict}] "
+                "[--audit-jsonl PATH] "
                 "-- <target_command> [arguments...]",
                 file=sys.stderr,
             )
@@ -414,12 +380,6 @@ def main(argv: list[str] | None = None) -> int:
             else workspace / ".intentguard" / "audit.sqlite3"
         )
         try:
-            sandbox_cfg = SandboxConfig(
-                mode=wrap_options.sandbox,
-                no_network=wrap_options.sandbox_no_network,
-                ro_paths=tuple(wrap_options.sandbox_ro),
-                rw_paths=tuple(wrap_options.sandbox_rw),
-            )
             run_kwargs: _RunWrapKwargs = {}
             if wrap_options.policy is not None:
                 run_kwargs["policy_path"] = wrap_options.policy
@@ -429,8 +389,6 @@ def main(argv: list[str] | None = None) -> int:
                 run_kwargs["dashboard_connect_port"] = wrap_options.dashboard_connect
             if wrap_options.audit_jsonl is not None:
                 run_kwargs["jsonl_sink_path"] = wrap_options.audit_jsonl
-            if sandbox_cfg.mode != "off":
-                run_kwargs["sandbox_config"] = sandbox_cfg
             return asyncio.run(
                 _run_wrap(
                     target,
@@ -558,32 +516,6 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         metavar="PORT",
         help="Add --dashboard [PORT] to wrapped stdio and remote proxy commands.",
-    )
-    install_parser.add_argument(
-        "--sandbox",
-        choices=list(SANDBOX_MODES),
-        default="off",
-        help="Add OS sandbox mode (off, auto, strict) to wrapped stdio commands.",
-    )
-    install_parser.add_argument(
-        "--sandbox-no-network",
-        action="store_true",
-        default=False,
-        help="Disable outbound network access in wrapped sandboxed stdio servers.",
-    )
-    install_parser.add_argument(
-        "--sandbox-ro",
-        action="append",
-        default=[],
-        metavar="PATH",
-        help="Add --sandbox-ro PATH to wrapped stdio commands; repeatable.",
-    )
-    install_parser.add_argument(
-        "--sandbox-rw",
-        action="append",
-        default=[],
-        metavar="PATH",
-        help="Add --sandbox-rw PATH to wrapped stdio commands; repeatable.",
     )
     uninstall_parser = subparsers.add_parser(
         "uninstall",
@@ -986,18 +918,6 @@ def main(argv: list[str] | None = None) -> int:
             }
             if parsed.workspace is not None:
                 install_kwargs["workspace"] = parsed.workspace
-            if parsed.sandbox != "off":
-                install_kwargs["sandbox_mode"] = parsed.sandbox
-                install_kwargs["sandbox_no_network"] = parsed.sandbox_no_network
-                install_kwargs["sandbox_ro"] = parsed.sandbox_ro
-                install_kwargs["sandbox_rw"] = parsed.sandbox_rw
-            else:
-                SandboxConfig(
-                    mode=parsed.sandbox,
-                    no_network=parsed.sandbox_no_network,
-                    ro_paths=tuple(parsed.sandbox_ro),
-                    rw_paths=tuple(parsed.sandbox_rw),
-                )
             changed = install_config(
                 parsed.config,
                 **install_kwargs,  # type: ignore[arg-type]

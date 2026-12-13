@@ -42,14 +42,6 @@ from intentguard.policy_cli import (
     collect_policy_warnings,
     load_policy_config,
 )
-from intentguard.sandbox import (
-    probe_bwrap_available,
-    probe_seatbelt_available,
-)
-from intentguard.sandbox_windows import (
-    probe_appcontainer_available,
-    probe_windows_firewall_service,
-)
 from intentguard.storage.audit_db import AuditDB
 
 DoctorStatus = Literal["PASS", "WARN", "FAIL"]
@@ -88,145 +80,6 @@ def _check_runtime() -> DoctorCheck:
             "os_release": platform.release(),
             "machine": platform.machine(),
         },
-    )
-
-
-def _check_sandbox(
-    *,
-    platform_override: str | None = None,
-    which: Callable[[str], str | None] | None = None,
-    bwrap_probe: Callable[[str], tuple[bool, str]] | None = None,
-    seatbelt_probe: Callable[[str], tuple[bool, str]] | None = None,
-    appcontainer_probe: Callable[[], tuple[bool, str]] | None = None,
-    firewall_probe: Callable[[], tuple[bool, str]] | None = None,
-) -> DoctorCheck:
-    active_platform = platform_override or sys.platform
-    which_fn = which or shutil.which
-
-    if active_platform.startswith("linux"):
-        bwrap_bin = which_fn("bwrap")
-        if bwrap_bin is None:
-            return DoctorCheck(
-                id="sandbox",
-                name="OS Sandbox Readiness",
-                status="WARN",
-                summary="bubblewrap ('bwrap') not found on PATH; --sandbox auto|strict unavailable.",
-                details={"platform": active_platform, "backend": "bwrap", "available": False},
-                warnings=["Install bubblewrap ('bwrap') to enable OS sandboxing on Linux."],
-            )
-        probe_fn = bwrap_probe or probe_bwrap_available
-        ok, detail = probe_fn(bwrap_bin)
-        if ok:
-            return DoctorCheck(
-                id="sandbox",
-                name="OS Sandbox Readiness",
-                status="PASS",
-                summary="Linux bubblewrap ('bwrap') namespaces are available.",
-                details={"platform": active_platform, "backend": "bwrap", "available": True},
-            )
-        reason = f"Linux 'bwrap' namespace probe failed ({detail})." if detail else "Linux 'bwrap' namespace probe failed."
-        return DoctorCheck(
-            id="sandbox",
-            name="OS Sandbox Readiness",
-            status="WARN",
-            summary=reason,
-            details={"platform": active_platform, "backend": "bwrap", "available": False},
-            warnings=[reason],
-        )
-
-    if active_platform == "darwin":
-        seatbelt_bin = which_fn("sandbox-exec") or (
-            "/usr/bin/sandbox-exec"
-            if platform_override is None and os.path.exists("/usr/bin/sandbox-exec")
-            else None
-        )
-        if seatbelt_bin is None:
-            return DoctorCheck(
-                id="sandbox",
-                name="OS Sandbox Readiness",
-                status="WARN",
-                summary="macOS 'sandbox-exec' was not found; --sandbox auto|strict unavailable.",
-                details={"platform": active_platform, "backend": "seatbelt", "available": False},
-                warnings=["macOS sandbox-exec binary is missing from PATH and /usr/bin."],
-            )
-        probe_fn = seatbelt_probe or probe_seatbelt_available
-        ok, detail = probe_fn(seatbelt_bin)
-        if ok:
-            return DoctorCheck(
-                id="sandbox",
-                name="OS Sandbox Readiness",
-                status="PASS",
-                summary="macOS Seatbelt ('sandbox-exec') is available.",
-                details={"platform": active_platform, "backend": "seatbelt", "available": True},
-            )
-        reason = f"macOS 'sandbox-exec' probe failed ({detail})." if detail else "macOS 'sandbox-exec' probe failed."
-        return DoctorCheck(
-            id="sandbox",
-            name="OS Sandbox Readiness",
-            status="WARN",
-            summary=reason,
-            details={"platform": active_platform, "backend": "seatbelt", "available": False},
-            warnings=[reason],
-        )
-
-    if active_platform == "win32":
-        ac_probe_fn = appcontainer_probe or probe_appcontainer_available
-        ok, detail = ac_probe_fn()
-        if ok:
-            details: dict[str, object] = {
-                "platform": active_platform,
-                "backend": "appcontainer",
-                "available": True,
-            }
-            if platform_override is None or firewall_probe is not None:
-                fw_probe_fn = firewall_probe or probe_windows_firewall_service
-                fw_ok, fw_detail = fw_probe_fn()
-                details["firewall_running"] = fw_ok
-                if not fw_ok:
-                    warn_msg = (
-                        "Windows AppContainer is available, but Windows Defender Firewall "
-                        f"(MpsSvc) is not running ({fw_detail}); --sandbox-no-network relies on MpsSvc."
-                    )
-                    return DoctorCheck(
-                        id="sandbox",
-                        name="OS Sandbox Readiness",
-                        status="WARN",
-                        summary=warn_msg,
-                        details=details,
-                        warnings=[warn_msg],
-                    )
-            return DoctorCheck(
-                id="sandbox",
-                name="OS Sandbox Readiness",
-                status="PASS",
-                summary="Windows AppContainer process sandboxing is available.",
-                details=details,
-            )
-        reason = (
-            f"Windows AppContainer probe failed ({detail})."
-            if detail
-            else "Windows AppContainer probe failed."
-        )
-        return DoctorCheck(
-            id="sandbox",
-            name="OS Sandbox Readiness",
-            status="WARN",
-            summary=reason,
-            details={"platform": active_platform, "backend": "appcontainer", "available": False},
-            warnings=[reason],
-        )
-
-    limitation = (
-        f"OS-level process sandboxing (--sandbox) is unsupported on platform {active_platform!r}; "
-        "application-layer MCP policy enforcement remains active."
-    )
-    return DoctorCheck(
-        id="sandbox",
-        name="OS Sandbox Readiness",
-        status="WARN",
-        summary=limitation,
-        details={"platform": active_platform, "backend": "off", "available": False},
-        warnings=[limitation],
     )
 
 
@@ -566,12 +419,6 @@ def collect_doctor_report(
     )
     checks: list[DoctorCheck] = [
         _check_runtime(),
-        _check_sandbox(
-            platform_override=platform_override,
-            which=which,
-            bwrap_probe=bwrap_probe,
-            seatbelt_probe=seatbelt_probe,
-        ),
         _check_policy(policy_path, profile=profile),
         _check_audit_db(resolved_db),
     ]

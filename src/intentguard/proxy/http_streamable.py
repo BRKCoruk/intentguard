@@ -651,7 +651,6 @@ def create_http_proxy_app(
             server_id=server_id,
             server_name=stable_server_name,
             transport=transport,
-            sandbox_backend="off",
             dashboard_records_hitl=dashboard_records_hitl,
         )
         if session_id and transport != "sse":

@@ -13,7 +13,6 @@ from intentguard import cli
 from intentguard.doctor import (
     _check_audit_db,
     _check_mcp_config,
-    _check_sandbox,
     collect_doctor_report,
 )
 from intentguard.storage.audit_db import AuditDB
@@ -46,7 +45,6 @@ def test_doctor_cli_human_and_json_outputs(
     out = capsys.readouterr().out
     assert "IntentGuard Doctor" in out
     assert "Runtime & Version" in out
-    assert "OS Sandbox Readiness" in out
     assert "Policy Validation & Hygiene" in out
     assert "Audit DB & Hash Chain" in out
 
@@ -57,7 +55,7 @@ def test_doctor_cli_human_and_json_outputs(
     assert payload["strict"] is False
     assert set(payload["summary"]) == {"pass", "warn", "fail"}
     by_id = _checks_by_id(payload)
-    assert set(by_id) == {"runtime", "sandbox", "policy", "audit_db"}
+    assert set(by_id) == {"runtime", "policy", "audit_db"}
     assert by_id["policy"]["status"] == "PASS"
     assert by_id["audit_db"]["status"] == "PASS"
     assert by_id["audit_db"]["details"]["verified_rows"] == 1
@@ -107,82 +105,6 @@ def test_doctor_strict_exit_codes_with_warnings_and_all_pass(
     )
     strict_out = capsys.readouterr().out
     assert "[WARN] Policy Validation & Hygiene" in strict_out
-
-
-def test_doctor_sandbox_checks_across_platforms() -> None:
-    linux_ok = _check_sandbox(
-        platform_override="linux",
-        which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
-        bwrap_probe=lambda _: (True, ""),
-    )
-    assert linux_ok.status == "PASS"
-
-    linux_missing = _check_sandbox(
-        platform_override="linux",
-        which=lambda _: None,
-    )
-    assert linux_missing.status == "WARN"
-    assert "bwrap" in linux_missing.summary
-
-    linux_probe_fail = _check_sandbox(
-        platform_override="linux",
-        which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
-        bwrap_probe=lambda _: (False, "userns disabled"),
-    )
-    assert linux_probe_fail.status == "WARN"
-    assert "userns disabled" in linux_probe_fail.summary
-
-    mac_ok = _check_sandbox(
-        platform_override="darwin",
-        which=lambda name: "/usr/bin/sandbox-exec" if name == "sandbox-exec" else None,
-        seatbelt_probe=lambda _: (True, ""),
-    )
-    assert mac_ok.status == "PASS"
-
-    mac_missing = _check_sandbox(
-        platform_override="darwin",
-        which=lambda _: None,
-    )
-    assert mac_missing.status == "WARN"
-
-    win_ok = _check_sandbox(
-        platform_override="win32",
-        appcontainer_probe=lambda: (True, ""),
-    )
-    assert win_ok.status == "PASS"
-    assert win_ok.details["backend"] == "appcontainer"
-
-    win_fw_ok = _check_sandbox(
-        platform_override="win32",
-        appcontainer_probe=lambda: (True, ""),
-        firewall_probe=lambda: (True, ""),
-    )
-    assert win_fw_ok.status == "PASS"
-    assert win_fw_ok.details["backend"] == "appcontainer"
-    assert win_fw_ok.details["firewall_running"] is True
-
-    win_fw_stopped = _check_sandbox(
-        platform_override="win32",
-        appcontainer_probe=lambda: (True, ""),
-        firewall_probe=lambda: (False, "MpsSvc service state is 1 (not running)."),
-    )
-    assert win_fw_stopped.status == "WARN"
-    assert win_fw_stopped.details["backend"] == "appcontainer"
-    assert win_fw_stopped.details["available"] is True
-    assert win_fw_stopped.details["firewall_running"] is False
-    assert "mpssvc" in win_fw_stopped.summary.lower()
-    assert any("--sandbox-no-network" in warning for warning in win_fw_stopped.warnings)
-
-    win_fail = _check_sandbox(
-        platform_override="win32",
-        appcontainer_probe=lambda: (False, "access denied"),
-    )
-    assert win_fail.status == "WARN"
-    assert "access denied" in win_fail.summary.lower()
-
-    unsupported = _check_sandbox(platform_override="freebsd14")
-    assert unsupported.status == "WARN"
-    assert "unsupported" in unsupported.summary.lower()
 
 
 def test_doctor_policy_profiles_and_validation_failures(

@@ -37,7 +37,6 @@ class _ResponseInterceptionMixin:
         server_id: str
         server_name: str
         transport: str
-        sandbox_backend: str
         pending: dict[str | int, PendingToolCall]
         server_pending: dict[str | int, PendingServerRequest]
         pending_tool_lists: set[str | int]

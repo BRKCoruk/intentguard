@@ -28,7 +28,6 @@ from intentguard.proxy.jsonrpc import (
     is_jsonrpc_message,
     parse_json_strict,
 )
-from intentguard.sandbox import SandboxConfig, prepare_sandbox_command
 from intentguard.storage.audit_db import (
     AuditDB,
     server_id_for_command,
@@ -88,13 +87,11 @@ async def run_stdio_proxy(
     stdout_stream: BinaryIO | TextIO | None = None,
     stderr_stream: BinaryIO | TextIO | None = None,
     server_name: str | None = None,
-    sandbox_config: SandboxConfig | None = None,
     dashboard_records_hitl: bool = False,
 ) -> int:
     if not command:
         raise ValueError("A target MCP server command is required.")
 
-    active_sandbox = sandbox_config or SandboxConfig()
     client_input = stdin_stream or sys.stdin
     client_output = stdout_stream or sys.stdout
     diagnostics = stderr_stream or sys.stderr
@@ -110,79 +107,34 @@ async def run_stdio_proxy(
             )
         return 1
 
-    resolved_db_path = (
-        Path(audit_db.database_path)
-        if audit_db.database_path != ":memory:"
-        else None
-    )
-    prepared = prepare_sandbox_command(
-        [executable, *command[1:]],
-        workspace,
-        active_sandbox,
-        engine=engine,
-        policy_path=engine._active_policy_path,
-        audit_db_path=resolved_db_path,
-        audit_jsonl_path=audit_db.jsonl_sink_path,
-    )
+    if event_publisher is not None:
+        await event_publisher(
+            {
+                "type": "session",
+                "session_id": scope,
+                "state": engine.state.get_state(scope).name,
+                "transport": "stdio",
+            }
+        )
+
     try:
-        if prepared.warning:
-            _write_text(
-                diagnostics,
-                f"IntentGuard sandbox warning: {prepared.warning}\n".encode(),
-            )
-
-        effective_server_name = server_name or server_name_for_command(command)
-        if active_sandbox.mode != "off":
-            current_state = engine.state.get_state(scope).name
-            audit_db.record_decision(
-                scope,
-                "sandbox",
-                "SANDBOX_ACTIVE" if prepared.backend != "off" else "SANDBOX_FALLBACK",
-                (
-                    f"OS sandbox backend={prepared.backend} mode={active_sandbox.mode} "
-                    f"no_network={active_sandbox.no_network}"
-                ),
-                current_state,
-                server_name=effective_server_name,
-                transport="stdio",
-            )
-
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            *command[1:],
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=None,
+            limit=MAX_STDIO_LINE_BYTES,
+        )
+    except OSError as error:
+        _write_text(diagnostics, f"IntentGuard could not start target: {error}\n".encode())
         if event_publisher is not None:
             await event_publisher(
-                {
-                    "type": "session",
-                    "session_id": scope,
-                    "state": engine.state.get_state(scope).name,
-                    "transport": "stdio",
-                    "sandbox": prepared.backend,
-                }
+                {"type": "session_closed", "session_id": scope, "transport": "stdio"}
             )
-
-        try:
-            process = await asyncio.create_subprocess_exec(
-                prepared.argv[0],
-                *prepared.argv[1:],
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=None,
-                env=prepared.env,
-                cwd=prepared.cwd,
-                limit=MAX_STDIO_LINE_BYTES,
-            )
-        except OSError as error:
-            prepared.cleanup()
-            _write_text(diagnostics, f"IntentGuard could not start target: {error}\n".encode())
-            if event_publisher is not None:
-                await event_publisher(
-                    {"type": "session_closed", "session_id": scope, "transport": "stdio"}
-                )
-            return 1
-    except BaseException:
-        prepared.cleanup()
-        raise
+        return 1
 
     if process.stdin is None or process.stdout is None:
-        prepared.cleanup()
         raise RuntimeError("Target MCP server process failed to open stdio pipes.")
     stdin_pipe = process.stdin
     stdout_pipe = process.stdout
@@ -197,7 +149,6 @@ async def run_stdio_proxy(
         dashboard_approval=dashboard_approval,
         server_id=server_id_for_command(command),
         server_name=server_name or server_name_for_command(command),
-        sandbox_backend=prepared.backend,
         dashboard_records_hitl=dashboard_records_hitl,
     )
     queue: asyncio.Queue[tuple[bytes, bool] | None] = asyncio.Queue(maxsize=256)
@@ -437,7 +388,6 @@ async def run_stdio_proxy(
                 process.kill()
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(process.wait(), timeout=2.0)
-        prepared.cleanup()
         if event_publisher is not None:
             await event_publisher(
                 {"type": "session_closed", "session_id": scope, "transport": "stdio"}

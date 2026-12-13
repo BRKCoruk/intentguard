@@ -39,7 +39,6 @@ from intentguard.proxy import mcp_stdio
 from intentguard.proxy.http_streamable import create_http_proxy_app
 from intentguard.proxy.interceptor import MCPInterceptor
 from intentguard.proxy.mcp_stdio import run_stdio_proxy
-from intentguard.sandbox import build_seatbelt_profile, validate_extra_bind_path
 from intentguard.storage.audit_db import AuditDB
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -311,13 +310,11 @@ def test_acquire_dashboard_uses_proxy_token_for_connectors(
     asyncio.run(scenario())
 
 
-def test_dashboard_proxy_token_protected_in_policies_sandbox_and_packaging(
+def test_dashboard_proxy_token_protected_in_policies_and_packaging(
     tmp_path: Path,
 ) -> None:
     for policy_rel in (
-        "policies/default_policy.yaml",
         "src/intentguard/policies/default_policy.yaml",
-        "policies/strict_policy.yaml",
         "src/intentguard/policies/strict_policy.yaml",
     ):
         engine = PolicyEngine(tmp_path, policy_path=REPO_ROOT / policy_rel)
@@ -330,16 +327,6 @@ def test_dashboard_proxy_token_protected_in_policies_sandbox_and_packaging(
             )
         )
         assert d == Decision.DENY
-
-    with pytest.raises(ValueError):
-        validate_extra_bind_path(str(tmp_path / "dashboard.proxy.token"), tmp_path)
-
-    seatbelt_profile = build_seatbelt_profile(
-        ["python3", "-c", "pass"],
-        tmp_path,
-        __import__("intentguard.sandbox", fromlist=["SandboxConfig"]).SandboxConfig(mode="strict"),
-    )
-    assert "dashboard\\.proxy\\.token" in seatbelt_profile
 
     gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
     manifest = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")

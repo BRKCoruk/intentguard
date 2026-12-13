@@ -951,8 +951,6 @@ def test_http_headers_delete_body_and_wildcard_session_hardening(tmp_path: Path)
         upstream_app = Starlette(
             routes=[
                 Route("/mcp", upstream, methods=["POST", "DELETE"]),
-                Route("/sse", upstream, methods=["GET"]),
-                Route("/messages", upstream, methods=["POST"]),
             ]
         )
         upstream_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=upstream_app))
@@ -1016,7 +1014,7 @@ def test_http_headers_delete_body_and_wildcard_session_hardening(tmp_path: Path)
                     assert del_nonempty.status_code == 400
                     assert del_nonempty.json()["error"]["code"] == -32600
 
-                    # 3. Wildcard Mcp-Session-Id: * / ?sessionId=* rejected with 400
+                    # 3. Wildcard Mcp-Session-Id: * rejected with 400
                     for resp in [
                         await client.post(
                             "/mcp",
@@ -1025,12 +1023,6 @@ def test_http_headers_delete_body_and_wildcard_session_hardening(tmp_path: Path)
                         ),
                         await client.get("/mcp", headers={"Mcp-Session-Id": "*"}),
                         await client.delete("/mcp", headers={"Mcp-Session-Id": "*"}),
-                        await client.get("/sse", params={"sessionId": "*"}),
-                        await client.post(
-                            "/messages",
-                            params={"sessionId": "*"},
-                            json={"jsonrpc": "2.0", "id": 5, "method": "ping"},
-                        ),
                     ]:
                         assert resp.status_code == 400
                         assert resp.json()["error"]["code"] == -32600

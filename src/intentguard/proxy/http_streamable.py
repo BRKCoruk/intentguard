@@ -12,7 +12,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.applications import Starlette
@@ -187,96 +187,6 @@ def _upstream_response_headers(headers: Mapping[str, str]) -> dict[str, str]:
         for key, value in headers.items()
         if key.lower() in _RESPONSE_HEADERS
     }
-
-
-def _legacy_sse_target(target_url: str) -> str:
-    parsed = urlsplit(target_url)
-    path = parsed.path.rstrip("/")
-    if path.endswith("/sse"):
-        return target_url
-    if path.endswith("/mcp"):
-        path = path[:-4] + "/sse"
-    elif not path:
-        path = "/sse"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
-
-
-def _origin(url: str) -> tuple[str, str, int | None]:
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    hostname = (parsed.hostname or "").rstrip(".").lower()
-    port = parsed.port
-    if port is None:
-        port = 443 if scheme == "https" else 80 if scheme == "http" else None
-    return scheme, hostname, port
-
-
-def _has_forbidden_endpoint_encoding(raw_endpoint: str) -> bool:
-    lowered = raw_endpoint.lower()
-    return any(token in lowered for token in ("%0d", "%0a", "%00", "%5c"))
-
-
-def _has_parent_traversal_or_backslash(path_value: str) -> bool:
-    for candidate in (path_value, unquote(path_value)):
-        if "\\" in candidate or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
-            return True
-        if any(segment == ".." for segment in candidate.split("/")):
-            return True
-    return False
-
-
-def _rewrite_legacy_endpoint(
-    endpoint: str,
-    sse_url: str,
-    target_url: str,
-) -> tuple[str, str, str]:
-    raw_trimmed = endpoint.strip()
-    if (
-        not raw_trimmed
-        or _has_control_or_backslash(endpoint)
-        or _has_forbidden_endpoint_encoding(endpoint)
-        or raw_trimmed.startswith("//")
-    ):
-        raise ValueError("Upstream endpoint URL is invalid.")
-    raw_parsed = urlsplit(raw_trimmed)
-    if _has_parent_traversal_or_backslash(raw_parsed.path):
-        raise ValueError("Upstream endpoint URL is invalid.")
-
-    resolved = urljoin(sse_url, raw_trimmed)
-    parsed = urlsplit(resolved)
-    if (
-        parsed.scheme.lower() not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.fragment
-        or _has_parent_traversal_or_backslash(parsed.path)
-    ):
-        raise ValueError("Upstream endpoint URL is invalid.")
-    try:
-        _ = parsed.port
-    except ValueError as error:
-        raise ValueError("Upstream endpoint URL is invalid.") from error
-    if _origin(resolved) != _origin(target_url):
-        raise ValueError("Upstream endpoint origin does not match the configured target.")
-
-    query_items = parse_qsl(parsed.query, keep_blank_values=True)
-    session_values = [value for key, value in query_items if key == "sessionId"]
-    if len(session_values) > 1:
-        raise ValueError("Upstream endpoint has an ambiguous session identifier.")
-    if session_values and session_values[0]:
-        session_id = session_values[0]
-        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in session_id):
-            raise ValueError("Upstream endpoint has an invalid session identifier.")
-    else:
-        session_id = str(uuid.uuid4())
-        query_items = [(key, value) for key, value in query_items if key != "sessionId"]
-        query_items.append(("sessionId", session_id))
-    proxy_query = urlencode(query_items)
-    proxy_endpoint = "/messages"
-    if proxy_query:
-        proxy_endpoint += f"?{proxy_query}"
-    return resolved, session_id, proxy_endpoint
 
 
 async def _read_request_body(request: Request, max_bytes: int) -> bytes:
@@ -462,19 +372,12 @@ def create_http_proxy_app(
     sessions: dict[str, Interceptor] = {}
     verified_http_sessions: set[str] = set()
     session_last_seen: dict[str, tuple[float, int]] = {}
-    legacy_message_endpoints: dict[str, str] = {}
-    legacy_interceptors: dict[str, Interceptor] = {}
-    legacy_last_seen: dict[str, tuple[float, int]] = {}
     access_seq = 0
-    legacy_sse_url = _legacy_sse_target(target_url)
 
     def next_access_stamp() -> tuple[float, int]:
         nonlocal access_seq
         access_seq += 1
         return time.monotonic(), access_seq
-
-    def _legacy_taint_scope(session_id: str) -> str:
-        return f"legacy-sse:{session_id}"
 
     def _sync_taint(source_scope: str, target_scope: str, reason: str) -> None:
         if not source_scope or not target_scope or source_scope == target_scope:
@@ -496,17 +399,6 @@ def create_http_proxy_app(
                 f"Preserved taint from evicted session scope '{evicted.scope}'.",
             )
 
-    def evict_legacy_session(session_id: str) -> None:
-        evicted = legacy_interceptors.pop(session_id, None)
-        legacy_message_endpoints.pop(session_id, None)
-        legacy_last_seen.pop(session_id, None)
-        if evicted is not None:
-            _sync_taint(
-                evicted.scope,
-                _legacy_taint_scope(session_id),
-                f"Preserved taint from evicted legacy SSE session '{session_id}'.",
-            )
-
     def purge_expired_sessions(now: float | None = None) -> None:
         current = time.monotonic() if now is None else now
         expired_http = [
@@ -516,22 +408,9 @@ def create_http_proxy_app(
         ]
         for sid in expired_http:
             evict_http_session(sid)
-        expired_legacy = [
-            sid
-            for sid in legacy_interceptors
-            if current - legacy_last_seen.get(sid, (0.0, 0))[0] >= session_ttl_seconds
-        ]
-        for sid in expired_legacy:
-            evict_legacy_session(sid)
-        for sid in list(legacy_message_endpoints):
-            if sid not in legacy_interceptors:
-                legacy_message_endpoints.pop(sid, None)
 
-    def evict_overflow_sessions(
-        protected_http: str | None = None,
-        protected_legacy: str | None = None,
-    ) -> None:
-        while len(sessions) + len(legacy_interceptors) > max_sessions:
+    def evict_overflow_sessions(protected_http: str | None = None) -> None:
+        while len(sessions) > max_sessions:
             unverified_candidates: list[tuple[tuple[float, int], str]] = [
                 (session_last_seen.get(sid, (0.0, 0)), sid)
                 for sid in sessions
@@ -541,23 +420,15 @@ def create_http_proxy_app(
                 _, victim = min(unverified_candidates, key=lambda item: item[0])
                 evict_http_session(victim)
                 continue
-            candidates: list[tuple[tuple[float, int], str, str]] = [
-                (session_last_seen.get(sid, (0.0, 0)), "http", sid)
+            candidates: list[tuple[tuple[float, int], str]] = [
+                (session_last_seen.get(sid, (0.0, 0)), sid)
                 for sid in sessions
                 if sid != protected_http
             ]
-            candidates.extend(
-                (legacy_last_seen.get(sid, (0.0, 0)), "sse", sid)
-                for sid in legacy_interceptors
-                if sid != protected_legacy
-            )
             if not candidates:
                 break
-            _, kind, victim = min(candidates, key=lambda item: item[0])
-            if kind == "http":
-                evict_http_session(victim)
-            else:
-                evict_legacy_session(victim)
+            _, victim = min(candidates, key=lambda item: item[0])
+            evict_http_session(victim)
 
     def touch_http_session(
         session_id: str, interceptor: Interceptor, *, verified: bool = False
@@ -581,30 +452,6 @@ def create_http_proxy_app(
             )
         evict_overflow_sessions(protected_http=session_id)
 
-    def touch_legacy_session(
-        session_id: str,
-        interceptor: Interceptor,
-        endpoint: str | None = None,
-    ) -> None:
-        purge_expired_sessions()
-        stamp = next_access_stamp()
-        legacy_interceptors[session_id] = interceptor
-        legacy_last_seen[session_id] = stamp
-        if endpoint is not None:
-            legacy_message_endpoints[session_id] = endpoint
-        canonical = _legacy_taint_scope(session_id)
-        _sync_taint(
-            canonical,
-            interceptor.scope,
-            f"Restored taint for legacy SSE session '{session_id}'.",
-        )
-        _sync_taint(
-            interceptor.scope,
-            canonical,
-            f"Mirrored taint for legacy SSE session '{session_id}'.",
-        )
-        evict_overflow_sessions(protected_legacy=session_id)
-
     @asynccontextmanager
     async def lifespan(app: Starlette):
         owns_client = upstream_client is None
@@ -620,24 +467,13 @@ def create_http_proxy_app(
             if owns_client:
                 await app.state.upstream_client.aclose()
 
-    def interceptor_for(
-        session_id: str | None, transport: str = "http"
-    ) -> Interceptor:
+    def interceptor_for(session_id: str | None) -> Interceptor:
         purge_expired_sessions()
-        active_sessions = legacy_interceptors if transport == "sse" else sessions
-        if session_id and session_id in active_sessions:
-            interceptor = active_sessions[session_id]
-            stamp = next_access_stamp()
-            if transport == "sse":
-                legacy_last_seen[session_id] = stamp
-            else:
-                session_last_seen[session_id] = stamp
+        if session_id and session_id in sessions:
+            interceptor = sessions[session_id]
+            session_last_seen[session_id] = next_access_stamp()
             return interceptor
-        scope = (
-            session_id
-            if transport != "sse" and session_id
-            else str(uuid.uuid4())
-        )
+        scope = session_id or str(uuid.uuid4())
         session_engine = engine.fork_for_session()
         interceptor = Interceptor(
             session_engine,
@@ -650,18 +486,11 @@ def create_http_proxy_app(
             dashboard_approval=dashboard_approval,
             server_id=server_id,
             server_name=stable_server_name,
-            transport=transport,
+            transport="http",
             dashboard_records_hitl=dashboard_records_hitl,
         )
-        if session_id and transport != "sse":
+        if session_id:
             touch_http_session(session_id, interceptor)
-        elif session_id and transport == "sse":
-            canonical = _legacy_taint_scope(session_id)
-            _sync_taint(
-                canonical,
-                interceptor.scope,
-                f"Restored taint for legacy SSE session '{session_id}'.",
-            )
         return interceptor
 
     def _forwarded_json_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -1300,303 +1129,8 @@ def create_http_proxy_app(
         finally:
             await upstream_response.aclose()
 
-    def record_legacy_endpoint_denial(interceptor: Interceptor) -> None:
-        state = interceptor.engine.state.get_state(interceptor.scope).name
-        audit_db.record_decision(
-            interceptor.scope,
-            "legacy-sse-endpoint",
-            "DENY",
-            "Legacy SSE endpoint origin validation failed.",
-            state,
-            server_name=interceptor.server_name,
-            transport=interceptor.transport,
-        )
-
-    def mirror_legacy_taint(
-        source_interceptor: Interceptor, session_ids: Iterable[str]
-    ) -> None:
-        for sid in session_ids:
-            if sid:
-                _sync_taint(
-                    source_interceptor.scope,
-                    _legacy_taint_scope(sid),
-                    f"Mirrored taint from legacy SSE session '{sid}'.",
-                )
-
-    async def get_legacy_sse(request: Request) -> Response:
-        client_session_id = request.query_params.get("sessionId")
-        if _is_wildcard_session_id(client_session_id):
-            return _wildcard_session_response()
-        interceptor = interceptor_for(client_session_id, "sse")
-        header_rejection = _header_canary_response(request, interceptor, "sse/headers")
-        if header_rejection is not None:
-            return header_rejection
-        client: httpx.AsyncClient = request.app.state.upstream_client
-        request_headers = _upstream_request_headers(request.headers)
-        request_headers.setdefault("accept", "text/event-stream")
-        try:
-            upstream_response = await client.send(
-                client.build_request(
-                    "GET",
-                    legacy_sse_url,
-                    headers=request_headers,
-                    extensions={
-                        "timeout": {
-                            "connect": 10.0,
-                            "read": None,
-                            "write": 30.0,
-                            "pool": 10.0,
-                        }
-                    },
-                ),
-                stream=True,
-            )
-        except httpx.RequestError:
-            return Response(status_code=502)
-
-        if 300 <= upstream_response.status_code < 400:
-            await upstream_response.aclose()
-            return Response(status_code=502)
-
-        content_type = (
-            upstream_response.headers.get("content-type", "")
-            .split(";", 1)[0]
-            .strip()
-            .lower()
-        )
-        if content_type != "text/event-stream":
-            await upstream_response.aclose()
-            return Response(status_code=502)
-
-        events = _iter_sse_events(upstream_response, max_event_bytes=max_body_bytes)
-        preceding_events: list[tuple[str | None, str | None, list[str]]] = []
-        preceding_bytes = 0
-        first_endpoint: tuple[str, str, list[str]] | None = None
-        try:
-            async for event_name, data, metadata in events:
-                if event_name != "endpoint":
-                    preceding_bytes += len((data or "").encode("utf-8")) + sum(
-                        len(line.encode("utf-8")) for line in metadata
-                    )
-                    if len(preceding_events) >= 64 or preceding_bytes > max_body_bytes:
-                        raise _PayloadTooLargeError(
-                            "Too many buffered SSE events before endpoint announcement."
-                        )
-                    preceding_events.append((event_name, data, metadata))
-                    continue
-                if data is None:
-                    raise ValueError("Upstream endpoint event has no URL.")
-                resolved, session_id, proxy_endpoint = _rewrite_legacy_endpoint(
-                    data,
-                    legacy_sse_url,
-                    target_url,
-                )
-                if client_session_id and client_session_id != session_id:
-                    raise ValueError("Upstream endpoint session does not match the client session.")
-                existing_owner = legacy_interceptors.get(session_id)
-                if existing_owner is not None and existing_owner is not interceptor:
-                    raise ValueError("Upstream endpoint sessionId is already owned by another stream.")
-                touch_legacy_session(session_id, interceptor, resolved)
-                first_endpoint = (session_id, proxy_endpoint, metadata)
-                break
-        except ValueError:
-            record_legacy_endpoint_denial(interceptor)
-            await upstream_response.aclose()
-            return JSONResponse(
-                {"error": "The upstream SSE endpoint was rejected."},
-                status_code=403,
-            )
-        except (_PayloadTooLargeError, httpx.RequestError):
-            await upstream_response.aclose()
-            return Response(status_code=502)
-        if first_endpoint is None:
-            await upstream_response.aclose()
-            return Response(status_code=502)
-
-        async def event_stream() -> AsyncIterator[bytes]:
-            owned_sessions: set[str] = {first_endpoint[0]}
-            completed_cleanly = False
-
-            async def encode_event(
-                event_name: str | None,
-                data: str | None,
-                metadata: list[str],
-            ) -> tuple[bytes, bool]:
-                if event_name == "endpoint":
-                    try:
-                        if data is None:
-                            raise ValueError("Upstream endpoint event has no URL.")
-                        resolved, session_id, proxy_endpoint = _rewrite_legacy_endpoint(
-                            data,
-                            legacy_sse_url,
-                            target_url,
-                        )
-                        existing_owner = legacy_interceptors.get(session_id)
-                        if existing_owner is not None and existing_owner is not interceptor:
-                            raise ValueError("Upstream endpoint sessionId is already owned by another stream.")
-                    except ValueError:
-                        record_legacy_endpoint_denial(interceptor)
-                        error_message = _jsonrpc_error(
-                            None,
-                            -32003,
-                            "The upstream SSE endpoint was rejected.",
-                        )
-                        return (
-                            _format_sse_event(
-                                "message",
-                                encode_message(error_message).decode("utf-8").rstrip("\n"),
-                                [],
-                            ),
-                            True,
-                        )
-                    touch_legacy_session(session_id, interceptor, resolved)
-                    owned_sessions.add(session_id)
-                    data = proxy_endpoint
-                elif event_name == "message" or (
-                    event_name is None and data is not None
-                ):
-                    stamp = next_access_stamp()
-                    for sid in owned_sessions:
-                        if legacy_interceptors.get(sid) is interceptor:
-                            legacy_last_seen[sid] = stamp
-                    try:
-                        message = parse_json_strict(data or "")
-                    except (json.JSONDecodeError, ValueError):
-                        message = _jsonrpc_error(
-                            None,
-                            -32603,
-                            "The upstream returned an invalid SSE message.",
-                        )
-                    if not is_jsonrpc_message(message) or not isinstance(message, dict):
-                        response_id = (
-                            message.get("id")
-                            if isinstance(message, dict)
-                            else None
-                        )
-                        message = _jsonrpc_error(
-                            response_id,
-                            -32603,
-                            "The upstream returned an invalid SSE message.",
-                        )
-                    inspected = await interceptor.handle_server_message(message)
-                    interceptor.pop_synthetic_upstream_error()
-                    mirror_legacy_taint(interceptor, owned_sessions)
-                    data = encode_message(inspected).decode("utf-8").rstrip("\n")
-                return _format_sse_event(event_name, data, metadata), False
-
-            try:
-                for event_name, data, metadata in preceding_events:
-                    frame, stop = await encode_event(event_name, data, metadata)
-                    yield frame
-                    if stop:
-                        return
-                _, first_proxy_endpoint, first_metadata = first_endpoint
-                yield _format_sse_event(
-                    "endpoint",
-                    first_proxy_endpoint,
-                    first_metadata,
-                )
-                async for event_name, data, metadata in events:
-                    frame, stop = await encode_event(event_name, data, metadata)
-                    yield frame
-                    if stop:
-                        return
-                completed_cleanly = True
-            except _PayloadTooLargeError:
-                error_message = _jsonrpc_error(
-                    None,
-                    -32603,
-                    "The upstream SSE event exceeds the maximum allowed size.",
-                )
-                yield _format_sse_event(
-                    "message",
-                    encode_message(error_message).decode("utf-8").rstrip("\n"),
-                    [],
-                )
-            except httpx.RequestError:
-                error_message = _jsonrpc_error(
-                    None,
-                    -32002,
-                    "The upstream event stream was interrupted.",
-                )
-                yield _format_sse_event(
-                    "message",
-                    encode_message(error_message).decode("utf-8").rstrip("\n"),
-                    [],
-                )
-            finally:
-                if not completed_cleanly:
-                    for sid in owned_sessions:
-                        if legacy_interceptors.get(sid) is interceptor:
-                            evict_legacy_session(sid)
-                await upstream_response.aclose()
-
-        return StreamingResponse(
-            event_stream(),
-            status_code=upstream_response.status_code,
-            headers=_upstream_response_headers(upstream_response.headers),
-            media_type="text/event-stream",
-        )
-
-    async def post_legacy_message(request: Request) -> Response:
-        session_id = request.query_params.get("sessionId")
-        if _is_wildcard_session_id(session_id):
-            return _wildcard_session_response()
-        message, error_response = await _parse_jsonrpc_post(request)
-        if error_response is not None or message is None:
-            return error_response or Response(status_code=400)
-        request_id = message.get("id")
-        purge_expired_sessions()
-        endpoint = legacy_message_endpoints.get(session_id or "")
-        interceptor = legacy_interceptors.get(session_id or "")
-        if endpoint is None or interceptor is None:
-            return JSONResponse(
-                _jsonrpc_error(request_id, -32004, "Unknown legacy SSE session."),
-                status_code=404,
-            )
-        header_rejection = _header_canary_response(
-            request, interceptor, "sse/headers", request_id=request_id
-        )
-        if header_rejection is not None:
-            return header_rejection
-        if session_id:
-            legacy_last_seen[session_id] = next_access_stamp()
-
-        def mirror_this_legacy_session() -> None:
-            if session_id:
-                _sync_taint(
-                    interceptor.scope,
-                    _legacy_taint_scope(session_id),
-                    f"Mirrored taint from legacy SSE session '{session_id}'.",
-                )
-
-        forward, local_response = await interceptor.handle_client_message(message)
-        mirror_this_legacy_session()
-        synthetic_error = interceptor.pop_synthetic_upstream_error()
-        if local_response is not None:
-            return JSONResponse(local_response)
-        if forward is None:
-            if synthetic_error is not None:
-                return await forward_synthetic_error(
-                    request, endpoint, synthetic_error, request_id
-                )
-            return Response(status_code=202)
-
-        return await _forward_and_inspect_post(
-            request,
-            interceptor,
-            endpoint,
-            message,
-            forward,
-            request_id,
-            rollback_empty_2xx=False,
-            on_response_inspected=mirror_this_legacy_session,
-        )
-
     app = Starlette(
         routes=[
-            Route("/sse", get_legacy_sse, methods=["GET"]),
-            Route("/messages", post_legacy_message, methods=["POST"]),
             Route("/mcp", get_mcp, methods=["GET"]),
             Route("/mcp", post_mcp, methods=["POST"]),
             Route("/mcp", delete_mcp, methods=["DELETE"]),
@@ -1604,8 +1138,6 @@ def create_http_proxy_app(
         lifespan=lifespan,
     )
     app.state.sessions = sessions
-    app.state.legacy_interceptors = legacy_interceptors
-    app.state.legacy_message_endpoints = legacy_message_endpoints
 
     async def validate_host_and_origin(request: Request, call_next):
         if not _is_allowed_host_header(request.headers.get("host")):

@@ -587,7 +587,11 @@ def test_interceptor_emits_spans_metrics_canary_drift_hitl_and_resets(
 
     raw_policy = yaml.safe_load(
         (
-            Path(__file__).resolve().parents[1] / "policies" / "default_policy.yaml"
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "intentguard"
+            / "policies"
+            / "default_policy.yaml"
         ).read_text(encoding="utf-8")
     )
     raw_policy["untrusted_patterns"] = [

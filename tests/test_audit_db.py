@@ -440,7 +440,12 @@ def test_canary_salt_lifecycle_permissions_and_symlink_protection(
         symlink_salt = tmp_path / "symlink.salt"
         target_file = tmp_path / "target.txt"
         target_file.write_text("00" * 32, encoding="utf-8")
-        os.symlink(target_file, symlink_salt)
+        try:
+            os.symlink(target_file, symlink_salt)
+        except OSError as exc:
+            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                return
+            raise
         sym_db = AuditDB(tmp_path / "sym.sqlite3", canary_salt_path=symlink_salt)
         with pytest.raises(PermissionError):
             sym_db.get_canary_salt()
@@ -659,7 +664,12 @@ def test_jsonl_sink_appends_redacted_records_sets_0600_and_rejects_symlinks(
         target = tmp_path / "victim.txt"
         target.write_text("do-not-overwrite", encoding="utf-8")
         symlink_sink = tmp_path / "symlink.jsonl"
-        os.symlink(target, symlink_sink)
+        try:
+            os.symlink(target, symlink_sink)
+        except OSError as exc:
+            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                return
+            raise
         with (
             AuditDB(tmp_path / "sym-siem.sqlite3", jsonl_sink_path=symlink_sink) as sym_db,
             pytest.raises(PermissionError),

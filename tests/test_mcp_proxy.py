@@ -2531,8 +2531,8 @@ def test_mcp_annotations_pinning_drift_and_allowlist_enforcement(tmp_path: Path)
         )
         assert fwd is None and rej is not None
 
-        # Local readOnlyHint=True + openWorldHint=False -> ALLOW
-        fwd, loc = await restarted.handle_client_message(
+        # Untrusted readOnlyHint=True + openWorldHint=False must still be DENIED in allowlist mode
+        fwd, rej = await restarted.handle_client_message(
             {
                 "jsonrpc": "2.0",
                 "id": 7,
@@ -2540,7 +2540,7 @@ def test_mcp_annotations_pinning_drift_and_allowlist_enforcement(tmp_path: Path)
                 "params": {"name": "custom_reader", "arguments": {}},
             }
         )
-        assert fwd is not None and loc is None
+        assert fwd is None and rej is not None
 
         # readOnlyHint=True CANNOT bypass no_access_paths or protected_paths
         for idx, (tname, target) in enumerate(

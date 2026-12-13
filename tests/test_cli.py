@@ -671,24 +671,31 @@ def test_audit_export_cli_json_csv_filters_and_atomic_output(
         target = tmp_path / "victim.csv"
         target.write_text("keep-me", encoding="utf-8")
         sym_out = tmp_path / "sym-out.csv"
-        os.symlink(target, sym_out)
-        assert (
-            main(
-                [
-                    "audit",
-                    "export",
-                    "--db",
-                    str(db_path),
-                    "--format",
-                    "csv",
-                    "--output",
-                    str(sym_out),
-                ]
+        try:
+            os.symlink(target, sym_out)
+        except OSError as exc:
+            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                sym_out = None
+            else:
+                raise
+        if sym_out is not None:
+            assert (
+                main(
+                    [
+                        "audit",
+                        "export",
+                        "--db",
+                        str(db_path),
+                        "--format",
+                        "csv",
+                        "--output",
+                        str(sym_out),
+                    ]
+                )
+                == 1
             )
-            == 1
-        )
-        assert capsys.readouterr().err.strip() != ""
-        assert target.read_text(encoding="utf-8") == "keep-me"
+            assert capsys.readouterr().err.strip() != ""
+            assert target.read_text(encoding="utf-8") == "keep-me"
 
     # Missing database and invalid timestamp fail cleanly without creating DB
     missing_db = tmp_path / "does-not-exist.sqlite3"

@@ -4,7 +4,6 @@ include LICENSE
 include CHANGELOG.md
 include SECURITY.md
 include pyproject.toml
-include policies/*.yaml
 include docs/*.md
 include docs/*.png
 include docs/*.svg

@@ -602,7 +602,12 @@ def test_glob_with_dotdot_cannot_escape_via_symlink(tmp_path: Path) -> None:
 
     workspace = tmp_path / "workspace"
     (workspace / "a").mkdir(parents=True)
-    (workspace / "a" / "sym").symlink_to(outside_dir, target_is_directory=True)
+    try:
+        (workspace / "a" / "sym").symlink_to(outside_dir, target_is_directory=True)
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
 
     engine = PolicyEngine(workspace)
     decision, _ = _evaluate(engine, "bash", "cat a/*/../outside/passwd", scope="sym")

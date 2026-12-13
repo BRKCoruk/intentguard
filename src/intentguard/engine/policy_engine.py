@@ -1108,11 +1108,7 @@ class PolicyEngine:
         respect_annotations = active_config.tool_guard.respect_annotations
         annotations = request.tool_annotations if respect_annotations else None
         open_world_hint = self._annotation_bool(annotations, "openWorldHint") is True
-        open_world_explicit_false = (
-            self._annotation_bool(annotations, "openWorldHint") is False
-        )
         destructive_hint = self._annotation_bool(annotations, "destructiveHint") is True
-        read_only_hint = self._annotation_bool(annotations, "readOnlyHint") is True
 
         all_paths: list[tuple[str, PathResolution]] = []
         seen_raw_paths: set[str] = set()
@@ -1339,12 +1335,6 @@ class PolicyEngine:
             and shell_analysis is None
             and request.action != "shell"
         ):
-            is_write_action = request.action in {
-                "write_file",
-                "edit_file",
-                "move_file",
-                "delete_file",
-            }
             is_allowed_tool = (
                 (not tool_name and request.action == "read_file")
                 or (
@@ -1353,13 +1343,6 @@ class PolicyEngine:
                         fnmatch.fnmatchcase(tool_name, pattern.lower())
                         for pattern in active_config.tool_guard.secret_taint_allowed_tools
                     )
-                )
-                or (
-                    not is_write_action
-                    and respect_annotations
-                    and read_only_hint
-                    and open_world_explicit_false
-                    and not destructive_hint
                 )
             )
             if not is_allowed_tool:

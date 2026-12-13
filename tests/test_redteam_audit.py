@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import sys
 import urllib.parse
 from pathlib import Path
 
@@ -84,25 +85,37 @@ def test_symlink_broken_mixed_sep_and_no_access_cache_isolation(tmp_path: Path) 
     ws2.mkdir()
     (ws1 / "policies").mkdir()
     (ws1 / "policies" / "default_policy.yaml").write_text("deny_workspace_escape: true\n", encoding="utf-8")
-    (ws1 / "link_out").symlink_to(outside, target_is_directory=True)
-    (ws1 / "broken_out").symlink_to(outside / "nonexistent.txt")
-    (ws1 / "broken_pol").symlink_to(ws1 / "policies" / "default_policy.yaml")
-    (ws1 / "broken_tok").symlink_to(tmp_path / "home" / ".intentguard" / "run" / "abc" / "dashboard.token")
+    has_symlinks = True
+    try:
+        (ws1 / "link_out").symlink_to(outside, target_is_directory=True)
+        (ws1 / "broken_out").symlink_to(outside / "nonexistent.txt")
+        (ws1 / "broken_pol").symlink_to(ws1 / "policies" / "default_policy.yaml")
+        (ws1 / "broken_tok").symlink_to(tmp_path / "home" / ".intentguard" / "run" / "abc" / "dashboard.token")
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+            has_symlinks = False
+        else:
+            raise
 
     eng1 = PolicyEngine(ws1, audit_db_path=ws1 / ".intentguard" / "audit.sqlite3")
     eng2 = PolicyEngine(ws2, audit_db_path=ws2 / ".intentguard" / "audit.sqlite3")
 
-    for action, p in (
-        ("write_file", "link_out/newfile.txt"),
-        ("read_file", "broken_out"),
-        ("read_file", "broken_pol"),
-        ("read_file", "broken_tok"),
+    cases: list[tuple[str, str]] = [
         ("read_file", "policies\\default_policy.yaml"),
         ("read_file", ".intentguard\\audit.sqlite3"),
         ("read_file", "policies/"),
         ("read_file", ".intentguard/"),
         ("read_file", "./policies/../policies/default_policy.yaml"),
-    ):
+    ]
+    if has_symlinks:
+        cases = [
+            ("write_file", "link_out/newfile.txt"),
+            ("read_file", "broken_out"),
+            ("read_file", "broken_pol"),
+            ("read_file", "broken_tok"),
+            *cases,
+        ]
+    for action, p in cases:
         decision, _ = eng1.evaluate(
             PolicyRequest(scope="s", action=action, path=p, tool_name=action, outbound={"path": p})
         )
@@ -209,8 +222,8 @@ def test_strict_profile_boundaries_and_schema_pinning_after_reset(tmp_path: Path
         )
         assert d_spoof == Decision.DENY
 
-        # Explicit readOnlyHint=True AND openWorldHint=False is ALLOW unless destructiveHint=True
-        d_safe, _ = eng.evaluate(
+        # Untrusted server annotations (readOnlyHint=True + openWorldHint=False) CANNOT bypass SECRET_TAINT allowlist
+        d_spoof_full, _ = eng.evaluate(
             PolicyRequest(
                 scope="strict-s",
                 action="tool_call",
@@ -219,7 +232,7 @@ def test_strict_profile_boundaries_and_schema_pinning_after_reset(tmp_path: Path
                 outbound={"q": "x"},
             )
         )
-        assert d_safe == Decision.ALLOW
+        assert d_spoof_full == Decision.DENY
 
         ic = MCPInterceptor(eng, ws, db, ProvenanceTracker(ws, db), scope="strict-s", server_name="srv")
         # Pin schema, confirm key-reordered schema is ok, drift triggers DENY under strict,

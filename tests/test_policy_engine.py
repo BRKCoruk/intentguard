@@ -135,19 +135,12 @@ def test_default_policy_yaml_loads_network_and_interpreter_rules(tmp_path: Path)
     ]
 
 
-def test_packaged_default_policy_matches_repository_policy() -> None:
-    repository_policy = (
-        Path(__file__).resolve().parents[1] / "policies" / "default_policy.yaml"
-    )
-    packaged_policy = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "intentguard"
-        / "policies"
-        / "default_policy.yaml"
-    )
+def test_packaged_default_policy_is_single_source_of_truth() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    packaged_policy = repo_root / "src" / "intentguard" / "policies" / "default_policy.yaml"
 
-    assert packaged_policy.read_bytes() == repository_policy.read_bytes()
+    assert packaged_policy.is_file()
+    assert not (repo_root / "policies" / "default_policy.yaml").exists()
 
 
 def test_default_policy_falls_back_to_packaged_copy(
@@ -630,7 +623,7 @@ def test_tool_guard_secret_taint_allowlist_mode(tmp_path: Path) -> None:
         )[0]
         == Decision.ALLOW
     )
-    # Local readOnlyHint=True with explicit openWorldHint=False is allowed; ambiguous readOnlyHint alone is NOT
+    # Untrusted server annotations (even readOnlyHint=True + openWorldHint=False) must NEVER bypass SECRET_TAINT allowlist
     assert (
         deny_engine.evaluate(
             PolicyRequest(
@@ -640,7 +633,7 @@ def test_tool_guard_secret_taint_allowlist_mode(tmp_path: Path) -> None:
                 tool_annotations={"readOnlyHint": True, "openWorldHint": False},
             )
         )[0]
-        == Decision.ALLOW
+        == Decision.DENY
     )
     assert (
         deny_engine.evaluate(
@@ -1536,19 +1529,12 @@ def test_audit_jsonl_sink_inside_workspace_is_blocked_by_no_access_paths(
     assert auto_decision == Decision.DENY
 
 
-def test_packaged_strict_policy_matches_repository_policy() -> None:
-    repository_policy = (
-        Path(__file__).resolve().parents[1] / "policies" / "strict_policy.yaml"
-    )
-    packaged_policy = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "intentguard"
-        / "policies"
-        / "strict_policy.yaml"
-    )
+def test_packaged_strict_policy_is_single_source_of_truth() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    packaged_policy = repo_root / "src" / "intentguard" / "policies" / "strict_policy.yaml"
 
-    assert packaged_policy.read_bytes() == repository_policy.read_bytes()
+    assert packaged_policy.is_file()
+    assert not (repo_root / "policies" / "strict_policy.yaml").exists()
 
 
 def test_strict_profile_tightens_tool_guard_and_pinning(tmp_path: Path) -> None:

@@ -14,7 +14,6 @@ from intentguard.engine.state import TaintState
 from intentguard.proxy import mcp_helpers
 from intentguard.proxy.mcp_helpers import PendingToolCall
 from intentguard.storage.audit_db import AuditDB, AuditRecord
-from intentguard.telemetry import classify_reason_code
 
 
 class _ResourceInterceptionMixin:
@@ -27,7 +26,6 @@ class _ResourceInterceptionMixin:
         provenance: ProvenanceTracker
         scope: str
         server_name: str
-        _telemetry_enabled: bool
         pending: dict[str | int, PendingToolCall]
 
         def _effective_config(self): ...
@@ -377,12 +375,6 @@ class _ResourceInterceptionMixin:
                 "state_after": state_after_decision.name,
             }
         )
-        if self._telemetry_enabled:
-            self._set_active_trace(
-                decision=audit_decision,
-                taint_state=state_after_decision.name,
-                reason_code=classify_reason_code(reason, audit_decision),
-            )
         if decision == Decision.DENY:
             self._record_tool_activity(method_name, audit_decision, reason)
             if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):

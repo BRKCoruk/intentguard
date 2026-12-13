@@ -51,12 +51,6 @@ from intentguard.sandbox_windows import (
     probe_windows_firewall_service,
 )
 from intentguard.storage.audit_db import AuditDB
-from intentguard.telemetry import (
-    TelemetryConfigError,
-    redact_endpoint_for_display,
-    sanitize_telemetry_label,
-    validate_otel_endpoint,
-)
 
 DoctorStatus = Literal["PASS", "WARN", "FAIL"]
 
@@ -378,98 +372,6 @@ def _check_audit_db(database_path: Path) -> DoctorCheck:
     )
 
 
-def _check_otel(
-    *,
-    find_spec: Callable[[str], object] | None = None,
-    env: Mapping[str, str] | None = None,
-) -> DoctorCheck:
-    finder = find_spec or importlib.util.find_spec
-    env_map = os.environ if env is None else env
-
-    try:
-        sdk_installed = finder("opentelemetry.sdk") is not None
-        exporter_installed = (
-            finder("opentelemetry.exporter.otlp.proto.http") is not None
-        )
-    except (ImportError, ModuleNotFoundError):
-        sdk_installed = False
-        exporter_installed = False
-
-    otel_ready = sdk_installed and exporter_installed
-
-    endpoint_vars = (
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-    )
-    configured_endpoints: dict[str, str] = {}
-    endpoint_errors: list[str] = []
-    for var_name in endpoint_vars:
-        raw_val = env_map.get(var_name, "")
-        if not raw_val.strip() and not any(
-            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_val
-        ):
-            continue
-        redacted = redact_endpoint_for_display(raw_val)
-        configured_endpoints[var_name] = redacted
-        try:
-            validate_otel_endpoint(raw_val)
-        except TelemetryConfigError as error:
-            endpoint_errors.append(f"{var_name} ({redacted}): {error}")
-
-    details: dict[str, object] = {
-        "sdk_installed": sdk_installed,
-        "otlp_http_exporter_installed": exporter_installed,
-        "otel_ready": otel_ready,
-        "configured_endpoints": configured_endpoints,
-    }
-
-    if endpoint_errors:
-        return DoctorCheck(
-            id="otel",
-            name="OpenTelemetry ([otel])",
-            status="FAIL",
-            summary="; ".join(endpoint_errors),
-            details=details,
-        )
-
-    if configured_endpoints and not otel_ready:
-        warning = (
-            "OTLP endpoint env var is set, but optional [otel] packages are not installed. "
-            'Run: pip install "intentguard-mcp[otel]"'
-        )
-        return DoctorCheck(
-            id="otel",
-            name="OpenTelemetry ([otel])",
-            status="WARN",
-            summary=warning,
-            details=details,
-            warnings=[warning],
-        )
-
-    if otel_ready:
-        endpoint_note = (
-            f"endpoint={next(iter(configured_endpoints.values()))}"
-            if configured_endpoints
-            else "no OTLP endpoint env var set"
-        )
-        return DoctorCheck(
-            id="otel",
-            name="OpenTelemetry ([otel])",
-            status="PASS",
-            summary=f"OpenTelemetry [otel] packages installed ({endpoint_note}).",
-            details=details,
-        )
-
-    return DoctorCheck(
-        id="otel",
-        name="OpenTelemetry ([otel])",
-        status="PASS",
-        summary="OpenTelemetry [otel] optional extra not installed (core zero-overhead mode).",
-        details=details,
-    )
-
-
 def _check_mcp_config(config_path: Path) -> DoctorCheck:
     if config_path.is_symlink():
         return DoctorCheck(
@@ -520,7 +422,7 @@ def _check_mcp_config(config_path: Path) -> DoctorCheck:
 
     for collection_name, servers in collections:
         for server_name, entry in servers.items():
-            safe_name = sanitize_telemetry_label(server_name, default="unnamed")
+            safe_name = str(server_name).strip()[:64] or "unnamed"
             if not isinstance(entry, dict):
                 return DoctorCheck(
                     id="mcp_config",
@@ -672,7 +574,6 @@ def collect_doctor_report(
         ),
         _check_policy(policy_path, profile=profile),
         _check_audit_db(resolved_db),
-        _check_otel(find_spec=find_spec, env=env),
     ]
     if config_path is not None:
         checks.append(_check_mcp_config(config_path))

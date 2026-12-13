@@ -23,7 +23,6 @@ from intentguard.proxy import mcp_helpers
 from intentguard.proxy.mcp_helpers import PendingServerRequest, PendingToolCall
 from intentguard.shell_guard import analyze_command, is_secret_source_command
 from intentguard.storage.audit_db import AuditDB, AuditRecord, canonical_tool_schema
-from intentguard.telemetry import TelemetryRecorder, classify_reason_code
 
 
 class _ResponseInterceptionMixin:
@@ -38,9 +37,7 @@ class _ResponseInterceptionMixin:
         server_id: str
         server_name: str
         transport: str
-        telemetry: TelemetryRecorder
         sandbox_backend: str
-        _telemetry_enabled: bool
         pending: dict[str | int, PendingToolCall]
         server_pending: dict[str | int, PendingServerRequest]
         pending_tool_lists: set[str | int]
@@ -73,21 +70,6 @@ class _ResponseInterceptionMixin:
         ) -> AuditRecord: ...
         def _record_tool_activity(
             self, tool_name: str, decision: str, reason: str
-        ) -> None: ...
-        def _emit_telemetry_intercept(
-            self,
-            *,
-            method: str,
-            tool_name: str | None = None,
-            decision: str = "ALLOW",
-            taint_state: str | None = None,
-            reason_code: str = "POLICY_ALLOW",
-            schema_drift: bool = False,
-            duration_ms: float = 0.0,
-            start_time_ns: int | None = None,
-            end_time_ns: int | None = None,
-            upstream_error: bool = False,
-            record_decision_metric: bool = True,
         ) -> None: ...
         async def _publish_event(self, event: dict[str, object]) -> None: ...
         async def _record_rejection(
@@ -135,12 +117,6 @@ class _ResponseInterceptionMixin:
                 rejection = await self._record_rejection(
                     request_id, "sampling/createMessage", blocked_reason
                 )
-                self._emit_telemetry_intercept(
-                    method="sampling/createMessage",
-                    decision=Decision.DENY.value,
-                    taint_state=current_taint.name,
-                    reason_code="SAMPLING_BLOCKED",
-                )
                 err = rejection or mcp_helpers.error_response(
                     request_id, -32001, blocked_reason
                 )
@@ -153,22 +129,10 @@ class _ResponseInterceptionMixin:
                 scope=self.scope,
                 record=False,
             ):
-                if self._telemetry_enabled:
-                    with contextlib.suppress(Exception):
-                        self.telemetry.record_canary_block(
-                            transport=self.transport,
-                            server=self.server_name,
-                            taint_state=current_taint.name,
-                        )
                 rejection = await self._record_rejection(
                     request_id,
                     "sampling/createMessage",
                     "Sampling request contains a sensitive canary.",
-                )
-                self._emit_telemetry_intercept(
-                    method="sampling/createMessage",
-                    decision=Decision.DENY.value,
-                    reason_code="CANARY_DETECTED",
                 )
                 err = rejection or mcp_helpers.error_response(
                     request_id,
@@ -191,24 +155,12 @@ class _ResponseInterceptionMixin:
             scope=self.scope,
             record=False,
         ):
-            if self._telemetry_enabled:
-                with contextlib.suppress(Exception):
-                    self.telemetry.record_canary_block(
-                        transport=self.transport,
-                        server=self.server_name,
-                        taint_state=self.engine.state.get_state(self.scope).name,
-                    )
             reason = (
                 f"Server request '{method}' contains a sensitive canary."
                 if has_request_id
                 else f"Server notification '{method}' contains a sensitive canary."
             )
             rejection = await self._record_rejection(request_id, method, reason)
-            self._emit_telemetry_intercept(
-                method=method,
-                decision=Decision.DENY.value,
-                reason_code="CANARY_DETECTED",
-            )
             err = rejection or mcp_helpers.error_response(request_id, -32001, reason)
             if has_request_id:
                 self._push_synthetic_upstream_error(err)
@@ -412,15 +364,6 @@ class _ResponseInterceptionMixin:
                         current_state,
                         server_name=self.server_name,
                     )
-                    self._emit_telemetry_intercept(
-                        method="server/response",
-                        tool_name=None
-                        if "/" in pending.tool_name
-                        else pending.tool_name,
-                        decision=Decision.DENY.value,
-                        taint_state=current_state,
-                        reason_code="WORKSPACE_ESCAPE",
-                    )
                     return mcp_helpers.error_response(
                         response_id,
                         -32001,
@@ -474,13 +417,6 @@ class _ResponseInterceptionMixin:
                 )
                 self._record_tool_activity(
                     pending.tool_name, Decision.DENY.value, reason
-                )
-                self._emit_telemetry_intercept(
-                    method="server/response",
-                    tool_name=pending.tool_name,
-                    decision=Decision.DENY.value,
-                    taint_state=current_state,
-                    reason_code="WORKSPACE_ESCAPE",
                 )
                 return mcp_helpers.error_response(response_id, -32001, reason)
             secret_path = next(
@@ -546,13 +482,6 @@ class _ResponseInterceptionMixin:
                 self._record_tool_activity(
                     pending.tool_name, Decision.DENY.value, str(error)
                 )
-                self._emit_telemetry_intercept(
-                    method="server/response",
-                    tool_name=pending.tool_name,
-                    decision=Decision.DENY.value,
-                    taint_state=current_state,
-                    reason_code=classify_reason_code(str(error), Decision.DENY.value),
-                )
                 return mcp_helpers.error_response(response_id, -32001, str(error))
 
         await self._publish_event(
@@ -608,20 +537,6 @@ class _ResponseInterceptionMixin:
             }
         )
         self._record_tool_activity(tool_name, Decision.DENY.value, reason)
-        if self._telemetry_enabled:
-            with contextlib.suppress(Exception):
-                self.telemetry.record_canary_block(
-                    transport=self.transport,
-                    server=self.server_name,
-                    taint_state=state_after.name,
-                )
-            self._emit_telemetry_intercept(
-                method="server/response",
-                tool_name=None if "/" in tool_name else tool_name,
-                decision=Decision.DENY.value,
-                taint_state=state_after.name,
-                reason_code="CANARY_DETECTED",
-            )
         return mcp_helpers.error_response(
             response_id,
             -32001,
@@ -704,14 +619,6 @@ class _ResponseInterceptionMixin:
                     "state_before": state,
                     "state_after": state,
                 }
-            )
-            self._emit_telemetry_intercept(
-                method="tools/list",
-                tool_name=tool_name,
-                decision="TOOL_SCHEMA_DRIFT",
-                taint_state=state,
-                reason_code="TOOL_SCHEMA_DRIFT",
-                schema_drift=True,
             )
 
     def _mark_external_untrusted_if_applicable(
@@ -881,13 +788,6 @@ class _ResponseInterceptionMixin:
                     "state_before": state_before.name,
                     "state_after": state_after.name,
                 }
-            )
-            self._emit_telemetry_intercept(
-                method="server/response",
-                tool_name=None if "/" in tool_name else tool_name,
-                decision="SECRET_DETECTED",
-                taint_state=state_after.name,
-                reason_code="SECRET_DETECTED",
             )
 
     def _is_secret_response_source(

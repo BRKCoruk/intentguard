@@ -13,7 +13,6 @@ from intentguard import cli
 from intentguard.doctor import (
     _check_audit_db,
     _check_mcp_config,
-    _check_otel,
     _check_sandbox,
     collect_doctor_report,
 )
@@ -50,7 +49,6 @@ def test_doctor_cli_human_and_json_outputs(
     assert "OS Sandbox Readiness" in out
     assert "Policy Validation & Hygiene" in out
     assert "Audit DB & Hash Chain" in out
-    assert "OpenTelemetry ([otel])" in out
 
     rc_json = cli.main(["doctor", "--db", str(db_path), "--json"])
     assert rc_json == rc
@@ -59,7 +57,7 @@ def test_doctor_cli_human_and_json_outputs(
     assert payload["strict"] is False
     assert set(payload["summary"]) == {"pass", "warn", "fail"}
     by_id = _checks_by_id(payload)
-    assert set(by_id) == {"runtime", "sandbox", "policy", "audit_db", "otel"}
+    assert set(by_id) == {"runtime", "sandbox", "policy", "audit_db"}
     assert by_id["policy"]["status"] == "PASS"
     assert by_id["audit_db"]["status"] == "PASS"
     assert by_id["audit_db"]["details"]["verified_rows"] == 1
@@ -277,40 +275,6 @@ def test_doctor_audit_db_is_strictly_read_only_and_detects_tampering(
             pass
         else:
             assert _check_audit_db(symlink_db).status == "FAIL"
-
-
-def test_doctor_otel_check_states_and_redaction() -> None:
-    core_unset = _check_otel(find_spec=lambda _: None, env={})
-    assert core_unset.status == "PASS"
-    assert core_unset.details["otel_ready"] is False
-
-    endpoint_without_extra = _check_otel(
-        find_spec=lambda _: None,
-        env={"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318"},
-    )
-    assert endpoint_without_extra.status == "WARN"
-    assert 'pip install "intentguard-mcp[otel]"' in endpoint_without_extra.summary
-
-    ready = _check_otel(
-        find_spec=lambda _: object(),
-        env={"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.example.com:4318"},
-    )
-    assert ready.status == "PASS"
-    assert ready.details["otel_ready"] is True
-
-    bad_endpoint = _check_otel(
-        find_spec=lambda _: object(),
-        env={
-            "OTEL_EXPORTER_OTLP_ENDPOINT": (
-                "http://admin:TOPSECRET_PASS@otel.example.com:4318?token=QUERY_LEAK#FRAG_LEAK"
-            )
-        },
-    )
-    assert bad_endpoint.status == "FAIL"
-    serialized = json.dumps(bad_endpoint.__dict__)
-    for secret in ("TOPSECRET_PASS", "QUERY_LEAK", "FRAG_LEAK", "admin"):
-        assert secret not in serialized
-    assert "http://otel.example.com:4318" in serialized
 
 
 @pytest.mark.parametrize("collection", ["mcpServers", "servers"])

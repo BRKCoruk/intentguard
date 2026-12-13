@@ -34,7 +34,6 @@ from intentguard.storage.audit_db import (
     server_id_for_command,
     server_name_for_command,
 )
-from intentguard.telemetry import TelemetryRecorder
 
 MAX_STDIO_LINE_BYTES = 16 * 1024 * 1024
 
@@ -90,7 +89,6 @@ async def run_stdio_proxy(
     stderr_stream: BinaryIO | TextIO | None = None,
     server_name: str | None = None,
     sandbox_config: SandboxConfig | None = None,
-    telemetry: TelemetryRecorder | None = None,
     dashboard_records_hitl: bool = False,
 ) -> int:
     if not command:
@@ -199,7 +197,6 @@ async def run_stdio_proxy(
         dashboard_approval=dashboard_approval,
         server_id=server_id_for_command(command),
         server_name=server_name or server_name_for_command(command),
-        telemetry=telemetry,
         sandbox_backend=prepared.backend,
         dashboard_records_hitl=dashboard_records_hitl,
     )

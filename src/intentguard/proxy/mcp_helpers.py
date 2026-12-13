@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import contextvars
 import json
 import os
 from dataclasses import dataclass
@@ -20,22 +19,6 @@ if TYPE_CHECKING:
 
 STANDARD_ENVELOPE_KEYS = frozenset({"jsonrpc", "id", "method", "params"})
 STANDARD_TOOL_PARAM_KEYS = frozenset({"name", "arguments"})
-
-
-@dataclass
-class _InterceptTelemetryState:
-    method: str = "unknown"
-    tool_name: str | None = None
-    decision: str = "ALLOW"
-    taint_state: str = "CLEAN"
-    reason_code: str = "POLICY_ALLOW"
-    schema_drift: bool = False
-    record_decision_metric: bool = True
-
-
-_ACTIVE_INTERCEPT_TRACE: contextvars.ContextVar[_InterceptTelemetryState | None] = (
-    contextvars.ContextVar("intentguard_active_intercept_trace", default=None)
-)
 
 
 class ApprovalPrompt(Protocol):

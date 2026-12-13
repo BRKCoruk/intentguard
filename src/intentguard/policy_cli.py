@@ -21,7 +21,6 @@ from intentguard.engine.policy_engine import (
     resolve_policy_path,
 )
 from intentguard.engine.state import TaintState
-from intentguard.proxy.mcp_helpers import operation_for_tool
 
 _OVERLY_BROAD_SENSITIVE_PATTERNS = frozenset(
     {
@@ -173,7 +172,7 @@ def collect_policy_warnings(config: PolicyConfig) -> list[str]:
         if (
             override.shell_guard is not None
             and override.shell_guard.secret_taint_allowed_commands is not None
-            and config.shell_guard.secret_taint_mode == "allowlist"
+            and config.shell_guard.secret_taint_mode == "allowlist"  # noqa: S105  # policy mode enum
         ):
             warnings.extend(
                 f"{prefix}.shell_guard.secret_taint_allowed_commands entry {cmd!r} "
@@ -265,12 +264,12 @@ def _evaluate_engine_request(
     state_before = engine.state.get_state(scope).name
     best_decision = Decision.ALLOW
     best_reason = ""
-    best_rule = engine.last_matched_rule
+    best_rule: str | None = None
     best_metadata: dict[str, Any] | None = None
     all_reasons: list[str] = []
 
     for candidate_path in candidate_paths:
-        eval_decision, eval_reason = engine.evaluate(
+        eval_result = engine.evaluate(
             PolicyRequest(
                 scope=scope,
                 action=action,
@@ -282,6 +281,8 @@ def _evaluate_engine_request(
                 server_name=server_name,
             )
         )
+        eval_decision = eval_result.decision
+        eval_reason = eval_result.reason
         if eval_reason and eval_reason not in all_reasons:
             all_reasons.append(eval_reason)
         if candidate_path == candidate_paths[0] or (
@@ -289,10 +290,10 @@ def _evaluate_engine_request(
         ):
             best_decision = eval_decision
             best_reason = eval_reason
-            best_rule = engine.last_matched_rule
+            best_rule = eval_result.matched_rule
             best_metadata = (
-                dict(engine.last_decision_metadata)
-                if engine.last_decision_metadata is not None
+                dict(eval_result.metadata)
+                if eval_result.metadata is not None
                 else None
             )
 

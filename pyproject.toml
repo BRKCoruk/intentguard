@@ -105,11 +105,6 @@ ignore = ["E501", "RUF001"]
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S104", "S105", "S106", "S108", "S603", "S607"]
 "benchmarks/**" = ["S101", "S105", "S106"]
-"src/intentguard/proxy/mcp_stdio.py" = ["S603"]
-"src/intentguard/engine/policy_engine.py" = ["S105"]
-"src/intentguard/policy_cli.py" = ["S105"]
-"src/intentguard/engine/shell_ast.py" = ["S105"]
-"src/intentguard/shell_guard.py" = ["S105"]
 
 [tool.mypy]
 python_version = "3.11"

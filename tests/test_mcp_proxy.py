@@ -1612,8 +1612,7 @@ def test_shell_command_text_is_checked_by_the_canary_decoder(tmp_path: Path) -> 
         )
 
         assert forwarded is None and rejected is not None
-        assert engine.last_decision_metadata is not None
-        assert "canary" in engine.last_decision_metadata["plain_reason"].lower()
+        assert "canary" in str(rejected["error"]["message"]).lower()
         database.close()
 
     asyncio.run(scenario())

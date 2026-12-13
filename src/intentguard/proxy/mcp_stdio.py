@@ -11,7 +11,6 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError
-from pathlib import Path
 from typing import BinaryIO, TextIO
 
 from intentguard.engine.policy_engine import PolicyEngine

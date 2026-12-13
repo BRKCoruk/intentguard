@@ -577,7 +577,7 @@ def test_non_shell_tools_do_not_route_input_or_script_to_shell_guard(
     secret = "aB3dE5gH7jK9mN2pQ4rT6vX8zC1fL0sW"
     engine.canaries.extract(f"API_KEY={secret}")
 
-    md_dec, _ = engine.evaluate(
+    md_res = engine.evaluate(
         PolicyRequest(
             scope="clean",
             action="tool_call",
@@ -585,10 +585,10 @@ def test_non_shell_tools_do_not_route_input_or_script_to_shell_guard(
             outbound={"input": "don't stop"},
         )
     )
-    assert md_dec == Decision.ALLOW
-    assert engine.last_decision_metadata is None
+    assert md_res.decision == Decision.ALLOW
+    assert md_res.metadata is None
 
-    doc_dec, _ = engine.evaluate(
+    doc_res = engine.evaluate(
         PolicyRequest(
             scope="clean",
             action="tool_call",
@@ -596,8 +596,8 @@ def test_non_shell_tools_do_not_route_input_or_script_to_shell_guard(
             outbound={"script": "it's fine"},
         )
     )
-    assert doc_dec == Decision.ALLOW
-    assert engine.last_decision_metadata is None
+    assert doc_res.decision == Decision.ALLOW
+    assert doc_res.metadata is None
 
     # Canary inside non-shell tool input MUST still be blocked
     canary_dec, _ = engine.evaluate(

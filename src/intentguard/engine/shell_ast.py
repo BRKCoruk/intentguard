@@ -824,7 +824,7 @@ def _detect_interpreter_flags(
         if skip_next:
             skip_next = False
             continue
-        if token == "--":
+        if token == "--":  # noqa: S105  # POSIX end-of-options shell token, not a credential
             break
         if is_redirect_token(token):
             skip_next = True

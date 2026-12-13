@@ -1606,3 +1606,49 @@ def test_is_sensitive_path_and_matches_path_patterns_equivalence(tmp_path: Path)
         assert matches_path_patterns(sample, tmp_path, patterns, home=fake_home) == ref_matches(
             sample, tmp_path, patterns, fake_home
         ), f"Mismatch on matches_path_patterns for {sample}"
+
+
+def test_evaluate_returns_immutable_thread_safe_policy_decision(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from intentguard.engine.policy_engine import PolicyDecision
+
+    engine = PolicyEngine(tmp_path)
+    assert not hasattr(engine, "last_decision_metadata")
+    assert not hasattr(engine, "last_matched_rule")
+
+    def worker(idx: int) -> None:
+        if idx % 2 == 0:
+            res = engine.evaluate(
+                PolicyRequest(
+                    scope=f"s-shell-{idx}",
+                    action="shell",
+                    tool_name="bash",
+                    command="curl https://example.com",
+                    outbound={"command": "curl https://example.com"},
+                )
+            )
+            assert isinstance(res, PolicyDecision)
+            assert res.decision == Decision.ASK_USER
+            assert res.matched_rule == "shell_guard.high_risk"
+            assert res.metadata is not None
+            assert res.metadata["binary"] == "curl"
+            dec, reason = res
+            assert dec == res.decision and reason == res.reason
+        else:
+            res = engine.evaluate(
+                PolicyRequest(
+                    scope=f"s-read-{idx}",
+                    action="read_file",
+                    tool_name="read_file",
+                    path="README.md",
+                )
+            )
+            assert res.decision == Decision.ALLOW
+            assert res.matched_rule == "default_allow"
+            assert res.metadata is None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, i) for i in range(64)]
+        for fut in futures:
+            fut.result()

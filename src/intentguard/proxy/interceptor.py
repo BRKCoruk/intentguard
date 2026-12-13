@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import hmac
 import os
-import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -30,16 +28,16 @@ from intentguard.hitl.dashboard import ApprovalResult, DashboardUnavailable
 from intentguard.hitl.tty_prompt import TtyPrompt
 from intentguard.proxy import mcp_helpers
 from intentguard.proxy.mcp_helpers import (
-    ApprovalPrompt,
-    DashboardApprovalRequester,
-    PendingServerRequest,
-    PendingToolCall,
-)
-from intentguard.proxy.mcp_helpers import (
     STANDARD_ENVELOPE_KEYS as _STANDARD_ENVELOPE_KEYS,  # noqa: F401
 )
 from intentguard.proxy.mcp_helpers import (
     STANDARD_TOOL_PARAM_KEYS as _STANDARD_TOOL_PARAM_KEYS,  # noqa: F401
+)
+from intentguard.proxy.mcp_helpers import (
+    ApprovalPrompt,
+    DashboardApprovalRequester,
+    PendingServerRequest,
+    PendingToolCall,
 )
 from intentguard.proxy.resource_mixin import _ResourceInterceptionMixin
 from intentguard.proxy.response_mixin import _ResponseInterceptionMixin
@@ -809,8 +807,9 @@ class Interceptor(_ResourceInterceptionMixin, _ResponseInterceptionMixin):
             command=command,
             server_name=self.server_name,
         )
-        decision, reason = self.engine.evaluate(policy_req)
-        command_metadata = self.engine.last_decision_metadata
+        eval_result = self.engine.evaluate(policy_req)
+        decision, reason = eval_result.decision, eval_result.reason
+        command_metadata = eval_result.metadata
         canary_hit = bool(
             command_metadata is not None
             and command_metadata.get("canary_detected") is True

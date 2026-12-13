@@ -4,7 +4,6 @@ import socket
 import sqlite3
 import sys
 import tomllib
-from datetime import UTC
 from pathlib import Path
 
 import httpx

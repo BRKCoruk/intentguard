@@ -693,7 +693,7 @@ def analyze_command(
         if token in _CHAIN_OPERATORS or is_redirect_token(token) or token in {"(", ")", "<(", ">(", "{", "}"}:
             index += 1
             continue
-        if token == "$" and index + 1 < len(tokens) and tokens[index + 1].startswith("("):
+        if token == "$" and index + 1 < len(tokens) and tokens[index + 1].startswith("("):  # noqa: S105  # shell $() syntax token
             is_path_ctx = active_command in path_command_positions
             if is_path_ctx:
                 expr, _ = _collect_paren_expr(tokens, index)

@@ -9,10 +9,11 @@ import ipaddress
 import itertools
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlsplit
 
 import yaml
@@ -282,8 +283,8 @@ class SecretScannerConfig(BaseModel):
 class ToolGuardConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    secret_taint_mode: Literal["denylist", "allowlist"] = "denylist"
-    secret_taint_unlisted: Literal["DENY", "ASK_USER"] = "DENY"
+    secret_taint_mode: Literal["denylist", "allowlist"] = "denylist"  # noqa: S105  # policy mode enum
+    secret_taint_unlisted: Literal["DENY", "ASK_USER"] = "DENY"  # noqa: S105  # policy mode enum
     secret_taint_allowed_tools: list[str] = Field(
         default_factory=lambda: [
             "read_file",
@@ -341,8 +342,8 @@ class ShellGuardConfig(BaseModel):
         ]
     )
     block_chaining_when_tainted: bool = True
-    secret_taint_mode: Literal["allowlist", "denylist"] = "allowlist"
-    secret_taint_unlisted: Literal["DENY", "ASK_USER"] = "DENY"
+    secret_taint_mode: Literal["allowlist", "denylist"] = "allowlist"  # noqa: S105  # policy mode enum
+    secret_taint_unlisted: Literal["DENY", "ASK_USER"] = "DENY"  # noqa: S105  # policy mode enum
     secret_taint_allowed_commands: list[str] = Field(
         default_factory=lambda: [
             "ls",
@@ -472,15 +473,15 @@ class PolicyConfig(BaseModel):
                         f"per_server_overrides.{server_key}.shell_guard.block_chaining_when_tainted cannot weaken global true."
                     )
                 if (
-                    self.shell_guard.secret_taint_mode == "allowlist"
-                    and sg.secret_taint_mode == "denylist"
+                    self.shell_guard.secret_taint_mode == "allowlist"  # noqa: S105  # policy mode enum
+                    and sg.secret_taint_mode == "denylist"  # noqa: S105  # policy mode enum
                 ):
                     raise ValueError(
                         f"per_server_overrides.{server_key}.shell_guard.secret_taint_mode cannot weaken global 'allowlist' to 'denylist'."
                     )
                 if (
-                    self.shell_guard.secret_taint_unlisted == "DENY"
-                    and sg.secret_taint_unlisted == "ASK_USER"
+                    self.shell_guard.secret_taint_unlisted == "DENY"  # noqa: S105  # policy mode enum
+                    and sg.secret_taint_unlisted == "ASK_USER"  # noqa: S105  # policy mode enum
                 ):
                     raise ValueError(
                         f"per_server_overrides.{server_key}.shell_guard.secret_taint_unlisted cannot weaken global 'DENY' to 'ASK_USER'."
@@ -489,15 +490,15 @@ class PolicyConfig(BaseModel):
             if override.tool_guard is not None:
                 tg = override.tool_guard
                 if (
-                    self.tool_guard.secret_taint_mode == "allowlist"
-                    and tg.secret_taint_mode == "denylist"
+                    self.tool_guard.secret_taint_mode == "allowlist"  # noqa: S105  # policy mode enum
+                    and tg.secret_taint_mode == "denylist"  # noqa: S105  # policy mode enum
                 ):
                     raise ValueError(
                         f"per_server_overrides.{server_key}.tool_guard.secret_taint_mode cannot weaken global 'allowlist' to 'denylist'."
                     )
                 if (
-                    self.tool_guard.secret_taint_unlisted == "DENY"
-                    and tg.secret_taint_unlisted == "ASK_USER"
+                    self.tool_guard.secret_taint_unlisted == "DENY"  # noqa: S105  # policy mode enum
+                    and tg.secret_taint_unlisted == "ASK_USER"  # noqa: S105  # policy mode enum
                 ):
                     raise ValueError(
                         f"per_server_overrides.{server_key}.tool_guard.secret_taint_unlisted cannot weaken global 'DENY' to 'ASK_USER'."
@@ -522,6 +523,39 @@ class PolicyRequest(BaseModel):
     content: str | bytes | None = None
     user_approved: bool = False
     server_name: str | None = None
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Immutable, thread-safe policy evaluation result."""
+
+    decision: Decision
+    reason: str
+    matched_rule: str | None = None
+    metadata: dict[str, object] | None = None
+
+    def __iter__(self) -> Iterator[Any]:
+        yield self.decision
+        yield self.reason
+
+    @overload
+    def __getitem__(self, index: Literal[0]) -> Decision: ...
+
+    @overload
+    def __getitem__(self, index: Literal[1]) -> str: ...
+
+    @overload
+    def __getitem__(self, index: int) -> Decision | str: ...
+
+    def __getitem__(self, index: int) -> Decision | str:
+        if index == 0:
+            return self.decision
+        if index == 1:
+            return self.reason
+        raise IndexError(index)
+
+    def __len__(self) -> int:
+        return 2
 
 
 BUILTIN_PROFILES: tuple[str, ...] = ("default", "strict")
@@ -593,8 +627,6 @@ class PolicyEngine:
         self.config = config
         self.state = TaintStateMachine()
         self.canaries = CanaryStore()
-        self.last_decision_metadata: dict[str, object] | None = None
-        self.last_matched_rule: str | None = None
         self._no_access_cache_key: tuple[object, ...] | None = None
         self._no_access_patterns_cache: list[str] | None = None
 
@@ -602,8 +634,6 @@ class PolicyEngine:
         """Return a session-isolated view sharing policy/state with an isolated CanaryStore."""
         forked = copy.copy(self)
         forked.canaries = CanaryStore(_fallback_store=self.canaries)
-        forked.last_decision_metadata = None
-        forked.last_matched_rule = None
         return forked
 
     def _get_server_override(
@@ -688,12 +718,12 @@ class PolicyEngine:
             base_tg = self.config.tool_guard
             eff_mode = (
                 "allowlist"
-                if base_tg.secret_taint_mode == "allowlist"
+                if base_tg.secret_taint_mode == "allowlist"  # noqa: S105  # policy mode enum
                 else (tg_ov.secret_taint_mode or base_tg.secret_taint_mode)
             )
             eff_unlisted = (
                 "DENY"
-                if base_tg.secret_taint_unlisted == "DENY"
+                if base_tg.secret_taint_unlisted == "DENY"  # noqa: S105  # policy mode enum
                 else (tg_ov.secret_taint_unlisted or base_tg.secret_taint_unlisted)
             )
             eff_respect = (
@@ -706,7 +736,7 @@ class PolicyEngine:
                 )
             )
             if tg_ov.secret_taint_allowed_tools is not None:
-                if base_tg.secret_taint_mode == "allowlist":
+                if base_tg.secret_taint_mode == "allowlist":  # noqa: S105  # policy mode enum
                     eff_tools = [
                         tool
                         for tool in tg_ov.secret_taint_allowed_tools
@@ -747,12 +777,12 @@ class PolicyEngine:
             )
             eff_sg_mode = (
                 "allowlist"
-                if base_sg.secret_taint_mode == "allowlist"
+                if base_sg.secret_taint_mode == "allowlist"  # noqa: S105  # policy mode enum
                 else (sg_ov.secret_taint_mode or base_sg.secret_taint_mode)
             )
             eff_sg_unlisted = (
                 "DENY"
-                if base_sg.secret_taint_unlisted == "DENY"
+                if base_sg.secret_taint_unlisted == "DENY"  # noqa: S105  # policy mode enum
                 else (sg_ov.secret_taint_unlisted or base_sg.secret_taint_unlisted)
             )
             eff_tool_names = list(
@@ -767,7 +797,7 @@ class PolicyEngine:
                 )
             )
             if sg_ov.secret_taint_allowed_commands is not None:
-                if base_sg.secret_taint_mode == "allowlist":
+                if base_sg.secret_taint_mode == "allowlist":  # noqa: S105  # policy mode enum
                     base_allowed = set(
                         self._expand_allowed_shell_commands(
                             base_sg.secret_taint_allowed_commands
@@ -813,19 +843,33 @@ class PolicyEngine:
             lists.append(override.allowed_domains)
         return lists
 
-    def evaluate(self, request: PolicyRequest) -> tuple[Decision, str]:
-        self.last_decision_metadata = None
-        self.last_matched_rule = None
+    def evaluate(self, request: PolicyRequest) -> PolicyDecision:
+        decision_metadata: dict[str, object] | None = None
         active_config = self.effective_config(request.server_name)
         state = self.state.get_state(request.scope)
+
+        def _result(
+            decision: Decision,
+            reason: str,
+            rule: str,
+            metadata: dict[str, object] | None = None,
+        ) -> PolicyDecision:
+            effective_meta = metadata if metadata is not None else decision_metadata
+            return PolicyDecision(
+                decision=decision,
+                reason=reason,
+                matched_rule=rule,
+                metadata=effective_meta,
+            )
+
         if request.action == "declassify":
             try:
                 self.state.declassify(request.scope, request.user_approved)
             except PermissionError as error:
-                self.last_matched_rule = "declassify"
-                return Decision.DENY, str(error)
-            self.last_matched_rule = "declassify"
-            return Decision.ALLOW, "Taint cleared with explicit user approval."
+                return _result(Decision.DENY, str(error), "declassify")
+            return _result(
+                Decision.ALLOW, "Taint cleared with explicit user approval.", "declassify"
+            )
 
         outbound_canary_checked = False
         shell_analysis, shell_command, shell_args = self._shell_command_context(
@@ -833,7 +877,7 @@ class PolicyEngine:
         )
         if shell_analysis is not None:
             metadata = self._shell_metadata(shell_analysis)
-            self.last_decision_metadata = metadata
+            decision_metadata = metadata
             (
                 no_access_paths,
                 protected_paths,
@@ -856,26 +900,22 @@ class PolicyEngine:
             if no_access_paths:
                 reason = "Shell command targets a protected no-access IntentGuard path."
                 metadata["plain_reason"] = reason
-                self.last_matched_rule = "no_access_paths"
-                return Decision.DENY, reason
+                return _result(Decision.DENY, reason, "no_access_paths", metadata)
             if protected_paths:
                 reason = "Shell command targets a protected IntentGuard path."
                 metadata["plain_reason"] = reason
-                self.last_matched_rule = "protected_paths"
-                return Decision.DENY, reason
+                return _result(Decision.DENY, reason, "protected_paths", metadata)
             metadata["sensitive_paths"] = sensitive_paths
             effective_state = TaintState.SECRET_TAINT if sensitive_paths else state
             if outside_paths and self.config.deny_workspace_escape:
                 reason = "Shell command targets a path outside the workspace."
                 metadata["plain_reason"] = reason
-                self.last_matched_rule = "deny_workspace_escape"
-                return Decision.DENY, reason
+                return _result(Decision.DENY, reason, "deny_workspace_escape", metadata)
 
             if shell_analysis.parse_error:
                 reason = "Shell command could not be parsed safely."
                 metadata["plain_reason"] = reason
-                self.last_matched_rule = "shell_guard.parse_error"
-                return Decision.DENY, reason
+                return _result(Decision.DENY, reason, "shell_guard.parse_error", metadata)
 
             secret_tainted = effective_state == TaintState.SECRET_TAINT
             canary_found = (
@@ -895,20 +935,19 @@ class PolicyEngine:
                 reason = "Shell command arguments contain a sensitive canary."
                 metadata["plain_reason"] = reason
                 metadata["canary_detected"] = True
-                self.last_matched_rule = "canary"
                 self.state.mark_secret(request.scope, reason)
-                return Decision.DENY, reason
+                return _result(Decision.DENY, reason, "canary", metadata)
 
-            def _allow_shell(allow_reason: str) -> tuple[Decision, str]:
+            def _allow_shell(allow_reason: str, rule: str) -> PolicyDecision:
                 if sensitive_paths:
                     self.state.mark_secret(
                         request.scope,
                         "A shell command references a sensitive file path.",
                     )
-                return Decision.ALLOW, allow_reason
+                return _result(Decision.ALLOW, allow_reason, rule, metadata)
 
             if shell_analysis.dangerous_env_overrides:
-                self.last_matched_rule = "shell_guard.dangerous_env"
+                rule = "shell_guard.dangerous_env"
                 if effective_state != TaintState.CLEAN:
                     reason = (
                         "Dangerous environment override "
@@ -916,7 +955,7 @@ class PolicyEngine:
                         "is blocked while the scope is tainted."
                     )
                     metadata["plain_reason"] = reason
-                    return Decision.DENY, reason
+                    return _result(Decision.DENY, reason, rule, metadata)
                 reason = (
                     "Dangerous environment override "
                     f"({', '.join(shell_analysis.dangerous_env_overrides)}) "
@@ -924,8 +963,8 @@ class PolicyEngine:
                 )
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
             dynamic_shell = (
                 shell_analysis.has_variable_command
@@ -934,34 +973,34 @@ class PolicyEngine:
                 or shell_analysis.has_process_substitution
             )
             if dynamic_shell:
-                self.last_matched_rule = "shell_guard.dynamic_shell"
+                rule = "shell_guard.dynamic_shell"
                 if effective_state != TaintState.CLEAN:
                     reason = (
                         "Dynamic shell execution (variable command, eval, backtick, "
                         "or process substitution) is blocked while the scope is tainted."
                     )
                     metadata["plain_reason"] = reason
-                    return Decision.DENY, reason
+                    return _result(Decision.DENY, reason, rule, metadata)
                 reason = (
                     "Dynamic shell execution (variable command, eval, backtick, "
                     "or process substitution) requires approval."
                 )
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
             if unresolved_paths:
-                self.last_matched_rule = "shell_guard.unresolved_path"
+                rule = "shell_guard.unresolved_path"
                 if effective_state != TaintState.CLEAN:
                     reason = "Shell path with unresolved variable or command substitution is blocked while tainted."
                     metadata["plain_reason"] = reason
-                    return Decision.DENY, reason
+                    return _result(Decision.DENY, reason, rule, metadata)
                 reason = "Shell path contains an unresolved variable or command substitution and requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
             ast_analysis = analyze_shell(
                 shell_command or "",
@@ -969,26 +1008,25 @@ class PolicyEngine:
                 active_config.shell_interpreters,
             )
             if ast_analysis.interpreter_flags:
-                self.last_matched_rule = "shell_interpreters"
+                rule = "shell_interpreters"
                 if effective_state != TaintState.CLEAN:
                     reason = "Inline interpreter execution is blocked while the scope is tainted."
                     metadata["plain_reason"] = reason
-                    return Decision.DENY, reason
+                    return _result(Decision.DENY, reason, rule, metadata)
                 reason = "Inline interpreter execution requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
             risky_set = {name.lower() for name in active_config.risky_commands}
             has_risky_command = bool(ast_analysis.risky_commands) or any(
                 binary in risky_set for binary in shell_analysis.binaries
             )
             if has_risky_command and effective_state != TaintState.CLEAN:
-                self.last_matched_rule = "risky_commands"
                 reason = "Risky command is blocked while the scope is tainted."
                 metadata["plain_reason"] = reason
-                return Decision.DENY, reason
+                return _result(Decision.DENY, reason, "risky_commands", metadata)
 
             high_risk = bool(shell_analysis.high_risk_binaries) or bool(
                 shell_analysis.high_risk_constructs
@@ -999,21 +1037,19 @@ class PolicyEngine:
                 and effective_state != TaintState.CLEAN
             )
             if high_risk or tainted_chaining:
-                self.last_matched_rule = (
-                    "shell_guard.high_risk" if high_risk else "shell_guard.chaining"
-                )
+                rule = "shell_guard.high_risk" if high_risk else "shell_guard.chaining"
                 if effective_state == TaintState.SECRET_TAINT:
                     reason = (
                         "High-risk or chained shell command is blocked while "
                         "the session is SECRET_TAINT."
                     )
                     metadata["plain_reason"] = reason
-                    return Decision.DENY, reason
+                    return _result(Decision.DENY, reason, rule, metadata)
                 reason = self._shell_review_reason(shell_analysis, tainted_chaining)
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
             if self.provenance is not None and shell_analysis.executed_paths:
                 tainted_artifacts = [
@@ -1024,59 +1060,64 @@ class PolicyEngine:
                     )
                 ]
                 if tainted_artifacts:
-                    self.last_matched_rule = "provenance.tainted_artifact"
+                    rule = "provenance.tainted_artifact"
                     if effective_state == TaintState.SECRET_TAINT:
                         reason = "Executing a tainted artifact is blocked while the session is SECRET_TAINT."
                         metadata["plain_reason"] = reason
-                        return Decision.DENY, reason
+                        return _result(Decision.DENY, reason, rule, metadata)
                     reason = "Executing a tainted artifact requires approval."
                     metadata["plain_reason"] = reason
                     if request.user_approved:
-                        return _allow_shell(reason)
-                    return Decision.ASK_USER, reason
+                        return _allow_shell(reason, rule)
+                    return _result(Decision.ASK_USER, reason, rule, metadata)
 
             if effective_state == TaintState.SECRET_TAINT:
-                if active_config.shell_guard.secret_taint_mode == "allowlist":
+                if active_config.shell_guard.secret_taint_mode == "allowlist":  # noqa: S105  # policy mode enum
                     allowlist_result = evaluate_secret_taint_allowlist(
                         shell_command or "",
                         shell_analysis,
                         active_config.shell_guard.secret_taint_allowed_commands,
                     )
                     if not allowlist_result.allowed:
-                        self.last_matched_rule = "shell_guard.secret_taint_allowlist"
+                        rule = "shell_guard.secret_taint_allowlist"
                         metadata["plain_reason"] = allowlist_result.reason
                         if (
                             allowlist_result.hard_deny
-                            or active_config.shell_guard.secret_taint_unlisted == "DENY"
+                            or active_config.shell_guard.secret_taint_unlisted == "DENY"  # noqa: S105  # policy mode enum
                         ):
-                            return Decision.DENY, allowlist_result.reason
+                            return _result(
+                                Decision.DENY, allowlist_result.reason, rule, metadata
+                            )
                         if request.user_approved:
-                            return _allow_shell(allowlist_result.reason)
-                        return Decision.ASK_USER, allowlist_result.reason
+                            return _allow_shell(allowlist_result.reason, rule)
+                        return _result(
+                            Decision.ASK_USER, allowlist_result.reason, rule, metadata
+                        )
                 elif is_secret_taint_risky(shell_command or "", shell_analysis):
-                    self.last_matched_rule = "shell_guard.secret_taint_denylist"
                     reason = "Sensitive shell command is blocked while the session is SECRET_TAINT."
                     metadata["plain_reason"] = reason
-                    return Decision.DENY, reason
+                    return _result(
+                        Decision.DENY, reason, "shell_guard.secret_taint_denylist", metadata
+                    )
 
             if glob_overflow:
-                self.last_matched_rule = "shell_guard.glob_overflow"
+                rule = "shell_guard.glob_overflow"
                 reason = (
                     "Shell glob or brace expansion matched more than "
                     f"{_MAX_GLOB_EXPANSIONS} targets and requires approval."
                 )
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
             if sensitive_paths:
-                self.last_matched_rule = "sensitive_file_patterns"
+                rule = "sensitive_file_patterns"
                 reason = "Reading a sensitive file from a shell command requires approval."
                 metadata["plain_reason"] = reason
                 if request.user_approved:
-                    return _allow_shell(reason)
-                return Decision.ASK_USER, reason
+                    return _allow_shell(reason, rule)
+                return _result(Decision.ASK_USER, reason, rule, metadata)
 
         if (
             not outbound_canary_checked
@@ -1090,10 +1131,8 @@ class PolicyEngine:
             )
         ):
             reason = "Outbound data contains a sensitive canary."
-            self.last_decision_metadata = {"canary_detected": True}
-            self.last_matched_rule = "canary"
             self.state.mark_secret(request.scope, reason)
-            return Decision.DENY, reason
+            return _result(Decision.DENY, reason, "canary", {"canary_detected": True})
 
         respect_annotations = active_config.tool_guard.respect_annotations
         annotations = request.tool_annotations if respect_annotations else None
@@ -1116,16 +1155,19 @@ class PolicyEngine:
 
         for _, resolution in all_paths:
             if self._is_no_access_path(resolution.canonical_path, is_canonical=True):
-                self.last_matched_rule = "no_access_paths"
-                return Decision.DENY, "Target path is restricted by no-access policy."
+                return _result(
+                    Decision.DENY,
+                    "Target path is restricted by no-access policy.",
+                    "no_access_paths",
+                )
             if self.config.deny_workspace_escape and not resolution.allowed:
-                self.last_matched_rule = "deny_workspace_escape"
-                return Decision.DENY, resolution.reason
+                return _result(Decision.DENY, resolution.reason, "deny_workspace_escape")
             if request.action in _WRITE_ACTIONS and (
                 self._is_protected_path(resolution.canonical_path, is_canonical=True)
             ):
-                self.last_matched_rule = "protected_paths"
-                return Decision.DENY, "Target path is protected by policy."
+                return _result(
+                    Decision.DENY, "Target path is protected by policy.", "protected_paths"
+                )
 
         sensitive_resolution = next(
             (
@@ -1141,11 +1183,12 @@ class PolicyEngine:
             None,
         )
         if sensitive_resolution is not None:
-            self.last_matched_rule = "sensitive_file_patterns"
+            rule = "sensitive_file_patterns"
             if open_world_hint and state != TaintState.CLEAN:
-                return (
+                return _result(
                     Decision.DENY,
                     "External/open-world tool cannot read a sensitive file while tainted.",
+                    rule,
                 )
             if request.content is not None:
                 self.canaries.extract(request.content)
@@ -1156,8 +1199,14 @@ class PolicyEngine:
                 self.state.mark_secret(request.scope)
             if request.user_approved:
                 self.state.mark_secret(request.scope)
-                return Decision.ALLOW, "Sensitive file read approved; scope remains secret-tainted."
-            return Decision.ASK_USER, "Reading a sensitive file requires explicit approval."
+                return _result(
+                    Decision.ALLOW,
+                    "Sensitive file read approved; scope remains secret-tainted.",
+                    rule,
+                )
+            return _result(
+                Decision.ASK_USER, "Reading a sensitive file requires explicit approval.", rule
+            )
 
         tool_name = (request.tool_name or "").lower()
         is_named_external = any(
@@ -1168,15 +1217,19 @@ class PolicyEngine:
         if is_named_external or open_world_hint or is_http_resource:
             if state != TaintState.CLEAN:
                 if open_world_hint and not is_named_external and not is_http_resource:
-                    self.last_matched_rule = "tool_annotations.openWorldHint"
-                    return (
+                    return _result(
                         Decision.DENY,
                         f"Open-world tool '{tool_name}' (openWorldHint=true) is blocked for tainted state.",
+                        "tool_annotations.openWorldHint",
                     )
-                self.last_matched_rule = (
-                    "resource_read" if is_http_resource and not is_named_external else "external_network_tools"
+                rule = (
+                    "resource_read"
+                    if is_http_resource and not is_named_external
+                    else "external_network_tools"
                 )
-                return Decision.DENY, "External network access is blocked for tainted state."
+                return _result(
+                    Decision.DENY, "External network access is blocked for tainted state.", rule
+                )
 
             domain_lists = self._effective_domain_lists(request.server_name)
             if domain_lists:
@@ -1200,8 +1253,7 @@ class PolicyEngine:
                         if host:
                             checked_hosts.append(host)
                         if not allowed_url:
-                            self.last_matched_rule = "allowed_domains"
-                            self.last_decision_metadata = {
+                            domain_meta: dict[str, object] = {
                                 "checked_urls": checked_urls,
                                 "blocked_url": raw_url,
                                 "blocked_host": host or None,
@@ -1211,12 +1263,14 @@ class PolicyEngine:
                                     for pattern in domain_list
                                 ],
                             }
-                            return (
+                            return _result(
                                 Decision.DENY,
                                 err_reason
                                 or "Target URL is not permitted by allowed_domains.",
+                                "allowed_domains",
+                                domain_meta,
                             )
-                    self.last_decision_metadata = {
+                    decision_metadata = {
                         "checked_urls": checked_urls,
                         "hosts": checked_hosts,
                         "allowed_domains": [
@@ -1227,45 +1281,51 @@ class PolicyEngine:
                     }
 
             if request.user_approved:
-                self.last_matched_rule = (
+                rule = (
                     "tool_annotations.openWorldHint"
                     if open_world_hint and not is_named_external
                     else "external_network_tools"
                 )
-                return Decision.ALLOW, "External network tool approved by the user."
+                return _result(Decision.ALLOW, "External network tool approved by the user.", rule)
             if open_world_hint and not is_named_external and not is_http_resource:
-                self.last_matched_rule = "tool_annotations.openWorldHint"
-                return (
+                return _result(
                     Decision.ASK_USER,
                     f"Open-world tool '{tool_name}' (openWorldHint=true) requires approval.",
+                    "tool_annotations.openWorldHint",
                 )
-            self.last_matched_rule = (
+            rule = (
                 "resource_read"
                 if is_http_resource and not is_named_external
                 else "external_network_tools"
             )
             label = tool_name or request.action
-            return Decision.ASK_USER, f"External network tool '{label}' requires approval."
+            return _result(
+                Decision.ASK_USER,
+                f"External network tool '{label}' requires approval.",
+                rule,
+            )
 
         if destructive_hint:
             if state == TaintState.SECRET_TAINT:
-                self.last_matched_rule = "tool_annotations.destructiveHint"
-                return (
+                return _result(
                     Decision.DENY,
                     f"Destructive tool '{tool_name or request.action}' (destructiveHint=true) "
                     "is blocked while the session is SECRET_TAINT.",
+                    "tool_annotations.destructiveHint",
                 )
             if state == TaintState.UNTRUSTED_INPUT:
-                self.last_matched_rule = "tool_annotations.destructiveHint"
+                rule = "tool_annotations.destructiveHint"
                 if request.user_approved:
-                    return (
+                    return _result(
                         Decision.ALLOW,
                         f"Destructive tool '{tool_name or request.action}' approved by the user.",
+                        rule,
                     )
-                return (
+                return _result(
                     Decision.ASK_USER,
                     f"Destructive tool '{tool_name or request.action}' (destructiveHint=true) "
                     "requires approval while tainted.",
+                    rule,
                 )
 
         effective_command = (
@@ -1284,9 +1344,10 @@ class PolicyEngine:
                 active_config.shell_interpreters,
             )
             if analysis.parse_error:
-                self.last_matched_rule = "shell_ast.parse_error"
-                self._update_shell_plain_reason("Shell command could not be parsed safely.")
-                return Decision.DENY, "Shell command could not be parsed safely."
+                reason = "Shell command could not be parsed safely."
+                if decision_metadata is not None:
+                    decision_metadata["plain_reason"] = reason
+                return _result(Decision.DENY, reason, "shell_ast.parse_error")
             unsafe_shell = (
                 analysis.has_pipe
                 or analysis.has_subshell
@@ -1295,33 +1356,35 @@ class PolicyEngine:
                 or bool(analysis.interpreter_flags)
             )
             if unsafe_shell:
-                self.last_matched_rule = "shell_ast.composition"
+                rule = "shell_ast.composition"
                 if state != TaintState.CLEAN:
-                    self._update_shell_plain_reason(
-                        "Shell composition is blocked while the scope is tainted."
-                    )
-                    return Decision.DENY, "Shell composition is blocked while the scope is tainted."
+                    reason = "Shell composition is blocked while the scope is tainted."
+                    if decision_metadata is not None:
+                        decision_metadata["plain_reason"] = reason
+                    return _result(Decision.DENY, reason, rule)
                 if request.user_approved:
-                    return Decision.ALLOW, "Shell composition approved by the user."
-                self._update_shell_plain_reason(
-                    "Shell composition or inline interpreter requires approval."
-                )
-                return Decision.ASK_USER, "Shell composition or inline interpreter requires approval."
+                    return _result(Decision.ALLOW, "Shell composition approved by the user.", rule)
+                reason = "Shell composition or inline interpreter requires approval."
+                if decision_metadata is not None:
+                    decision_metadata["plain_reason"] = reason
+                return _result(Decision.ASK_USER, reason, rule)
             if analysis.risky_commands:
-                self.last_matched_rule = "risky_commands"
+                rule = "risky_commands"
                 if state != TaintState.CLEAN:
-                    self._update_shell_plain_reason(
-                        "Risky command is blocked while the scope is tainted."
-                    )
-                    return Decision.DENY, "Risky command is blocked while the scope is tainted."
+                    reason = "Risky command is blocked while the scope is tainted."
+                    if decision_metadata is not None:
+                        decision_metadata["plain_reason"] = reason
+                    return _result(Decision.DENY, reason, rule)
                 if request.user_approved:
-                    return Decision.ALLOW, "Risky command approved by the user."
-                self._update_shell_plain_reason("Risky command requires explicit approval.")
-                return Decision.ASK_USER, "Risky command requires explicit approval."
+                    return _result(Decision.ALLOW, "Risky command approved by the user.", rule)
+                reason = "Risky command requires explicit approval."
+                if decision_metadata is not None:
+                    decision_metadata["plain_reason"] = reason
+                return _result(Decision.ASK_USER, reason, rule)
 
         if (
             state == TaintState.SECRET_TAINT
-            and active_config.tool_guard.secret_taint_mode == "allowlist"
+            and active_config.tool_guard.secret_taint_mode == "allowlist"  # noqa: S105  # policy mode enum
             and shell_analysis is None
             and request.action != "shell"
         ):
@@ -1336,28 +1399,32 @@ class PolicyEngine:
                 )
             )
             if not is_allowed_tool:
-                self.last_matched_rule = "tool_guard.secret_taint_allowlist"
+                rule = "tool_guard.secret_taint_allowlist"
                 reason = (
                     f"Tool '{tool_name or request.action}' is not in "
                     "tool_guard.secret_taint_allowed_tools while the session is SECRET_TAINT."
                 )
-                if active_config.tool_guard.secret_taint_unlisted == "DENY":
-                    return Decision.DENY, reason
+                if active_config.tool_guard.secret_taint_unlisted == "DENY":  # noqa: S105  # policy mode enum
+                    return _result(Decision.DENY, reason, rule)
                 if request.user_approved:
-                    return Decision.ALLOW, reason
-                return Decision.ASK_USER, reason
+                    return _result(Decision.ALLOW, reason, rule)
+                return _result(Decision.ASK_USER, reason, rule)
 
         if request.action in _WRITE_ACTIONS and state != TaintState.CLEAN:
-            self.last_matched_rule = "tainted_write"
+            rule = "tainted_write"
             if request.user_approved:
-                return (
+                return _result(
                     Decision.ALLOW,
                     "File modification from tainted state approved by the user.",
+                    rule,
                 )
-            return Decision.ASK_USER, "Writing files from tainted state requires explicit approval."
+            return _result(
+                Decision.ASK_USER,
+                "Writing files from tainted state requires explicit approval.",
+                rule,
+            )
 
-        self.last_matched_rule = "default_allow"
-        return Decision.ALLOW, "No policy rule blocked this request."
+        return _result(Decision.ALLOW, "No policy rule blocked this request.", "default_allow")
 
     def _no_access_patterns(self) -> list[str]:
         home_str = str(Path.home())
@@ -1806,10 +1873,6 @@ class PolicyEngine:
         if tainted_chaining:
             return "Shell chaining or redirection from tainted state requires approval."
         return "Shell command requires approval."
-
-    def _update_shell_plain_reason(self, reason: str) -> None:
-        if self.last_decision_metadata is not None:
-            self.last_decision_metadata["plain_reason"] = reason
 
     @staticmethod
     def _annotation_bool(

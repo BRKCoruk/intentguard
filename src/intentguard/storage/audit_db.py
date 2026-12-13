@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import hashlib
 import hmac
 import json
@@ -11,7 +10,6 @@ import os
 import re
 import secrets
 import sqlite3
-import stat
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -664,7 +662,7 @@ class AuditDB:
                 f"(scope={'ALL' if reset_all else target_session}, "
                 f"previous={previous_taint}, cleared_canaries={cleared_canaries}): {safe_reason}"
             )
-            row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+            row_id, committed_ts, _prev_hash, event_hash = self._insert_audit_log(
                 target_session,
                 "session_reset",
                 "SESSION_RESET",
@@ -1324,7 +1322,7 @@ class AuditDB:
             ),
         )
         ask_reason = f"Approval requested: {reason}"
-        row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+        self._insert_audit_log(
             session_id,
             tool_name,
             "ASK_USER",
@@ -1397,7 +1395,7 @@ class AuditDB:
                     state_before = shared.taint_level
                 if state_before == "SECRET_TAINT":
                     deny_reason = "DECLASSIFY rejected because the session is SECRET_TAINT."
-                    row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+                    self._insert_audit_log(
                         str(row["session_id"]),
                         str(row["tool_name"]),
                         "DENIED",
@@ -1436,7 +1434,7 @@ class AuditDB:
                     """,
                     (resolved_at,),
                 )
-                row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+                self._insert_audit_log(
                     str(row["session_id"]),
                     str(row["tool_name"]),
                     "DECLASSIFIED",
@@ -1506,7 +1504,7 @@ class AuditDB:
                 if cursor.rowcount != 1:
                     self._connection.rollback()
                     return False
-                row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+                self._insert_audit_log(
                     str(row["session_id"]),
                     str(row["tool_name"]),
                     "APPROVE_REPIN",
@@ -1566,7 +1564,7 @@ class AuditDB:
             if cursor.rowcount != 1:
                 self._connection.rollback()
                 return False
-            row_id, committed_ts, prev_hash, event_hash = self._insert_audit_log(
+            self._insert_audit_log(
                 str(row["session_id"]),
                 str(row["tool_name"]),
                 result,
